@@ -8,21 +8,29 @@ import { type LocalAccount } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { z } from "zod";
 import type { Access } from "./access.js";
+import { type Caller, callerOf } from "./callers.js";
 import type { Config } from "./config.js";
 import type { Store } from "./db/store.js";
 import { llmsTxt, openApi } from "./docs.js";
 import { publicError } from "./errors.js";
-import { handleMcp } from "./mcp.js";
+import { handleMcp, mcpPayment } from "./mcp.js";
 import { PaymentRequiredError } from "./payments.js";
 import { CanonService, ENDPOINTS } from "./service.js";
 
 declare module "fastify" {
   interface FastifyRequest {
     access: Access;
+    caller: Caller;
+    /** Over the shared limit, but may still collect a payment that is on record. */
+    onlyRecorded: boolean;
   }
 }
 
 const MAINTENANCE_INTERVAL_MS = 30_000;
+/** Requests a minute for a payment on record, after the limit that a payer shares with neighbours is used up. */
+const PAID_RETRIES = 10;
+/** Counters kept per limit. With few, a caller could flush out everyone's counters by changing address. */
+const PER_MINUTE = { timeWindow: 60_000, cache: 200_000 };
 
 const receiptsQuery = z.strictObject({
   limit: z.coerce.number().int().min(1).max(100).default(25),
@@ -30,6 +38,24 @@ const receiptsQuery = z.strictObject({
   endpoint: z.enum(ENDPOINT_PATHS).optional(),
   paid: z.enum(["true", "false"]).transform((v) => v === "true").optional(),
 });
+
+const header = (request: FastifyRequest, name: string) => {
+  const value = request.headers[name];
+  return typeof value === "string" ? value : undefined;
+};
+
+/** The payment and secret in a request, over REST or MCP. `payment` is null if it cannot be read. */
+function paymentOf(request: FastifyRequest): { payment?: unknown; retrievalNonce: string | undefined } {
+  if (request.url.split("?")[0] === "/mcp") return mcpPayment(request.body);
+  const retrievalNonce = header(request, "x-canon-retrieval-nonce");
+  const text = header(request, "payment-signature");
+  if (text === undefined) return { retrievalNonce };
+  try {
+    return { payment: decodePaymentSignatureHeader(text), retrievalNonce };
+  } catch {
+    return { payment: null, retrievalNonce };
+  }
+}
 
 export async function buildApp(config: Config, store: Store, logStream?: { write(line: string): void }): Promise<{ app: FastifyInstance; service: CanonService }> {
   const { env } = config;
@@ -74,19 +100,39 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-Canon-Receipt", "Retry-After", "Mcp-Session-Id", "Mcp-Protocol-Version"],
   });
   // First limit: by IP and before any signature or chain work, at the highest tier's allowance.
-  await app.register(rateLimit, { max: env.TIER_RATE_LIMITS[3], timeWindow: 60_000, hook: "onRequest" });
-  const tierLimit = app.createRateLimit({
-    timeWindow: 60_000,
-    max: (request: FastifyRequest) => service.access.rateLimit(request.access.tier),
-    keyGenerator: (request: FastifyRequest) => (request.access.tier > 0 ? `wallet:${request.access.wallet}` : `ip:${request.ip}`),
-  });
   app.decorateRequest("access");
+  app.decorateRequest("caller");
+  app.decorateRequest("onlyRecorded", false);
+  app.addHook("onRequest", async (request) => void (request.caller = callerOf(request.ip, env.SHARED_IPV6_RANGES)));
+  await app.register(rateLimit, { max: env.TIER_RATE_LIMITS[3], hook: "onRequest", ...PER_MINUTE, keyGenerator: (request) => request.caller.unit });
+  const tierLimit = app.createRateLimit({
+    ...PER_MINUTE,
+    max: (request: FastifyRequest) => service.access.rateLimit(request.access.tier),
+    keyGenerator: (request: FastifyRequest) => (request.access.tier > 0 ? `wallet:${request.access.wallet}` : request.caller.unit),
+  });
+  // One customer can hold a whole /48, which is 65,536 /64s. Together they get what the highest tier gets, which is
+  // room for 100 ordinary homes in one /48, and no more than a caller could have by staking.
+  const siteLimit = app.createRateLimit({ ...PER_MINUTE, max: env.TIER_RATE_LIMITS[3], keyGenerator: (request: FastifyRequest) => request.caller.site as string });
+  const retryLimit = app.createRateLimit({ ...PER_MINUTE, max: PAID_RETRIES, keyGenerator: (request: FastifyRequest) => service.retryKey(paymentOf(request)) as string });
   // Second limit: by staking tier, on everything that does real work.
   const metered = {
     preHandler: async (request: FastifyRequest) => {
       request.access = await service.access.resolve(request.headers);
-      const result = await tierLimit(request);
-      if (!result.isAllowed && result.isExceeded) throw new CanonError("RATE_LIMITED", `Limit of ${result.max} requests per minute reached; retry in ${result.ttlInSeconds}s`);
+      const { access: { tier }, caller } = request;
+      let result = await tierLimit(request);
+      let scope = tier > 0 ? "" : ` It is shared by everyone at ${caller.unit}`;
+      // Counted only if the first limit let the request pass, so one home cannot use up its neighbours' share alone.
+      if ((result.isAllowed || !result.isExceeded) && tier === 0 && caller.site) {
+        result = await siteLimit(request);
+        scope = ` It is shared by everyone in ${caller.site}`;
+      }
+      if (result.isAllowed || !result.isExceeded) return;
+      // Neighbours must not be able to keep a payer from a response that is already paid for.
+      if (service.retryKey(paymentOf(request))) {
+        const retry = await retryLimit(request);
+        if (retry.isAllowed || !retry.isExceeded) return void (request.onlyRecorded = true);
+      }
+      throw new CanonError("RATE_LIMITED", `Limit of ${result.max} requests per minute reached; retry in ${result.ttlInSeconds}s.${scope}${scope && ". A staked wallet has its own limit"}`);
     },
   };
 
@@ -105,22 +151,11 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     app.route({
       method: endpoint.method, url: endpoint.path, ...metered,
       handler: async (request, reply) => {
-        const header = request.headers["payment-signature"];
-        let payment: unknown;
-        if (typeof header === "string") {
-          try {
-            payment = decodePaymentSignatureHeader(header);
-          } catch {
-            throw new CanonError("INVALID_REQUEST", "PAYMENT-SIGNATURE is not a valid x402 payment payload");
-          }
-        }
-        const one = (name: string) => {
-          const value = request.headers[name];
-          return typeof value === "string" ? value : undefined;
-        };
+        const { payment, retrievalNonce } = paymentOf(request);
+        if (payment === null) throw new CanonError("INVALID_REQUEST", "PAYMENT-SIGNATURE is not a valid x402 payment payload");
         const input = endpoint.method === "GET" ? request.query : request.body;
         const { envelope, receiptId, settlement } = await service.call(endpoint, input, {
-          access: request.access, transport: "rest", payment, nonce: one("x-canon-nonce"), retrievalNonce: one("x-canon-retrieval-nonce"),
+          access: request.access, onlyRecorded: request.onlyRecorded, transport: "rest", payment, nonce: header(request, "x-canon-nonce"), retrievalNonce,
         });
         if (settlement) reply.header("PAYMENT-RESPONSE", encodePaymentResponseHeader(settlement));
         return reply.header("X-Canon-Receipt", receiptId).header("Cache-Control", "no-store").send(envelope);
@@ -137,7 +172,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
   });
   app.get<{ Params: { id: string } }>("/v1/receipts/:id", metered, (request) => service.receipt(request.params.id));
 
-  app.post("/mcp", metered, (request, reply) => handleMcp(service, request, reply, request.access));
+  app.post("/mcp", metered, (request, reply) => handleMcp(service, request, reply));
   // There are no sessions, so there is no stream to open or close.
   app.route({ method: ["GET", "DELETE"], url: "/mcp", handler: (_, reply) => reply.status(405).header("Allow", "POST").send({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }) });
 

@@ -1,6 +1,7 @@
 import { type ChainConfig, DEFAULT_EQUITIES, type EndpointPath, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS } from "@canon/core";
 import { type Address, type Hex, getAddress, isAddress } from "viem";
 import { z } from "zod";
+import { type SharedRange, parseSharedRanges } from "./callers.js";
 
 // An empty value in a .env file means "not set".
 const unset = (value: unknown) => (value === "" ? undefined : value);
@@ -24,6 +25,14 @@ const schema = z.object({
   PUBLIC_API_URL: optional(httpUrl),
   CORS_ORIGINS: withDefault(z.string(), "http://localhost:3000"),
   TRUST_PROXY_HOPS: withDefault(int(0, 10), 0),
+  SHARED_IPV6_RANGES: withDefault(
+    z.string().transform((text, ctx): SharedRange[] => {
+      const ranges = parseSharedRanges(text);
+      if (!ranges) ctx.addIssue({ code: "custom", message: "must be entries like 2001:db8::/32=124, where one customer gets a /65 to /128" });
+      return ranges ?? z.NEVER;
+    }),
+    "",
+  ),
   DATABASE_URL: withDefault(z.string().regex(/^(file:|postgres(ql)?:\/\/|:memory:$)/, "must start with file: or postgres://"), "file:./canon.db"),
 
   CHAIN_ID: withDefault(int(1, Number.MAX_SAFE_INTEGER), ROBINHOOD_CHAIN_ID),

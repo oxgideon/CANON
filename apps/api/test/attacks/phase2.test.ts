@@ -61,7 +61,7 @@ openFinding("M1: 100 tool calls in one MCP request must not count as one", /got 
   }
 });
 
-openFinding("M2: a caller must not escape the limit by changing address within one IPv6 /64", /200 of 200/, async () => {
+it("M2: a caller must not escape the limit by changing address within one IPv6 /64", async () => {
   const api = await startApi({ RPC_URL: chain.rpcUrl });
   try {
     const allowed = async (address: (i: number) => string) => {

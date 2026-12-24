@@ -29,6 +29,8 @@ export interface PaidRequest {
   payment: unknown;
   /** The client's secret for fetching this response again. */
   retrievalNonce: string | undefined;
+  /** Serve only a payment that is already on record. */
+  onlyRecorded: boolean;
 }
 
 /** A payment that this request alone is working on, until `release`. */
@@ -173,6 +175,14 @@ export class PaymentGate {
     );
   }
 
+  #key = (payer: string, nonce: string) => `${this.network}:${this.config.chain.usdg}:${payer}:${nonce}`.toLowerCase();
+
+  /** Identifies the authorization in an x402 payment. Null if there is none. */
+  keyOf(payment: unknown): string | null {
+    const parsed = authorizationSchema.safeParse((payment as PaymentPayload | undefined)?.payload);
+    return parsed.success ? this.#key(parsed.data.authorization.from, parsed.data.authorization.nonce) : null;
+  }
+
   /**
    * Finds or starts the payment for a request. A payment already on record is recognized before anything else, prices
    * included, so a retry always reaches its own response. Null if the call is free.
@@ -191,7 +201,7 @@ export class PaymentGate {
     if (retrievalNonce === undefined || !hash32.test(retrievalNonce) || retrievalNonce === zeroHash || retrievalNonce === nonce)
       throw new CanonError("INVALID_REQUEST", "A paid request needs your own random retrieval nonce (0x and 64 lowercase hex digits, different from the payment nonce). It was not charged");
 
-    const authorizationKey = `${this.network}:${this.config.chain.usdg}:${payer}:${nonce}`.toLowerCase();
+    const authorizationKey = this.#key(payer, nonce);
     const signatureHash = keccak256(stringToHex(signature.toLowerCase()));
     // One hash over all three, so a match proves them together and a mismatch does not say which part was wrong.
     const retrievalHash = keccak256(stringToHex(`CANON retrieval\n${authorizationKey}\n${input.requestHash}\n${retrievalNonce}`));
@@ -199,6 +209,7 @@ export class PaymentGate {
 
     let row = await this.store.findPayment({ authorizationKey });
     if (!row) {
+      if (input.onlyRecorded) throw new CanonError("RATE_LIMITED", "Too many requests from this address. Only payments already on record are served; retry in a minute. This one was not charged");
       if (input.units === 0n) return null;
       const refuse = (reason: string) => this.#demand(input, reason);
       await this.ready();

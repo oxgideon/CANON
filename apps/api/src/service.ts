@@ -62,6 +62,8 @@ export const verifyInput = z.strictObject({
 
 export interface CallContext {
   access: Access;
+  /** The caller is over the rate limit, so only a payment already on record is served. */
+  onlyRecorded?: boolean;
   transport: "rest" | "mcp";
   /** Decoded x402 payment payload, if the caller sent one. */
   payment?: unknown;
@@ -105,6 +107,15 @@ export class CanonService {
     this.#quotes = createQuoteReader(this.chain, {
       finnhubApiKey: env.FINNHUB_API_KEY ?? null, twelveDataApiKey: env.TWELVE_DATA_API_KEY ?? null, http: this.#http, maxAgeSeconds: env.QUOTE_MAX_AGE_SECONDS,
     });
+  }
+
+  /**
+   * Under what a payment's own rate limit is counted. The secret is part of it, so a stranger who has seen a payment
+   * cannot use up the payer's retries. Null if the request holds no payment.
+   */
+  retryKey({ payment, retrievalNonce }: { payment?: unknown; retrievalNonce: string | undefined }): string | null {
+    const key = this.payments?.keyOf(payment);
+    return key && retrievalNonce ? keccak256(stringToHex(`${key}\n${retrievalNonce}`)) : null;
   }
 
   close(): Promise<void> {
@@ -160,7 +171,7 @@ export class CanonService {
     if (this.payments) {
       const request: PaidRequest = {
         endpoint: endpoint.path, description: endpoint.title, url: `${this.config.publicUrl}${context.transport === "mcp" ? "/mcp" : endpoint.path}`,
-        units: this.access.price(this.config.prices[endpoint.path], context.access.tier), requestHash, payment: context.payment, retrievalNonce,
+        units: this.access.price(this.config.prices[endpoint.path], context.access.tier), requestHash, payment: context.payment, retrievalNonce, onlyRecorded: context.onlyRecorded ?? false,
       };
       const held = await this.payments.open(request);
       if (held) return this.#paid(this.payments, held, request, () => this.#read(endpoint, rawInput, context.access.tier), context, started);

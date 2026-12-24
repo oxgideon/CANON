@@ -2,6 +2,8 @@ import { randomNonce } from "@canon/core";
 import { x402Client } from "@x402/core/client";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
+import type { LocalAccount } from "viem";
+import { ACCESS_TYPES } from "../../src/access.js";
 import { type Chain, USDG, accounts } from "../harness.js";
 
 /** A caller of the API who pays with real signatures on the local chain. */
@@ -49,6 +51,13 @@ export const vaultBalance = (chain: Chain) => chain.read("MockUSDG", "MockUSDG",
 export function submitDirectly(chain: Chain, { payload }: Payment) {
   const { authorization: a, signature } = payload.payload;
   return chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [a.from, a.to, BigInt(a.value), BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, signature]);
+}
+
+/** The headers that prove control of a staked wallet. */
+export async function accessHeaders(account: LocalAccount, audience = "http://canon.test", at = Math.floor(Date.now() / 1000)): Promise<Record<string, string>> {
+  const message = { wallet: account.address, audience, timestamp: BigInt(at) };
+  const signature = await account.signTypedData({ domain: { name: "CANON Access", version: "1", chainId: 4663 }, types: ACCESS_TYPES, primaryType: "AccessRequest", message });
+  return { "x-canon-wallet": account.address, "x-canon-timestamp": String(at), "x-canon-signature": signature };
 }
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

@@ -1,41 +1,44 @@
-import { type Hex, isAddressEqual, keccak256, recoverTypedDataAddress, stringToHex } from "viem";
-import { type CanonicalEnvelope, type UnsignedEnvelope, envelopeSchema } from "./envelope.js";
+import { type Hex, isAddressEqual, keccak256, recoverTypedDataAddress, stringToHex, zeroHash } from "viem";
+import { type Attestation, type CanonicalEnvelope, type CanonicalPayload, assessFreshness, envelopeSchema, inconsistency } from "./envelope.js";
 import { canonicalJson } from "./json.js";
 
 export type { CanonicalEnvelope } from "./envelope.js";
 
-/** The registry contract recomputes this same type, so changes here must be mirrored there. */
-export const PAYLOAD_TYPES = {
-  CanonicalPayload: [
+/** CanonRegistry hashes this same type. Both test suites check one shared vector, so change them together. */
+export const ATTESTATION_TYPES = {
+  CanonAttestation: [
     { name: "payloadHash", type: "bytes32" },
+    { name: "endpoint", type: "string" },
     { name: "nonce", type: "bytes32" },
-    { name: "kind", type: "string" },
+    { name: "paymentTransactionHash", type: "bytes32" },
+    { name: "paymentAuthorizationNonce", type: "bytes32" },
     { name: "issuedAt", type: "uint64" },
     { name: "expiresAt", type: "uint64" },
   ],
 } as const;
 
-export const payloadDomain = (chainId: number) => ({ name: "CANON", version: "1", chainId }) as const;
+export const attestationDomain = (chainId: number) => ({ name: "CANON", version: "2", chainId }) as const;
 
 export const unixSeconds = (iso: string): bigint => BigInt(Math.floor(Date.parse(iso) / 1000));
 
-export function hashPayload(unsigned: UnsignedEnvelope): Hex {
-  return keccak256(stringToHex(canonicalJson(unsigned)));
+export function hashPayload(payload: CanonicalPayload): Hex {
+  return keccak256(stringToHex(canonicalJson(payload)));
 }
 
-export function payloadTypedData(
-  envelope: Pick<CanonicalEnvelope, "chainId" | "nonce" | "kind" | "issuedAt" | "expiresAt" | "payloadHash">,
-) {
+/** No payment is null in JSON and zero in the signed message. */
+export function attestationTypedData(endpoint: string, attestation: Omit<Attestation, "signature">) {
   return {
-    domain: payloadDomain(envelope.chainId),
-    types: PAYLOAD_TYPES,
-    primaryType: "CanonicalPayload",
+    domain: attestationDomain(attestation.chainId),
+    types: ATTESTATION_TYPES,
+    primaryType: "CanonAttestation",
     message: {
-      payloadHash: envelope.payloadHash as Hex,
-      nonce: envelope.nonce as Hex,
-      kind: envelope.kind,
-      issuedAt: unixSeconds(envelope.issuedAt),
-      expiresAt: unixSeconds(envelope.expiresAt),
+      payloadHash: attestation.payloadHash as Hex,
+      endpoint,
+      nonce: attestation.nonce as Hex,
+      paymentTransactionHash: (attestation.paymentTransactionHash ?? zeroHash) as Hex,
+      paymentAuthorizationNonce: (attestation.paymentAuthorizationNonce ?? zeroHash) as Hex,
+      issuedAt: unixSeconds(attestation.issuedAt),
+      expiresAt: unixSeconds(attestation.expiresAt),
     },
   } as const;
 }
@@ -45,9 +48,11 @@ export interface VerificationResult {
   valid: boolean;
   /** Past its `expiresAt`: still authentic, but not to be acted on as current. */
   expired: boolean;
+  /** Whether the data is too old now, as opposed to `isStale`, which describes when it was fetched. */
+  staleNow: boolean;
   recoveredSigner: string | null;
   computedPayloadHash: string | null;
-  checks: { schema: boolean; payloadHash: boolean; signature: boolean; signer: boolean };
+  checks: { schema: boolean; payloadHash: boolean; consistency: boolean; signature: boolean; signer: boolean };
   reason: string | null;
 }
 
@@ -55,19 +60,22 @@ const HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681
 
 /**
  * Verifies an envelope offline. `expectedSigner` must come from somewhere you trust (your configuration,
- * or CanonRegistry), never from the envelope being checked.
+ * or CanonRegistry), never from the envelope being checked. To check that a payment really happened, also
+ * use `verifyEnvelopePayment`.
  */
 export async function verifyCanonicalEnvelope(
   envelope: unknown,
   expectedSigner: string,
   options: { now?: Date; expectedChainId?: number } = {},
 ): Promise<VerificationResult> {
+  const now = options.now ?? new Date();
   const result: VerificationResult = {
     valid: false,
     expired: false,
+    staleNow: true,
     recoveredSigner: null,
     computedPayloadHash: null,
-    checks: { schema: false, payloadHash: false, signature: false, signer: false },
+    checks: { schema: false, payloadHash: false, consistency: false, signature: false, signer: false },
     reason: null,
   };
   const fail = (reason: string) => ({ ...result, reason });
@@ -78,27 +86,33 @@ export async function verifyCanonicalEnvelope(
     return fail(`Malformed envelope at ${issue?.path.join(".") || "root"}: ${issue?.message}`);
   }
   // Hash what was received, not the parser's copy, so nothing can be dropped before hashing.
-  const { payloadHash, signature, ...unsigned } = envelope as CanonicalEnvelope;
-  result.expired = Date.parse(unsigned.expiresAt) < (options.now ?? new Date()).getTime();
-  if (options.expectedChainId !== undefined && unsigned.chainId !== options.expectedChainId)
-    return fail(`Envelope is for chain ${unsigned.chainId}, expected ${options.expectedChainId}`);
+  const { attestation, ...payload } = envelope as CanonicalEnvelope;
+  if ((attestation.paymentTransactionHash === null) !== (attestation.paymentAuthorizationNonce === null))
+    return fail("The two payment fields must both be set or both be null");
+  if (Date.parse(attestation.expiresAt) <= Date.parse(attestation.issuedAt)) return fail("expiresAt is not after issuedAt");
+  result.expired = Date.parse(attestation.expiresAt) < now.getTime();
+  if (options.expectedChainId !== undefined && attestation.chainId !== options.expectedChainId)
+    return fail(`Envelope is for chain ${attestation.chainId}, expected ${options.expectedChainId}`);
   result.checks.schema = true;
 
   try {
-    result.computedPayloadHash = hashPayload(unsigned);
+    result.computedPayloadHash = hashPayload(payload);
   } catch (error) {
     return fail(`Payload cannot be canonicalized: ${(error as Error).message}`);
   }
-  if (result.computedPayloadHash !== payloadHash) return fail("Payload hash does not match the envelope contents");
+  if (result.computedPayloadHash !== attestation.payloadHash) return fail("Payload hash does not match the envelope contents");
   result.checks.payloadHash = true;
 
+  const problem = inconsistency(payload);
+  if (problem) return fail(`Inconsistent envelope: ${problem}`);
+  result.checks.consistency = true;
+  result.staleNow = assessFreshness(payload.sources, now).isStale;
+
+  const { signature } = attestation;
   try {
-    // Rejecting the malleable high-s twin keeps one valid signature per payload, as the contract does.
-    if (BigInt(`0x${signature.value.slice(66, 130)}`) > HALF_ORDER) return fail("Signature is not in canonical form");
-    result.recoveredSigner = await recoverTypedDataAddress({
-      ...payloadTypedData({ ...unsigned, payloadHash }),
-      signature: signature.value as Hex,
-    });
+    // Rejecting the malleable high-s twin keeps one valid signature per message, as the contract does.
+    if (BigInt(`0x${signature.slice(66, 130)}`) > HALF_ORDER) return fail("Signature is not in canonical form");
+    result.recoveredSigner = await recoverTypedDataAddress({ ...attestationTypedData(payload.endpoint, attestation), signature: signature as Hex });
   } catch {
     return fail("Signature is not recoverable");
   }
@@ -107,7 +121,7 @@ export async function verifyCanonicalEnvelope(
   try {
     result.checks.signer =
       isAddressEqual(result.recoveredSigner as Hex, expectedSigner as Hex) &&
-      isAddressEqual(unsigned.signer as Hex, expectedSigner as Hex);
+      isAddressEqual(attestation.signer as Hex, expectedSigner as Hex);
   } catch {
     return fail("Expected signer is not a valid address");
   }
@@ -121,10 +135,10 @@ export class ReplayGuard {
   readonly #seen = new Map<string, number>();
 
   /** Returns true the first time an unexpired envelope is presented, false for repeats and expired ones. */
-  accept(envelope: Pick<CanonicalEnvelope, "nonce" | "signer" | "expiresAt">, now = Date.now()): boolean {
+  accept({ attestation }: Pick<CanonicalEnvelope, "attestation">, now = Date.now()): boolean {
     for (const [key, expiry] of this.#seen) if (expiry < now) this.#seen.delete(key);
-    const expiry = Date.parse(envelope.expiresAt);
-    const key = `${envelope.signer.toLowerCase()}:${envelope.nonce}`;
+    const expiry = Date.parse(attestation.expiresAt);
+    const key = `${attestation.signer.toLowerCase()}:${attestation.nonce}`;
     if (!(expiry >= now) || this.#seen.has(key)) return false;
     this.#seen.set(key, expiry);
     return true;

@@ -1,51 +1,34 @@
 import { type LocalAccount, bytesToHex } from "viem";
-import {
-  type CanonicalEnvelope,
-  ENVELOPE_VERSION,
-  type EnvelopeKind,
-  type Freshness,
-  type Source,
-  type UnsignedEnvelope,
-} from "./envelope.js";
-import { hashPayload, payloadTypedData } from "./verify.js";
-
-export interface EnvelopeInput {
-  kind: EnvelopeKind;
-  chainId: number;
-  request: Record<string, unknown>;
-  data: Record<string, unknown>;
-  sources: Source[];
-  freshness: Freshness;
-  ttlSeconds: number;
-  nonce?: string;
-  now?: Date;
-}
+import type { Attestation, CanonicalEnvelope, CanonicalPayload } from "./envelope.js";
+import { attestationTypedData, hashPayload } from "./verify.js";
 
 export function randomNonce(): string {
   return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
 }
 
-/** Omits undefined fields, which have no JSON form. */
-export function definedFields(value: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined));
+export interface AttestationInput {
+  chainId: number;
+  nonce: string;
+  ttlSeconds: number;
+  /** The confirmed payment for this response, or null if none was taken. */
+  payment: { transactionHash: string; authorizationNonce: string } | null;
+  now?: Date;
 }
 
-export async function signEnvelope(input: EnvelopeInput, account: LocalAccount): Promise<CanonicalEnvelope> {
-  const now = input.now ?? new Date();
-  const unsigned: UnsignedEnvelope = {
-    version: ENVELOPE_VERSION,
-    kind: input.kind,
+const wholeSeconds = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}Z`;
+
+export async function signEnvelope(payload: CanonicalPayload, input: AttestationInput, account: LocalAccount): Promise<CanonicalEnvelope> {
+  const now = Math.floor((input.now?.getTime() ?? Date.now()) / 1000) * 1000;
+  const unsigned: Omit<Attestation, "signature"> = {
     chainId: input.chainId,
-    request: definedFields(input.request),
-    data: input.data,
-    sources: input.sources,
-    freshness: input.freshness,
-    issuedAt: now.toISOString(),
-    expiresAt: new Date(now.getTime() + input.ttlSeconds * 1000).toISOString(),
-    nonce: input.nonce ?? randomNonce(),
     signer: account.address,
+    payloadHash: hashPayload(payload),
+    nonce: input.nonce,
+    paymentTransactionHash: input.payment?.transactionHash.toLowerCase() ?? null,
+    paymentAuthorizationNonce: input.payment?.authorizationNonce.toLowerCase() ?? null,
+    issuedAt: wholeSeconds(now),
+    expiresAt: wholeSeconds(now + input.ttlSeconds * 1000),
   };
-  const payloadHash = hashPayload(unsigned);
-  const value = await account.signTypedData(payloadTypedData({ ...unsigned, payloadHash }));
-  return { ...unsigned, payloadHash, signature: { scheme: "eip712", value } };
+  const signature = await account.signTypedData(attestationTypedData(payload.endpoint, unsigned));
+  return { ...payload, attestation: { ...unsigned, signature } };
 }

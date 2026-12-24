@@ -137,11 +137,11 @@ export async function deployMarket(chain: Chain) {
   };
 }
 
-export async function startApi(env: Record<string, string>) {
-  const config = loadConfig({ NODE_ENV: "test", LOG_LEVEL: "silent", DATABASE_URL: ":memory:", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "http://canon.test", ...env });
+export async function startApi(env: Record<string, string>, logStream?: { write(line: string): void }) {
+  const config = loadConfig({ NODE_ENV: "test", LOG_LEVEL: "silent", DATABASE_URL: ":memory:", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "http://canon.test", X402_CONFIRMATIONS: "1", ...env });
   const store = await openStore(config.env.DATABASE_URL);
-  const { app, service } = await buildApp(config, store);
+  const { app, service } = await buildApp(config, store, logStream);
   const url = await app.listen({ host: "127.0.0.1", port: Number(env.PORT ?? 0) });
-  return { app, service, store, url, close: () => app.close() };
+  return { app, service, store, url, config, close: () => app.close() };
 }
 export type Api = Awaited<ReturnType<typeof startApi>>;

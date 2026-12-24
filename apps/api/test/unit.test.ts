@@ -2,13 +2,14 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
+import { createClient } from "@libsql/client";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { PriorityScheduler } from "../src/scheduler.js";
 import * as pgSchema from "../src/db/schema.pg.js";
-import { type Database, Store, openStore } from "../src/db/store.js";
+import { type Database, LEASE_MS, Store, UNSIGNED_RETENTION_MS, openStore } from "../src/db/store.js";
 
 const A = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
 const KEY = `0x${"11".repeat(32)}`;
@@ -17,7 +18,7 @@ describe("configuration", () => {
   it("has working defaults and treats empty values as unset", () => {
     const config = loadConfig({ PORT: "", X402_PAY_TO: "" });
     expect(config.env).toMatchObject({ PORT: 4000, X402_ENFORCE: false, CHAIN_ID: 4663 });
-    expect(config.prices["stock.quote"]).toBe(5000n);
+    expect(config.prices["/v1/quote"]).toBe(5000n);
   });
   it("documents every setting in .env.example, and the example loads", () => {
     const example = parseEnv(readFileSync(new URL("../../../.env.example", import.meta.url), "utf8"));
@@ -60,38 +61,122 @@ async function pgStore() {
 
 describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] as const)("store on %s", (_, open) => {
   const payment = (n = "1") => ({
-    payer: "0xp", authorizationNonce: n, authorizationKey: `k${n}`, signatureHash: "s", kind: "stock.quote", network: "eip155:4663", asset: "0xa", payTo: "0xt", amountUnits: "5000", claimedAtBlock: "1",
+    payer: "0xp", authorizationNonce: n, authorizationKey: `k${n}`, signatureHash: "s", requestHash: "r", retrievalHash: "h", endpoint: "/v1/quote", network: "eip155:4663",
+    asset: "0xa", payTo: "0xt", amountUnits: "5000", validBefore: 2_000_000_000, claimedAtBlock: "1",
   });
-  const call = (issuedAt: number, paymentId: string | null = null) => ({
-    kind: "stock.quote", transport: "rest" as const, payloadHash: randomUUID(), nonce: randomUUID(), signer: "0xs", signature: "0x", issuedAt, expiresAt: issuedAt + 1, freshness: "fresh", latencyMs: 1, paymentId,
+  const call = (issuedAt: number) => ({
+    endpoint: "/v1/quote", transport: "rest" as const, payloadHash: "same for all", nonce: randomUUID(), signer: "0xs", signature: randomUUID(), issuedAt, expiresAt: issuedAt + 1000,
+    isStale: false, latencyMs: 1, paymentId: null,
   });
+  const content = (n = "1") => ({ payload: `{"n":${n}}`, payloadHash: `ph${n}`, responseNonce: `rn${n}`, clientNonce: false });
+  const transfer = (tx = "0x1", transferLogIndex = 1) => ({ transactionHash: tx, transferLogIndex, blockNumber: "9" });
+  const claimed = async (store: Store, n = "1") => (await store.claimPayment(payment(n), "L")) as NonNullable<Awaited<ReturnType<Store["claimPayment"]>>>;
+  const settled = async (store: Store, n = "1", at = transfer(`0x${n}`)) => {
+    const { id } = await claimed(store, n);
+    await store.preparePayment(id, content(n));
+    await store.markSettling(id);
+    await store.markSettled(id, at);
+    await store.unlease(id, "L");
+    return id;
+  };
 
-  it("starts at zero, then counts only confirmed payments", async () => {
+  it("starts at zero, then counts only signed payments", async () => {
     const store = await open();
-    expect(await store.stats()).toEqual({ verifiedCalls: 0, paidCalls: 0, feeUnits: 0n, byKind: {} });
-    const first = await store.claimPayment(payment("1"));
-    await store.claimPayment(payment("2"));
-    if (first.outcome !== "new") throw new Error("expected a new claim");
+    expect(await store.stats()).toEqual({ verifiedCalls: 0, paidCalls: 0, feeUnits: 0n, byEndpoint: {} });
+    const id = await settled(store);
+    await claimed(store, "2");
     expect((await store.stats()).paidCalls).toBe(0);
-    await store.recordCall(call(1_800_000_000_000, first.payment.id), { transactionHash: "0x1", blockNumber: "9" });
+    await store.recordSigned(id, "{}", call(1_800_000_000_000));
     await store.recordCall(call(1_800_000_000_001));
-    expect(await store.stats()).toEqual({ verifiedCalls: 2, paidCalls: 1, feeUnits: 5000n, byKind: { "stock.quote": 2 } });
+    expect(await store.stats()).toEqual({ verifiedCalls: 2, paidCalls: 1, feeUnits: 5000n, byEndpoint: { "/v1/quote": 2 } });
     await store.close();
   });
-  it("lets an authorization be spent once", async () => {
+  it("claims an authorization once, and leases it to one request at a time", async () => {
     const store = await open();
-    const claims = await Promise.all([1, 2, 3].map(() => store.claimPayment(payment())));
-    expect(claims.map((c) => c.outcome).sort()).toEqual(["busy", "busy", "new"]);
-    const mine = claims.find((c) => c.outcome === "new");
-    if (mine?.outcome !== "new") throw new Error("unreachable");
-    await store.updatePayment(mine.payment.id, { status: "settled" });
-    expect((await store.claimPayment({ ...payment(), signatureHash: "forged" })).outcome).toBe("used");
-    expect((await store.claimPayment({ ...payment(), kind: "normalize" })).outcome).toBe("used");
-    expect((await store.claimPayment(payment())).outcome).toBe("resumed");
-    await store.updatePayment(mine.payment.id, { status: "paid" });
-    expect((await store.claimPayment(payment())).outcome).toBe("used");
-    expect(await store.claimNonce("n")).toBe(true);
+    const claims = await Promise.all(["A", "B", "C"].map((lease) => store.claimPayment(payment(), lease)));
+    const [mine] = claims.filter((c) => c !== null);
+    expect(claims.filter((c) => c !== null)).toHaveLength(1);
+    const { id, lease } = mine!;
+    expect(await store.lease(id, "other")).toBeNull();
+    expect((await store.lease(id, lease as string))?.id).toBe(id);
+    await store.releasePayment(id, "other");
+    expect(await store.findPayment({ id })).not.toBeNull();
+    // A crash: nothing renews the lease, so it lapses.
+    vi.useFakeTimers({ now: Date.now() + LEASE_MS + 1000, toFake: ["Date"] });
+    expect((await store.lease(id, "other"))?.id).toBe(id);
+    vi.useRealTimers();
+    await store.releasePayment(id, "other");
+    expect(await store.findPayment({ id })).toBeNull();
+    await store.close();
+  });
+  it("keeps the first payload, the first settlement and the first signature", async () => {
+    const store = await open();
+    const { id } = await claimed(store);
+    expect(await store.preparePayment(id, content("1"))).toMatchObject({ status: "prepared", payloadHash: "ph1" });
+    expect(await store.preparePayment(id, content("2"))).toMatchObject({ status: "prepared", payloadHash: "ph1", payload: '{"n":1}' });
+    await store.releasePayment(id, "L"); // Only a claim can be forgotten.
+    expect((await store.markSettling(id)).status).toBe("settling");
+    expect(await store.markSettled(id, transfer("0xa"))).toMatchObject({ status: "settled", transactionHash: "0xa" });
+    expect(await store.markSettled(id, transfer("0xb"))).toMatchObject({ status: "settled", transactionHash: "0xa" });
+    expect((await store.voidPayment(id, "too late")).status).toBe("settled");
+    const results = await Promise.all(["first", "second"].map((e) => store.recordSigned(id, e, call(Date.now()))));
+    expect(new Set(results.map((r) => r.envelope)).size).toBe(1);
+    expect(results[0]).toMatchObject({ status: "signed", payload: null, payloadHash: "ph1" });
+    expect((await store.stats()).verifiedCalls).toBe(1);
+    expect((await store.markSettling(id)).status).toBe("signed");
+    await store.close();
+  });
+  it("accepts several payments from one transaction, but never the same transfer twice", async () => {
+    const store = await open();
+    await settled(store, "1", transfer("0xbatch", 1));
+    await settled(store, "2", transfer("0xbatch", 3));
+    await expect(settled(store, "3", transfer("0xbatch", 3))).rejects.toThrow();
+    expect(await store.findPayment({ authorizationKey: "k3" })).toMatchObject({ status: "settling", transactionHash: null });
+    await store.close();
+  });
+  it("spends the client's nonce together with the payload, and frees it if the payment is void", async () => {
+    const store = await open();
+    const [a, b] = [await claimed(store, "1"), await claimed(store, "2")];
+    const same = { ...content(), responseNonce: "n", clientNonce: true };
+    expect(await store.preparePayment(a.id, same)).toMatchObject({ status: "prepared" });
+    expect(await store.preparePayment(b.id, same)).toBe(false);
+    expect(await store.findPayment({ id: b.id })).toMatchObject({ status: "claimed", payload: null });
     expect(await store.claimNonce("n")).toBe(false);
+    expect(await store.voidPayment(a.id, "expired")).toMatchObject({ status: "void", payload: null });
+    expect(await store.claimNonce("n")).toBe(true);
+    await store.close();
+  });
+  it("applies the retention policy", async () => {
+    const store = await open();
+    const [signed, waiting] = [await settled(store, "1"), await settled(store, "2")];
+    const at = Date.now();
+    await store.recordSigned(signed, "{}", call(at));
+    const { id: abandoned } = await claimed(store, "3");
+    expect(await store.purge()).toEqual([]);
+    expect(await store.findPayment({ id: signed })).toMatchObject({ envelope: "{}" });
+    expect(await store.purge(at + 1001)).toEqual([]);
+    expect(await store.findPayment({ id: signed })).toMatchObject({ status: "signed", envelope: null, payloadHash: "ph1", transactionHash: "0x1" });
+    expect(await store.purge(at + UNSIGNED_RETENTION_MS - 60_000)).toEqual([]);
+    expect(await store.findPayment({ id: waiting })).toMatchObject({ status: "settled", payload: '{"n":2}' });
+    expect(await store.purge(at + UNSIGNED_RETENTION_MS + 60_000)).toMatchObject([{ id: waiting, status: "refund_due", payload: null, payloadHash: "ph2", transactionHash: "0x2" }]);
+    expect((await store.recordSigned(waiting, "late", call(at))).status).toBe("refund_due");
+    expect(await store.findPayment({ id: abandoned })).not.toBeNull();
+    await store.purge(2_000_000_001_000);
+    expect(await store.findPayment({ id: abandoned })).toBeNull();
+    await store.close();
+  });
+  it("records a refund once, and only after delivery was ruled out", async () => {
+    const store = await open();
+    const [a, b] = [await settled(store, "1"), await settled(store, "2")];
+    const refund = { refundTransactionHash: "0xr", refundLogIndex: 4 };
+    expect(await store.recordRefund(a, refund)).toBeNull();
+    expect(await store.closeForRefund(a, "x")).toMatchObject({ status: "refund_due", payload: null });
+    expect(await store.closeForRefund(a, "x")).toBeNull();
+    await store.closeForRefund(b, "x");
+    expect(await store.recordRefund(a, refund)).toMatchObject({ status: "refunded" });
+    expect(await store.recordRefund(a, { ...refund, refundLogIndex: 5 })).toBeNull();
+    expect(await store.refundTransferUsed("0xr", 4)).toBe(true);
+    await expect(store.recordRefund(b, refund)).rejects.toThrow();
     await store.close();
   });
   it("pages receipts and assigns each call to one checkpoint", async () => {
@@ -112,6 +197,39 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     expect((await store.createCheckpoint(9999, 100, () => "r2"))?.leafCount).toBe(1);
     expect(await store.createCheckpoint(9999, 100, () => "r3")).toBeNull();
     await store.close();
+  });
+});
+
+describe("migration from canon/1", () => {
+  const file = (dialect: string, name: string) => readFileSync(new URL(`../migrations/${dialect}/${name}`, import.meta.url), "utf8").split("--> statement-breakpoint");
+  const seed = [
+    ...["paid", "settled", "pending", "failed"].map(
+      (status) => `INSERT INTO payments (id, payer, authorization_nonce, authorization_key, signature_hash, kind, network, asset, pay_to, amount_units, status, transaction_hash, claimed_at_block, created_at, updated_at)
+        VALUES ('${status}', '0xp', '${status}', '${status}', 's', 'tx.decode', 'n', 'a', 't', '5', '${status}', ${status === "paid" ? "'0x1'" : "null"}, '1', 1000000, 1)`,
+    ),
+    `INSERT INTO calls (id, kind, transport, payload_hash, nonce, signer, signature, issued_at, expires_at, freshness, latency_ms, payment_id) VALUES ('c1', 'stock.quote', 'rest', 'p1', 'n1', 's', 'g1', 5, 6, 'fresh', 1, 'paid')`,
+    `INSERT INTO calls (id, kind, transport, payload_hash, nonce, signer, signature, issued_at, expires_at, freshness, latency_ms) VALUES ('c2', 'normalize', 'mcp', 'p2', 'n2', 's', 'g2', 5, 6, 'unknown', 1)`,
+  ];
+  const run = {
+    sqlite: async () => {
+      const client = createClient({ url: ":memory:" });
+      return { exec: async (q: string) => (await client.execute(q)).rows as unknown as Record<string, unknown>[], close: async () => client.close() };
+    },
+    pg: async () => {
+      const client = new PGlite();
+      return { exec: async (q: string) => (await client.query(q)).rows as Record<string, unknown>[], close: () => client.close() };
+    },
+  };
+  it.each(["sqlite", "pg"] as const)("keeps receipts and never hides a payment that was not delivered, on %s", async (dialect) => {
+    const db = await run[dialect]();
+    for (const statement of [...file(dialect, "0000_init.sql"), ...seed, ...file(dialect, "0001_canon2.sql")]) await db.exec(statement);
+    const payments = await db.exec("SELECT id, status, endpoint, valid_before, payload, lease_until FROM payments ORDER BY id");
+    expect(payments.map((p) => [p.id, p.status])).toEqual([["failed", "settling"], ["paid", "signed"], ["pending", "settling"], ["settled", "settling"]]);
+    for (const p of payments) expect(p).toMatchObject({ endpoint: "/v1/tx/decode", payload: null });
+    expect(payments.map((p) => Number(p.valid_before))).toEqual([4600, 4600, 4600, 4600]);
+    const calls = await db.exec("SELECT endpoint, is_stale, payload_hash, signature, payment_id FROM calls ORDER BY id");
+    expect(calls.map((c) => [c.endpoint, Boolean(c.is_stale), c.payload_hash, c.signature, c.payment_id])).toEqual([["/v1/quote", false, "p1", "g1", "paid"], ["/v1/normalize", true, "p2", "g2", null]]);
+    await db.close();
   });
 });
 

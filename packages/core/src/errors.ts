@@ -12,6 +12,10 @@ export type ErrorCode =
   | "RATE_LIMITED"
   | "OVERLOADED"
   | "PAYMENT_ERROR"
+  | "PAYMENT_MISMATCH"
+  | "PAYMENT_IN_PROGRESS"
+  | "REFUND_DUE"
+  | "RESPONSE_EXPIRED"
   | "INTERNAL";
 
 const STATUS: Record<ErrorCode, number> = {
@@ -28,6 +32,10 @@ const STATUS: Record<ErrorCode, number> = {
   RATE_LIMITED: 429,
   OVERLOADED: 503,
   PAYMENT_ERROR: 502,
+  PAYMENT_MISMATCH: 403,
+  PAYMENT_IN_PROGRESS: 409,
+  REFUND_DUE: 410,
+  RESPONSE_EXPIRED: 410,
   INTERNAL: 500,
 };
 

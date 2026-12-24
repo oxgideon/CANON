@@ -13,7 +13,7 @@ const leafFields = ({ call, payment }: Pick<Receipt, "call" | "payment">) => ({
   nonce: call.nonce as Hex,
   signer: call.signer as Hex,
   issuedAt: unixSeconds(new Date(call.issuedAt).toISOString()),
-  paymentTransaction: (payment?.status === "paid" ? (payment.transactionHash as Hex | null) : null) ?? zeroHash,
+  paymentTransaction: (payment?.status === "signed" ? (payment.transactionHash as Hex | null) : null) ?? zeroHash,
 });
 export const leafOf = (receipt: Pick<Receipt, "call" | "payment">): Hex => receiptLeaf(leafFields(receipt));
 

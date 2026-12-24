@@ -20,24 +20,31 @@ The code is ready for a small, supervised launch once the items under [Before la
 | Uniswap v2, v3 and v4 | Pools found and priced on each |
 | Aero and Ramses | Factory addresses are on the [Aero](https://app.aero.xyz/docs/security/) and [Ramses](https://www.ramses.xyz/docs/contract-addresses) sites. WETH/USDG pools found and priced on both. Ramses DLMM prices and fees matched the pools' own `getSwapOut` quotes |
 | Wallet and transaction reads | Balances read, and a live swap decoded |
-| Web2 normalizer | A live JSON document was fetched by URL, normalized and signed |
-| Demo agents | Both completed on live data, with payments off |
-| Dashboard | Quote, DEX and wallet requests ran in a browser, and their signatures verified there |
+| Web2 normalizer | A live JSON document was fetched by URL, normalized and signed. Checked before `canon/2` |
 | Deployment | `Deploy.s.sol` simulated with all three contracts, using WETH as a stand-in staking token: about 4.8 million gas, 0.0002 ETH at the gas price then |
 
 ### On a private copy of mainnet (`pnpm check:fork`)
 
-A payment through the real USDG contract reached the fee vault, the paid response verified, and the same payment was refused a second time. The vault's `totalFeesCollected` matched our ledger before any routing. The oracle signer committed the checkpoint, and `verifyReceipt` proved the receipt.
+A payment through the real USDG contract reached the fee vault, and the paid response verified. The contract's own events tied the signed transaction hash and authorization nonce to that transfer. A retry returned the same bytes with no second charge, and a wrong retrieval nonce or another request got a 403. The vault's `totalFeesCollected` matched our ledger before any routing. The oracle signer committed the checkpoint, and `verifyReceipt` proved the receipt.
 
 ### Automated tests
 
 | Suite | Tests |
 | --- | --- |
-| Contracts (Foundry) | 33 |
-| Core | 48 |
-| API, on a local chain with a mock USDG and test pools | 74 |
+| Contracts (Foundry) | 38 |
+| Core | 75 |
+| API, on a local chain with a mock USDG and test pools | 115 |
 
-`pnpm typecheck` and `pnpm build` also pass.
+`pnpm typecheck` and `pnpm build` also pass. On a local chain with payments on, both demo agents, the payment example shown on the site, and the sandbox in a browser all completed. In the browser, a paid reply was dropped and the page reloaded: the response was recovered with one signature and one charge.
+
+What the payment tests cover:
+
+- Transactions that mix genuine payments with unrelated authorizations, the same nonce spent on something else, repeated transfers, and wrong amounts or recipients
+- A stop at each step of a paid call, then a restart on the same database with changed source data and, once paid, no facilitator
+- Lost replies, concurrent retries, expired and cancelled authorizations, a chain reorganization, and signing that fails or changes key after payment
+- The retrieval nonce: missing, malformed or wrong, over REST and MCP, and its absence from responses, receipts, database and logs
+- The 30-day path and refund records
+- The same digests and signatures in TypeScript and Solidity, and a change to every signed field
 
 ## Not verified
 
@@ -45,7 +52,7 @@ A payment through the real USDG contract reached the fee vault, the paid respons
 - **Any hosted facilitator.** Hosted mode is not ready to rely on. Our HTTP client and failure handling are tested against the official facilitator code on a local server, which does not show that any hosted service supports USDG on this chain. An earlier version of this page claimed such a local test before one existed. Self-hosted settlement is tested.
 - **SEC EDGAR, Finnhub and Twelve Data live.** Their parsers are tested on sample documents.
 - **A real Postgres server.** The queries are tested on PGlite, which is Postgres compiled to WebAssembly.
-- **Load.** The public RPC is rate-limited, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
+- **Load.** The public RPC is rate-limited, tightly enough that `check:live` has to pause between checks, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
 - **The Chainlink feed addresses against Chainlink's own list.** They come from third-party references. Each read checks the feed's description.
 
 ## Needs credentials or a decision
@@ -66,7 +73,8 @@ A payment through the real USDG contract reached the fee vault, the paid respons
 2. Provide the credentials above and use a multisig as contract owner.
 3. Deploy, then follow [Confirm](DEPLOYMENT.md#6-confirm), including one real payment of a small amount.
 4. Check the data providers' terms. Some restrict reselling their data.
-5. Add monitoring for `/health`, the gas wallets and checkpoint age.
+5. Add monitoring for `/health`, the gas wallets, checkpoint age and the log message `refund due`.
+6. Decide who sends refunds and how quickly, and publish it.
 
 ## Known limits
 
@@ -79,7 +87,12 @@ A payment through the real USDG contract reached the fee vault, the paid respons
 - **Aero and Ramses stable-curve pools** are not read. Ramses v3 spacings enabled after 2026-12-24 need a code change.
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.
-- **The envelope format is our own design.** The original brief's field list was not available, so it has not been compared with `canon/1`. See [Canonical envelope](ENVELOPE.md#status-against-the-brief).
+- **Refunds are manual.** CANON detects and records them but cannot send one. See [Refunds](DEPLOYMENT.md#refunds).
+- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain.
+- **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
+- **x402 clients that do not know the retrieval nonce** get a 400 when they pay. They are not charged. Clients that sign a new payment on every retry can pay twice.
+- **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.
+- **Paid responses are stored unencrypted** while they are kept. See [Retention and backups](DEPLOYMENT.md#retention-and-backups).
 - **Rate limits and the priority queue** are per API instance. Run one active instance for strict tier priority. See [Running several API instances](DEPLOYMENT.md#running-several-api-instances).
 
 ## Changed after independent review

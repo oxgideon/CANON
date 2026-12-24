@@ -1,6 +1,7 @@
 import { parse as parseCsvText } from "csv-parse/sync";
 import { XMLParser, XMLValidator } from "fast-xml-parser";
 import { exactDecimal } from "../decimal.js";
+import type { Warning } from "../envelope.js";
 import { CanonError } from "../errors.js";
 import { type Cell, type Field, normalizeTable } from "./cells.js";
 
@@ -10,7 +11,7 @@ export interface TableData {
   returnedCount: number;
   fields: Field[];
   records: Record<string, Cell>[];
-  warnings: string[];
+  warnings: Warning[];
 }
 
 export const parseFailure = (what: string, cause?: unknown) =>

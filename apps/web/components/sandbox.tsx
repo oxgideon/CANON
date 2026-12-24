@@ -1,14 +1,33 @@
 "use client";
 import type { CanonicalEnvelope } from "@canon/core/verify";
 import type { PaymentRequired } from "@x402/core/types";
-import { type FormEvent, type ReactNode, useState } from "react";
-import { type ApiError, type Info, callOracle, useApi } from "@/lib/api";
+import { type FormEvent, type ReactNode, useEffect, useState } from "react";
+import { ApiError, type Info, type Payment, callOracle, canRetry, useApi } from "@/lib/api";
 import { hasWallet, signPayment } from "@/lib/pay";
 import { EnvelopeView } from "./envelope";
 import { Symbol } from "./logo";
 
 type Call = { path: string; init?: RequestInit };
-type Phase = { is: "idle" } | { is: "busy"; label: string } | { is: "done"; envelope: CanonicalEnvelope } | { is: "failed"; code: string; message: string } | { is: "unpaid"; call: Call; terms: PaymentRequired; error?: string };
+type Paid = { call: Call; payment: Payment };
+type Phase = { is: "idle" } | { is: "busy"; label: string } | { is: "done"; envelope: CanonicalEnvelope } | { is: "failed"; code: string; message: string; paid?: Paid } | { is: "unpaid"; call: Call; terms: PaymentRequired; error?: string };
+
+// A payment without its response yet. Kept for this tab, so that a reload does not lose something already paid for.
+const PENDING = "canon:pending-payment";
+const keep = (paid: Paid | null) => {
+  try {
+    if (paid) sessionStorage.setItem(PENDING, JSON.stringify(paid));
+    else sessionStorage.removeItem(PENDING);
+  } catch {
+    // Storage is off or full. The payment is still held on the page.
+  }
+};
+const pending = (): Paid | null => {
+  try {
+    return JSON.parse(sessionStorage.getItem(PENDING) ?? "null");
+  } catch {
+    return null;
+  }
+};
 
 const SAMPLES: Record<string, string> = {
   csv: 'Trade Date,Ticker,"Closing Price",Change %,Volume\n2026-01-02, ACME ,"$1,234.50",1.25%,"1,204,500"\n2026-01-03,ACME,"$1,229.10",-0.44%,N/A\n',
@@ -37,26 +56,46 @@ export function Sandbox() {
   const { data: info } = useApi<Info>("/v1/oracle/info");
   const busy = phase.is === "busy";
 
-  const run = async (call: Call, payment?: string) => {
+  useEffect(() => {
+    const paid = pending();
+    if (paid) setPhase({ is: "failed", code: "PAYMENT_PENDING", message: "An earlier payment has no response yet.", paid });
+  }, []);
+
+  const run = async (call: Call, payment?: Payment) => {
     setPhase({ is: "busy", label: payment ? "Settling payment onchain…" : "Requesting…" });
+    const paid = payment && { call, payment };
+    if (paid) keep(paid);
     try {
-      const outcome = await callOracle(call.path, call.init, payment);
+      const attempt = () => callOracle(call.path, call.init, payment);
+      let outcome: Awaited<ReturnType<typeof attempt>> | undefined;
+      // The same payment is sent each time, so it is charged once and gets one response.
+      for (let tries = 1; !outcome; tries++) {
+        try {
+          outcome = await attempt();
+        } catch (error) {
+          if (!payment || tries === 3 || !(error instanceof ApiError) || !canRetry(error)) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
+      if (paid) keep(null);
       if ("paymentRequired" in outcome) return setPhase({ is: "unpaid", call, terms: outcome.paymentRequired, error: payment && outcome.paymentRequired.error });
       setPhase({ is: "done", envelope: outcome.envelope });
       window.dispatchEvent(new Event("canon:receipt"));
     } catch (error) {
-      setPhase({ is: "failed", code: (error as ApiError).code ?? "ERROR", message: (error as Error).message });
+      const again = paid && error instanceof ApiError && canRetry(error);
+      if (paid && !again) keep(null);
+      setPhase({ is: "failed", code: (error as ApiError).code ?? "ERROR", message: (error as Error).message, ...(again && { paid }) });
     }
   };
   const pay = async (call: Call, terms: PaymentRequired) => {
     setPhase({ is: "busy", label: "Waiting for your wallet…" });
-    let header: string;
+    let payment: Payment;
     try {
-      header = await signPayment(terms, info?.chain.explorerUrl ?? "https://robinhoodchain.blockscout.com");
+      payment = await signPayment(terms, info?.chain.explorerUrl ?? "https://robinhoodchain.blockscout.com");
     } catch (error) {
       return setPhase({ is: "unpaid", call, terms, error: (error as { shortMessage?: string }).shortMessage ?? (error as Error).message });
     }
-    await run(call, header);
+    await run(call, payment);
   };
   const choose = (next: Tab) => {
     setTab(next);
@@ -114,11 +153,20 @@ export function Sandbox() {
         <div className="result" aria-live="polite" aria-busy={busy}>
           {phase.is === "idle" && <div className="empty"><Symbol size={36} /><span>Run a request to see the signed response.</span></div>}
           {phase.is === "busy" && <div className="empty">{phase.label}</div>}
-          {phase.is === "failed" && <div className="notice bad"><strong className="mono">{phase.code}</strong><br />{phase.message}</div>}
+          {phase.is === "failed" && <Failed {...phase} onRetry={(paid) => void run(paid.call, paid.payment)} />}
           {phase.is === "unpaid" && <Unpaid terms={phase.terms} error={phase.error} onPay={() => void pay(phase.call, phase.terms)} />}
           {phase.is === "done" && <EnvelopeView envelope={phase.envelope} />}
         </div>
       </div>
+    </div>
+  );
+}
+
+function Failed({ code, message, paid, onRetry }: { code: string; message: string; paid?: Paid; onRetry: (paid: Paid) => void }) {
+  return (
+    <div className="notice bad">
+      <strong className="mono">{code}</strong><br />{message}
+      {paid && <><p>Ask again with the same payment. You cannot be charged twice.</p><button type="button" className="button primary" onClick={() => onRetry(paid)}>Get my response</button></>}
     </div>
   );
 }

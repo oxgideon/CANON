@@ -1,28 +1,62 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 // Mirrored in schema.pg.ts. Change both, then run `pnpm --filter @canon/api db:generate`.
 
-/** One row per x402 authorization. `paid` is set only after the settlement was confirmed onchain. */
+/**
+ * One row per x402 authorization. Every step is saved before the next one starts, so an interrupted payment can be
+ * finished without reading any source again or charging again:
+ *
+ *   claimed -> prepared -> settling -> settled -> signed
+ *   prepared or settling -> void          the authorization can no longer be spent on this call
+ *   settling or settled -> refund_due -> refunded     paid, but never signed
+ */
+export const PAYMENT_STATUSES = ["claimed", "prepared", "settling", "settled", "signed", "void", "refund_due", "refunded"] as const;
+
 export const payments = sqliteTable("payments", {
   id: text("id").primaryKey(),
   payer: text("payer").notNull(),
   authorizationNonce: text("authorization_nonce").notNull(),
-  /** Payer and nonce together, so one authorization can buy only one response. */
+  /** Network, token, payer and nonce together, so one authorization can buy only one response. */
   authorizationKey: text("authorization_key").notNull().unique(),
   signatureHash: text("signature_hash").notNull(),
-  kind: text("kind").notNull(),
+  /** Binds the authorization to one endpoint and input. */
+  requestHash: text("request_hash").notNull(),
+  /** Hash of the client's secret retrieval nonce with the two values above. The nonce itself is never stored. */
+  retrievalHash: text("retrieval_hash").notNull(),
+  endpoint: text("endpoint").notNull(),
   network: text("network").notNull(),
   asset: text("asset").notNull(),
   payTo: text("pay_to").notNull(),
   amountUnits: text("amount_units").notNull(),
-  status: text("status", { enum: ["pending", "settled", "paid", "failed"] }).notNull(),
-  transactionHash: text("transaction_hash").unique(),
+  /** Unix seconds after which the authorization cannot be used. */
+  validBefore: integer("valid_before").notNull(),
+  status: text("status", { enum: PAYMENT_STATUSES }).notNull(),
+  /** The exact RFC 8785 text to be signed, saved before settlement and removed once signed or void. */
+  payload: text("payload"),
+  payloadHash: text("payload_hash"),
+  responseNonce: text("response_nonce"),
+  /** The complete response, kept until it expires. */
+  envelope: text("envelope"),
+  /** When the stored contents are removed, in milliseconds. */
+  retainUntil: integer("retain_until"),
+  transactionHash: text("transaction_hash"),
+  /** Several payments can share a transaction, so a payment is identified by its transfer. */
+  transferLogIndex: integer("transfer_log_index"),
   blockNumber: text("block_number"),
   claimedAtBlock: text("claimed_at_block").notNull(),
   failureReason: text("failure_reason"),
+  refundTransactionHash: text("refund_transaction_hash"),
+  refundLogIndex: integer("refund_log_index"),
+  /** The request working on this payment, and when it is presumed dead. */
+  lease: text("lease"),
+  leaseUntil: integer("lease_until").notNull(),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
-}, (t) => [index("payments_status_idx").on(t.status)]);
+}, (t) => [
+  index("payments_status_idx").on(t.status),
+  uniqueIndex("payments_transfer_unique").on(t.transactionHash, t.transferLogIndex),
+  uniqueIndex("payments_refund_unique").on(t.refundTransactionHash, t.refundLogIndex),
+]);
 
 export const checkpoints = sqliteTable("checkpoints", {
   id: text("id").primaryKey(),
@@ -36,22 +70,24 @@ export const checkpoints = sqliteTable("checkpoints", {
   createdAt: integer("created_at").notNull(),
 });
 
-/** One row per signed response that was delivered. Response contents are not stored. */
+/** One row per signed response. It holds hashes and the signature, never the contents. */
 export const calls = sqliteTable("calls", {
   id: text("id").primaryKey(),
-  kind: text("kind").notNull(),
+  endpoint: text("endpoint").notNull(),
   transport: text("transport", { enum: ["rest", "mcp"] }).notNull(),
-  payloadHash: text("payload_hash").notNull().unique(),
+  payloadHash: text("payload_hash").notNull(),
   nonce: text("nonce").notNull(),
   signer: text("signer").notNull(),
-  signature: text("signature").notNull(),
+  signature: text("signature").notNull().unique(),
   issuedAt: integer("issued_at").notNull(),
   expiresAt: integer("expires_at").notNull(),
-  freshness: text("freshness").notNull(),
+  /** For ordering: `issuedAt` has whole seconds only. */
+  createdAt: integer("created_at").notNull(),
+  isStale: integer("is_stale", { mode: "boolean" }).notNull(),
   latencyMs: integer("latency_ms").notNull(),
   paymentId: text("payment_id").unique().references(() => payments.id),
   checkpointId: text("checkpoint_id").references(() => checkpoints.id),
   leafIndex: integer("leaf_index"),
-}, (t) => [index("calls_issued_idx").on(t.issuedAt), index("calls_checkpoint_idx").on(t.checkpointId, t.leafIndex)]);
+}, (t) => [index("calls_issued_idx").on(t.issuedAt), index("calls_created_idx").on(t.createdAt), index("calls_checkpoint_idx").on(t.checkpointId, t.leafIndex)]);
 
 export const nonces = sqliteTable("nonces", { nonce: text("nonce").primaryKey(), createdAt: integer("created_at").notNull() });

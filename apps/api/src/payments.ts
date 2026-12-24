@@ -1,20 +1,21 @@
-import { type ChainContext, CanonError, amountFromUnits, rpc } from "@canon/core";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { type ChainContext, CanonError, type EndpointPath, amountFromUnits, matchPayment, rpc } from "@canon/core";
 import { x402Facilitator } from "@x402/core/facilitator";
 import { type FacilitatorClient, HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
-import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError, type SettleResponse } from "@x402/core/types";
+import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError } from "@x402/core/types";
 import { toFacilitatorEvmSigner } from "@x402/evm";
 import { ExactEvmScheme as ExactFacilitatorScheme } from "@x402/evm/exact/facilitator";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
 import type { FastifyBaseLogger } from "fastify";
 import {
-  type Address, type Hex, createWalletClient, domainSeparator, getAddress, http, isAddressEqual, keccak256, parseEventLogs,
-  publicActions, stringToHex, zeroHash,
+  type Address, type Hex, createWalletClient, domainSeparator, getAddress, http, isAddressEqual, keccak256, publicActions, stringToHex,
+  zeroHash,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { z } from "zod";
 import type { Config } from "./config.js";
 import { usdgAbi } from "./contracts.js";
-import type { PaymentRow, Store } from "./db/store.js";
+import { LEASE_MS, type PaymentRow, type Store, type Transfer } from "./db/store.js";
 
 /** Thrown when a call needs payment. Carries the x402 PaymentRequired object to return to the client. */
 export class PaymentRequiredError extends Error {
@@ -23,29 +24,59 @@ export class PaymentRequiredError extends Error {
   }
 }
 
-export interface PaymentSession {
-  id: string;
-  /** Collects the money and proves onchain that it arrived. Throws unless both succeed. */
-  collect(): Promise<Settlement>;
-  /** Call instead of collect() if no response could be produced. The payer is not charged. */
-  abandon(): Promise<void>;
+export interface PaidRequest {
+  endpoint: EndpointPath;
+  description: string;
+  url: string;
+  /** Current price. A payment already on record keeps the price it was made at. */
+  units: bigint;
+  /** Identifies the endpoint and its exact input. */
+  requestHash: Hex;
+  payment: unknown;
+  /** The client's secret for fetching this response again. */
+  retrievalNonce: string | undefined;
 }
 
-export interface Settlement {
-  response: SettleResponse;
-  confirmed: { transactionHash: Hex; blockNumber: string };
+/** A payment that this request alone is working on, until `release`. */
+export interface HeldPayment {
+  row: PaymentRow;
+  payload: PaymentPayload;
+  lease: string;
+  release(): Promise<void>;
 }
 
-/** Well under the time after which the store treats a pending payment as abandoned. */
 const FACILITATOR_TIMEOUT_MS = 30_000;
+/** How long one request waits for a transfer to be confirmed. */
+const CONFIRMATION_TIMEOUT_MS = 20_000;
+const PAYMENT_TIMEOUT_SECONDS = 120;
+/** Longer authorizations are refused, so that the fate of every payment is known within this time. */
+const MAX_VALIDITY_SECONDS = 900;
+const LOG_WINDOW = 9_000n;
+
+const hash32 = /^0x[0-9a-f]{64}$/;
+const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const uint = z.string().regex(/^\d{1,78}$/).transform(BigInt);
 
 const authorizationSchema = z.object({
   signature: z.string().regex(/^0x([0-9a-fA-F]{2})+$/).max(4096),
   authorization: z.object({
     from: z.string().regex(/^0x[0-9a-fA-F]{40}$/).transform((v) => getAddress(v)),
+    to: z.string().regex(/^0x[0-9a-fA-F]{40}$/).transform((v) => getAddress(v)),
+    value: uint,
+    validBefore: uint,
     nonce: z.string().regex(/^0x[0-9a-fA-F]{64}$/).transform((v) => v.toLowerCase() as Hex),
   }),
 });
+
+const RETRY = "Retry with the same payment and retrieval nonce; it cannot be charged twice. Do not sign another payment";
+
+type Outcome =
+  | ({ status: "paid" } & Transfer)
+  | { status: "void"; reason: string }
+  /** Seen, but not yet deep enough. */
+  | { status: "confirming" }
+  /** Unspent, and can still be spent. */
+  | { status: "unused" };
 
 /** Runs settlement in this process with the operator's own gas wallet, using the official x402 facilitator code. */
 function selfHostedFacilitator(config: Config, key: Hex, chain: ChainContext): FacilitatorClient {
@@ -122,167 +153,251 @@ export class PaymentGate {
     if (actual !== expected) throw new CanonError("PAYMENT_ERROR", "USDG signing domain does not match X402_ASSET_NAME and X402_ASSET_VERSION");
     try {
       await this.#server.initialize();
-      await this.#requirements(1n);
+      await this.#requirements(1n, this.#payTo);
     } catch (error) {
       throw new CanonError("UPSTREAM_UNAVAILABLE", `The x402 facilitator is unreachable or does not support exact payments on ${this.network}`, { cause: error });
     }
   }
 
-  #requirements(units: bigint): Promise<PaymentRequirements[]> {
+  #requirements(units: bigint, payTo: string): Promise<PaymentRequirements[]> {
     return this.#server.buildPaymentRequirements({
       scheme: "exact",
       network: this.network,
-      payTo: this.#payTo,
+      payTo,
       price: {
         amount: units.toString(),
         asset: this.config.chain.usdg,
         extra: { name: this.config.env.X402_ASSET_NAME, version: this.config.env.X402_ASSET_VERSION },
       },
-      maxTimeoutSeconds: 120,
+      maxTimeoutSeconds: PAYMENT_TIMEOUT_SECONDS,
     });
   }
 
-  async begin(input: { kind: string; description: string; url: string; units: bigint; payment: unknown }): Promise<PaymentSession> {
+  async #demand(input: Pick<PaidRequest, "units" | "url" | "description">, error: string): Promise<PaymentRequiredError> {
     await this.ready();
-    const accepts = await this.#requirements(input.units);
-    const demand = async (error: string) =>
-      new PaymentRequiredError(
-        await this.#server.createPaymentRequiredResponse(accepts, { url: input.url, description: input.description, mimeType: "application/json" }, error),
-      );
-    if (!input.payment) throw await demand(`This call costs ${amountFromUnits(input.units, 6).decimal} USDG`);
+    const accepts = await this.#requirements(input.units, this.#payTo);
+    return new PaymentRequiredError(
+      await this.#server.createPaymentRequiredResponse(accepts, { url: input.url, description: input.description, mimeType: "application/json" }, error),
+    );
+  }
 
+  /**
+   * Finds or starts the payment for a request. A payment already on record is recognized before anything else, prices
+   * included, so a retry always reaches its own response. Null if the call is free.
+   */
+  async open(input: PaidRequest): Promise<HeldPayment | null> {
+    if (input.payment === undefined) {
+      if (input.units === 0n) return null;
+      throw await this.#demand(input, `This call costs ${amountFromUnits(input.units, 6).decimal} USDG. Send a secret retrieval nonce of your own with the payment (X-Canon-Retrieval-Nonce over REST, _meta["canon/retrieval-nonce"] over MCP)`);
+    }
     const payload = input.payment as PaymentPayload;
-    const parsed = authorizationSchema.safeParse(payload.payload);
-    if (payload.x402Version !== 2 || !parsed.success) throw await demand("Expected an x402 v2 exact payment with an EIP-3009 authorization");
-    const requirements = this.#server.findMatchingRequirements(accepts, payload);
-    if (!requirements) throw await demand("The payment does not match the current terms");
+    const parsed = authorizationSchema.safeParse(payload?.payload);
+    if (payload?.x402Version !== 2 || !parsed.success) throw await this.#demand(input, "Expected an x402 v2 exact payment with an EIP-3009 authorization");
+    const { signature, authorization } = parsed.data;
+    const { from: payer, nonce } = authorization;
+    const { retrievalNonce } = input;
+    if (retrievalNonce === undefined || !hash32.test(retrievalNonce) || retrievalNonce === zeroHash || retrievalNonce === nonce)
+      throw new CanonError("INVALID_REQUEST", "A paid request needs your own random retrieval nonce (0x and 64 lowercase hex digits, different from the payment nonce). It was not charged");
 
-    const { from: payer, nonce } = parsed.data.authorization;
-    const claim = await this.store.claimPayment({
-      payer,
-      authorizationNonce: nonce,
-      authorizationKey: `${this.network}:${requirements.asset}:${payer}:${nonce}`.toLowerCase(),
-      signatureHash: keccak256(stringToHex(parsed.data.signature.toLowerCase())),
-      kind: input.kind,
-      network: requirements.network,
-      asset: requirements.asset,
-      payTo: requirements.payTo,
-      amountUnits: requirements.amount,
-      claimedAtBlock: (await rpc(this.chain.client.getBlockNumber({ cacheTime: 0 }))).toString(),
-    });
-    if (claim.outcome === "used") throw await demand("This payment authorization was already used");
-    if (claim.outcome === "busy") throw new CanonError("NONCE_REUSED", "This payment is already being processed; retry shortly");
-    const { payment } = claim;
+    const authorizationKey = `${this.network}:${this.config.chain.usdg}:${payer}:${nonce}`.toLowerCase();
+    const signatureHash = keccak256(stringToHex(signature.toLowerCase()));
+    // One hash over all three, so a match proves them together and a mismatch does not say which part was wrong.
+    const retrievalHash = keccak256(stringToHex(`CANON retrieval\n${authorizationKey}\n${input.requestHash}\n${retrievalNonce}`));
+    const lease = randomUUID();
 
-    // A resumed payment may have settled before the earlier attempt failed. If so, do not charge again.
-    let earlier: Settlement["confirmed"] | null = null;
-    if (claim.outcome === "resumed") {
-      try {
-        earlier = await this.#findSettlement(payment);
-      } catch (error) {
-        await this.store.updatePayment(payment.id, { status: "failed", failureReason: "Could not check for an earlier settlement" });
-        throw error;
-      }
-    }
-    if (!earlier) {
-      let reason: string | undefined;
-      try {
-        const result = await this.#server.verifyPayment(payload, requirements);
-        if (!result.isValid || !result.payer || !isAddressEqual(result.payer as Address, payer)) reason = result.invalidReason ?? "invalid payment";
-      } catch (error) {
-        this.log.warn({ err: error }, "facilitator verify failed");
-        await this.store.releasePayment(payment.id);
-        throw new CanonError("UPSTREAM_UNAVAILABLE", "The x402 facilitator could not verify the payment; it was not charged", { cause: error });
-      }
-      if (reason) {
-        await this.store.releasePayment(payment.id);
-        throw await demand(`Payment verification failed: ${reason}`);
-      }
+    let row = await this.store.findPayment({ authorizationKey });
+    if (!row) {
+      if (input.units === 0n) return null;
+      const refuse = (reason: string) => this.#demand(input, reason);
+      await this.ready();
+      const requirements = this.#server.findMatchingRequirements(await this.#requirements(input.units, this.#payTo), payload);
+      if (!requirements || !isAddressEqual(authorization.to, this.#payTo) || authorization.value !== input.units) throw await refuse("The payment does not match the current terms");
+      if (authorization.validBefore > BigInt(Math.floor(Date.now() / 1000) + MAX_VALIDITY_SECONDS)) throw await refuse(`The authorization must expire within ${MAX_VALIDITY_SECONDS} seconds`);
+      const head = await rpc(this.chain.client.getBlockNumber({ cacheTime: 0 }));
+      const created = await this.store.claimPayment(
+        {
+          payer, authorizationNonce: nonce, authorizationKey, signatureHash, requestHash: input.requestHash, retrievalHash,
+          endpoint: input.endpoint, network: requirements.network, asset: requirements.asset, payTo: requirements.payTo, amountUnits: requirements.amount,
+          validBefore: Number(authorization.validBefore),
+          // A margin, because another RPC node may be a few blocks behind this one.
+          claimedAtBlock: (head > 100n ? head - 100n : 0n).toString(),
+        },
+        lease,
+      );
+      if (created) return this.#verified(this.#hold(created, payload, lease), input);
+      row = await this.store.findPayment({ authorizationKey });
+      if (!row) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly");
     }
 
+    // The payer, nonce and signature are public once settled. Only the retrieval nonce proves who is asking.
+    const matches = [same(row.signatureHash, signatureHash), same(row.retrievalHash, retrievalHash)];
+    if (matches.includes(false)) throw new CanonError("PAYMENT_MISMATCH", "This payment was made for a different request or with a different retrieval nonce");
+    if (!["claimed", "prepared", "settling", "settled"].includes(row.status)) return { row, payload, lease, release: async () => {} };
+    const held = await this.store.lease(row.id, lease);
+    if (!held) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly with the same payment");
+    const session = this.#hold(held, payload, lease);
+    return held.status === "claimed" ? this.#verified(session, input) : session;
+  }
+
+  /** Renews the lease while the request runs, so only a crash lets it lapse. */
+  #hold(row: PaymentRow, payload: PaymentPayload, lease: string): HeldPayment {
+    const heartbeat = setInterval(() => this.store.lease(row.id, lease).catch((err) => this.log.warn({ err }, "could not renew a payment lease")), LEASE_MS / 3);
+    heartbeat.unref();
     return {
-      id: payment.id,
-      abandon: () => (earlier ? this.store.updatePayment(payment.id, { status: "settled", ...earlier }) : this.store.releasePayment(payment.id)),
-      collect: async () => {
-        const settlement = earlier ?? (await this.#settle(payload, requirements, payment, demand));
-        return {
-          confirmed: settlement,
-          response: { success: true, payer, transaction: settlement.transactionHash, network: this.network, amount: payment.amountUnits },
-        };
+      row, payload, lease,
+      release: async () => {
+        clearInterval(heartbeat);
+        await this.store.unlease(row.id, lease).catch((err) => this.log.warn({ err }, "could not release a payment lease"));
       },
     };
   }
 
-  async #settle(
-    payload: PaymentPayload,
-    requirements: PaymentRequirements,
-    payment: PaymentRow,
-    demand: (error: string) => Promise<PaymentRequiredError>,
-  ): Promise<Settlement["confirmed"]> {
-    let transaction: Hex | null = null;
-    let reason = "settlement failed";
-    // Without an answer, the transfer may still land after we have looked for it.
-    let answered = true;
+  /** Has the facilitator check the signature and balance. Nothing has been charged at this point. */
+  async #verified(held: HeldPayment, input: PaidRequest): Promise<HeldPayment> {
+    const { row, payload } = held;
+    let reason: string | undefined;
+    let failure: unknown;
     try {
-      const result = await this.#server.settlePayment(payload, requirements);
-      if (/^0x[0-9a-fA-F]{64}$/.test(result.transaction)) transaction = result.transaction as Hex;
-      if (!result.success) reason = result.errorReason ?? reason;
+      await this.ready();
+      const [requirements] = await this.#requirements(BigInt(row.amountUnits), row.payTo);
+      const result = await this.#server.verifyPayment(payload, requirements as PaymentRequirements);
+      if (!result.isValid || !result.payer || !isAddressEqual(result.payer as Address, row.payer as Address)) reason = result.invalidReason ?? "invalid payment";
     } catch (error) {
-      if (error instanceof SettleError) reason = error.errorReason ?? reason;
-      else answered = false;
-      this.log.warn({ err: error }, "facilitator settle failed");
+      failure = error;
     }
-    // The facilitator's word is not enough in either direction. The chain decides.
-    const unconfirmed = async (cause?: unknown) => {
-      await this.store.updatePayment(payment.id, { status: "settled", failureReason: "awaiting onchain confirmation" });
-      return new CanonError("PAYMENT_ERROR", "Settlement could not be confirmed onchain yet. Retry with the same payment; it cannot be charged twice.", { cause });
+    if (!failure && !reason) return held;
+    await this.abandon(held);
+    if (reason) throw await this.#demand(input, `Payment verification failed: ${reason}`);
+    this.log.warn({ err: failure }, "facilitator verify failed");
+    throw new CanonError("UPSTREAM_UNAVAILABLE", "The x402 facilitator could not verify the payment; it was not charged", { cause: failure });
+  }
+
+  /** For when no response could be produced. The payer is not charged and can use the authorization again. */
+  async abandon(held: HeldPayment): Promise<void> {
+    await this.store.releasePayment(held.row.id, held.lease);
+    await held.release();
+  }
+
+  /** The error for a payment that will never happen. This is the only case in which signing a new one is right. */
+  async voided(row: PaymentRow, input: PaidRequest): Promise<PaymentRequiredError> {
+    return this.#demand({ ...input, units: input.units || BigInt(row.amountUnits) }, `This payment was not taken: ${row.failureReason}. Sign a new one`);
+  }
+
+  /**
+   * Collects a prepared payment and proves onchain that it arrived. Submitting the same authorization again is safe,
+   * because the token accepts it once. Returns the row as settled, signed or void, and throws while that is unknown.
+   */
+  async settle({ row: held, payload }: HeldPayment): Promise<PaymentRow> {
+    let row = held;
+    let reason = "";
+    let outcome: Outcome = { status: "unused" };
+    try {
+      // An earlier attempt may have moved the money. The chain says so before anything is sent again.
+      if (row.status === "settling") outcome = await this.#wait(row, null);
+      else row = await this.store.markSettling(row.id);
+      if (outcome.status === "unused") {
+        let hint: Hex | null = null;
+        try {
+          await this.ready();
+          const [requirements] = await this.#requirements(BigInt(row.amountUnits), row.payTo);
+          const result = await this.#server.settlePayment(payload, requirements as PaymentRequirements);
+          if (result.success && /^0x[0-9a-fA-F]{64}$/.test(result.transaction)) hint = result.transaction as Hex;
+          else reason = result.errorReason ?? "";
+        } catch (error) {
+          if (error instanceof SettleError) reason = error.errorReason ?? "";
+          this.log.warn({ err: error, payment: row.id }, "facilitator settle failed");
+        }
+        // The facilitator's word is not enough in either direction. The chain decides.
+        outcome = await this.#wait(row, hint);
+      }
+    } catch (error) {
+      if (!(error instanceof CanonError)) throw error;
+      throw new CanonError("PAYMENT_ERROR", `Settlement could not be confirmed onchain yet. ${RETRY}.`, { cause: error });
+    }
+    const resolved = await this.#apply(row, outcome);
+    if (resolved) return resolved;
+    if (outcome.status === "confirming") throw new CanonError("PAYMENT_ERROR", `The payment is waiting for confirmations. ${RETRY}.`);
+    throw new CanonError("PAYMENT_ERROR", `The payment has not settled${reason && ` (${reason})`}. ${RETRY} before ${new Date(row.validBefore * 1000).toISOString()}.`);
+  }
+
+  async #apply(row: PaymentRow, outcome: Outcome): Promise<PaymentRow | null> {
+    if (outcome.status === "void") {
+      this.log.info({ payment: row.id, reason: outcome.reason }, "payment is void");
+      return this.store.voidPayment(row.id, outcome.reason);
+    }
+    if (outcome.status !== "paid") return null;
+    const { status: _, ...transfer } = outcome;
+    return this.store.markSettled(row.id, transfer);
+  }
+
+  /** Observes until the outcome is final or time runs out. `hint` is the transaction the facilitator named, if any. */
+  async #wait(row: PaymentRow, hint: Hex | null): Promise<Outcome> {
+    const deadline = Date.now() + CONFIRMATION_TIMEOUT_MS;
+    for (;;) {
+      const outcome = await this.#observe(row);
+      if (outcome.status === "paid" || outcome.status === "void" || Date.now() > deadline) return outcome;
+      // Unspent although the named transaction is mined means that it was some other transaction.
+      if (outcome.status === "unused" && !(hint && (await this.#isPending(hint)))) return outcome;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+
+  async #isPending(hash: Hex): Promise<boolean> {
+    const missing = (error: unknown) => {
+      if ((error as Error).name === "TransactionReceiptNotFoundError") return null;
+      throw error;
     };
-    let confirmed: Settlement["confirmed"] | null = null;
-    let doubt: unknown;
-    if (transaction) confirmed = await this.#confirm(payment, transaction).catch((error) => ((doubt = error), null));
-    try {
-      // A wrong hash must not hide a real transfer, so also look for the authorization itself.
-      confirmed ??= await this.#findSettlement(payment);
-    } catch (error) {
-      throw await unconfirmed(error);
-    }
-    if (confirmed) {
-      // Saved before delivery, so a crash from here on cannot lose track of the payer's money.
-      await this.store.updatePayment(payment.id, confirmed);
-      return confirmed;
-    }
-    if (doubt || !answered) throw await unconfirmed(doubt);
-    await this.store.updatePayment(payment.id, { status: "failed", failureReason: reason });
-    throw await demand(`Payment was not settled: ${reason}`);
+    return (await rpc(this.chain.client.getTransactionReceipt({ hash }).catch(missing))) === null;
   }
 
-  /** Checks that the transaction moved exactly this payment, using exactly this authorization. Null if it did not. */
-  async #confirm(payment: PaymentRow, hash: Hex): Promise<Settlement["confirmed"] | null> {
-    const receipt = await rpc(this.chain.client.waitForTransactionReceipt({ hash, timeout: 20_000, pollingInterval: 500 }));
-    if (receipt.status !== "success") return null;
-    const logs = parseEventLogs({ abi: usdgAbi, logs: receipt.logs }).filter((log) => isAddressEqual(log.address, payment.asset as Address));
-    const used = logs.some(
-      (log) => log.eventName === "AuthorizationUsed" && isAddressEqual(log.args.authorizer, payment.payer as Address) && log.args.nonce === payment.authorizationNonce,
-    );
-    const paid = logs.some(
-      (log) =>
-        log.eventName === "Transfer" && isAddressEqual(log.args.from, payment.payer as Address) &&
-        isAddressEqual(log.args.to, payment.payTo as Address) && log.args.value === BigInt(payment.amountUnits),
-    );
-    return used && paid ? { transactionHash: receipt.transactionHash, blockNumber: receipt.blockNumber.toString() } : null;
-  }
-
-  async #findSettlement(payment: PaymentRow): Promise<Settlement["confirmed"] | null> {
+  /**
+   * What the chain says about an authorization, read at the required depth. Sends nothing. A payment counts only if
+   * the transfer made by this exact authorization has the agreed payer, recipient and amount.
+   */
+  async #observe(row: PaymentRow): Promise<Outcome> {
     const { client } = this.chain;
-    const args = { authorizer: payment.payer as Address, nonce: payment.authorizationNonce as Hex };
-    const address = payment.asset as Address;
-    const used = await rpc(client.readContract({ address, abi: usdgAbi, functionName: "authorizationState", args: [args.authorizer, args.nonce] }));
-    if (!used) return null;
-    if (payment.transactionHash) {
-      const known = await this.#confirm(payment, payment.transactionHash as Hex);
-      if (known) return known;
+    await this.chain.assertChain();
+    const [address, authorizer, nonce] = [row.asset as Address, row.payer as Address, row.authorizationNonce as Hex];
+    const head = await rpc(client.getBlockNumber({ cacheTime: 0 }));
+    const margin = BigInt(this.config.env.X402_CONFIRMATIONS - 1);
+    const depth = head > margin ? head - margin : 0n;
+    const spentAt = (blockNumber: bigint) => rpc(client.readContract({ address, abi: usdgAbi, functionName: "authorizationState", args: [authorizer, nonce], blockNumber }));
+    const [spent, spentNow, block] = await Promise.all([spentAt(depth), spentAt(head), rpc(client.getBlock({ blockNumber: depth }))]);
+    if (!spent) {
+      if (spentNow) return { status: "confirming" };
+      // Block times only increase, so from here on the token refuses it.
+      return block.timestamp >= BigInt(row.validBefore) ? { status: "void", reason: "the authorization expired unused" } : { status: "unused" };
     }
-    const [event] = await rpc(client.getContractEvents({ address, abi: usdgAbi, eventName: "AuthorizationUsed", args, fromBlock: BigInt(payment.claimedAtBlock), toBlock: "latest" }));
-    return event ? this.#confirm(payment, event.transactionHash) : null;
+    for (let from = BigInt(row.claimedAtBlock); from <= depth; from += LOG_WINDOW) {
+      const to = from + LOG_WINDOW - 1n;
+      const range = { address, abi: usdgAbi, args: { authorizer, nonce }, fromBlock: from, toBlock: to < depth ? to : depth } as const;
+      const [[used], [cancelled]] = await rpc(
+        Promise.all([client.getContractEvents({ ...range, eventName: "AuthorizationUsed" }), client.getContractEvents({ ...range, eventName: "AuthorizationCanceled" })]),
+      );
+      if (cancelled) return { status: "void", reason: "the payer cancelled the authorization" };
+      if (!used) continue;
+      const receipt = await rpc(client.getTransactionReceipt({ hash: used.transactionHash }));
+      const match = matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: row.payTo as Address, amount: BigInt(row.amountUnits), authorizationNonce: nonce });
+      if (match) return { status: "paid", transactionHash: receipt.transactionHash, transferLogIndex: match.logIndex, blockNumber: receipt.blockNumber.toString() };
+      return { status: "void", reason: `the payer's nonce was spent on something else, in ${receipt.transactionHash}` };
+    }
+    // Spent, but the event is not visible yet, for example on a lagging RPC node.
+    return { status: "confirming" };
+  }
+
+  /** Settles the books of interrupted payments by watching the chain. Never submits a payment. */
+  async reconcile(): Promise<void> {
+    for (const { id } of await this.store.unresolvedPayments(50)) {
+      const lease = randomUUID();
+      const row = await this.store.lease(id, lease);
+      if (!row) continue;
+      try {
+        if (row.status === "prepared" || row.status === "settling") await this.#apply(row, await this.#observe(row));
+      } catch (err) {
+        this.log.warn({ err, payment: id }, "could not check an unresolved payment");
+      } finally {
+        await this.store.unlease(id, lease);
+      }
+    }
   }
 }

@@ -1,9 +1,8 @@
 import { type Address, encodeAbiParameters, erc20Abi, getAddress, isAddressEqual, keccak256, parseAbi, zeroAddress } from "viem";
 import { z } from "zod";
 import { type Amount, amountFromUnits, ratio } from "../decimal.js";
-import { assessFreshness } from "../envelope.js";
+import type { HandlerResult } from "../envelope.js";
 import { CanonError } from "../errors.js";
-import type { HandlerResult } from "../normalize/index.js";
 import { type ChainConfig, type ChainContext, chainSource, optionalRead, rpc, takeSnapshot } from "./config.js";
 import { type TokenInfo, requireToken } from "./tokens.js";
 import { addressInput } from "./wallet.js";
@@ -289,6 +288,7 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
       blockNumber: snapshot.blockNumber.toString(),
     },
     sources: [chainSource(snapshot, `${config.explorerUrl}/token/${input.token}`)],
-    freshness: assessFreshness(snapshot.observedAt, 120, new Date()),
+    checks: ["chain_id", "tokens_are_erc20", "pools_at_one_block"],
+    warnings: [],
   };
 }

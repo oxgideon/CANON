@@ -1,4 +1,4 @@
-import { CanonError, ENVELOPE_KINDS, useEnvironmentProxy } from "@canon/core";
+import { CanonError, ENDPOINT_PATHS, useEnvironmentProxy } from "@canon/core";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -22,14 +22,16 @@ declare module "fastify" {
   }
 }
 
+const MAINTENANCE_INTERVAL_MS = 30_000;
+
 const receiptsQuery = z.strictObject({
   limit: z.coerce.number().int().min(1).max(100).default(25),
   cursor: z.string().max(64).optional(),
-  kind: z.enum(ENVELOPE_KINDS).optional(),
+  endpoint: z.enum(ENDPOINT_PATHS).optional(),
   paid: z.enum(["true", "false"]).transform((v) => v === "true").optional(),
 });
 
-export async function buildApp(config: Config, store: Store): Promise<{ app: FastifyInstance; service: CanonService }> {
+export async function buildApp(config: Config, store: Store, logStream?: { write(line: string): void }): Promise<{ app: FastifyInstance; service: CanonService }> {
   const { env } = config;
   if (env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
   const app = Fastify({
@@ -38,8 +40,9 @@ export async function buildApp(config: Config, store: Store): Promise<{ app: Fas
     bodyLimit: 4_000_000,
     logger: {
       level: env.LOG_LEVEL,
+      ...(logStream && { stream: logStream }),
       redact: {
-        paths: ["authorization", "cookie", '["payment-signature"]', '["x-canon-signature"]'].map((k) => `req.headers${k.startsWith("[") ? k : `.${k}`}`),
+        paths: ["authorization", "cookie", '["payment-signature"]', '["x-canon-signature"]', '["x-canon-retrieval-nonce"]'].map((k) => `req.headers${k.startsWith("[") ? k : `.${k}`}`),
         censor: "[redacted]",
       },
       serializers: {
@@ -93,7 +96,8 @@ export async function buildApp(config: Config, store: Store): Promise<{ app: Fas
     const { status, body } = publicError(error);
     if (status >= 500) request.log[status === 500 ? "error" : "warn"]({ err: error }, "request failed");
     if (status === 429 && !reply.hasHeader("retry-after")) reply.header("Retry-After", "60");
-    return reply.status(status).send({ ...body, requestId: request.id });
+    if (body.error.code === "PAYMENT_IN_PROGRESS" || body.error.code === "PAYMENT_ERROR") reply.header("Retry-After", "2");
+    return reply.status(status).header("Cache-Control", "no-store").send({ ...body, requestId: request.id });
   });
   app.setNotFoundHandler((request, reply) => reply.status(404).send({ error: { code: "NOT_FOUND", message: `No route ${request.method} ${request.url.split("?")[0]}` }, requestId: request.id }));
 
@@ -110,10 +114,13 @@ export async function buildApp(config: Config, store: Store): Promise<{ app: Fas
             throw new CanonError("INVALID_REQUEST", "PAYMENT-SIGNATURE is not a valid x402 payment payload");
           }
         }
-        const nonce = request.headers["x-canon-nonce"];
+        const one = (name: string) => {
+          const value = request.headers[name];
+          return typeof value === "string" ? value : undefined;
+        };
         const input = endpoint.method === "GET" ? request.query : request.body;
         const { envelope, receiptId, settlement } = await service.call(endpoint, input, {
-          access: request.access, transport: "rest", payment, nonce: typeof nonce === "string" ? nonce : undefined,
+          access: request.access, transport: "rest", payment, nonce: one("x-canon-nonce"), retrievalNonce: one("x-canon-retrieval-nonce"),
         });
         if (settlement) reply.header("PAYMENT-RESPONSE", encodePaymentResponseHeader(settlement));
         return reply.header("X-Canon-Receipt", receiptId).header("Cache-Control", "no-store").send(envelope);
@@ -150,6 +157,14 @@ export async function buildApp(config: Config, store: Store): Promise<{ app: Fas
   app.get("/openapi.json", () => spec);
   app.get("/llms.txt", (_, reply) => reply.type("text/plain; charset=utf-8").send(guide));
 
+  let maintaining: Promise<void> | null = null;
+  const maintain = () => (maintaining ??= service.maintain().catch((err) => app.log.error({ err }, "payment housekeeping failed")).finally(() => (maintaining = null)));
+  const maintenance = setInterval(maintain, MAINTENANCE_INTERVAL_MS);
+  app.addHook("onReady", async () => void maintain());
+  app.addHook("onClose", async () => {
+    clearInterval(maintenance);
+    await maintaining;
+  });
   if (env.CHECKPOINT_INTERVAL_SECONDS > 0) {
     const timer = setInterval(() => service.checkpoints.commit().catch((err) => app.log.error({ err }, "checkpoint failed")), env.CHECKPOINT_INTERVAL_SECONDS * 1000);
     app.addHook("onClose", async () => clearInterval(timer));

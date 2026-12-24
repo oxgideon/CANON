@@ -3,6 +3,7 @@ import { assertPublicHttpsUrl, DEFAULT_HTTP, isPublicAddress } from "../src/http
 import { normalize, normalizeInput } from "../src/normalize/index.js";
 import { normalizeCsv, normalizeFeed, normalizeJson, normalizeXml } from "../src/normalize/parsers.js";
 import { normalizeEdgar } from "../src/normalize/edgar.js";
+import { buildPayload } from "../src/payload.js";
 import { canonicalJson } from "../src/json.js";
 
 const limit = 100;
@@ -21,7 +22,7 @@ describe("csv", () => {
   it("leaves ambiguous columns alone and says so", () => {
     const out = normalizeCsv("d,m,n\n03/04/2026,$1,1\n04/05/2026,€2,2\n05/06/2026,$3,x\n", { limit });
     expect(out.records[0]).toEqual({ d: "03/04/2026", m: "$1", n: "1" });
-    expect(out.warnings).toHaveLength(3);
+    expect(out.warnings.map((w) => [w.code, w.field])).toEqual([["ambiguous_dates", "d"], ["mixed_units", "m"], ["mostly_numeric", "n"]]);
   });
   it("detects delimiters, disambiguates headers and applies the limit", () => {
     const out = normalizeCsv("a;A;\n1;2;3\n4;5;6\n", { limit: 1 });
@@ -119,7 +120,8 @@ describe("normalize()", () => {
     const out = await normalize(normalizeInput.parse({ format: "json", content: "[1]" }), config);
     expect(out.request).toMatchObject({ format: "json", contentHash: out.sources[0]?.contentHash });
     expect(out.request).not.toHaveProperty("content");
-    expect(out.freshness.status).toBe("unknown");
+    expect(out.sources).toMatchObject([{ type: "inline", role: "data", observedAt: null }]);
+    expect(buildPayload("/v1/normalize", out)).toMatchObject({ sourceType: "inline", observedAt: null, isStale: true });
   });
   it("reports a missing SEC identity instead of guessing", async () => {
     await expect(normalize(normalizeInput.parse({ format: "sec-edgar", cik: "320193" }), config)).rejects.toMatchObject({ code: "SOURCE_NOT_CONFIGURED" });

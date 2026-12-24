@@ -82,7 +82,7 @@ export function assertPublicHttpsUrl(raw: string): URL {
 export async function fetchDocument(
   rawUrl: string,
   options: HttpOptions,
-  extra: { name?: string; headers?: Record<string, string>; redactParams?: string[] } = {},
+  extra: { name?: string; maxAgeSeconds: number; role?: Source["role"]; headers?: Record<string, string>; redactParams?: string[] },
 ): Promise<FetchedDocument> {
   const dispatcher = options.useEnvProxy ? (envProxy ??= new EnvHttpProxyAgent()) : publicOnly;
   const started = Date.now();
@@ -128,10 +128,12 @@ export async function fetchDocument(
         text: decode(bytes, String(response.headers["content-type"] ?? "")),
         source: {
           name: extra.name ?? url.hostname,
-          type: "http",
+          type: "web",
+          role: extra.role ?? "data",
           locator: locator.href,
           fetchedAt: new Date().toISOString(),
           observedAt: Number.isNaN(modified) ? null : new Date(modified).toISOString(),
+          maxAgeSeconds: extra.maxAgeSeconds,
           latencyMs: Date.now() - started,
           blockNumber: null,
           contentHash: keccak256(bytes),

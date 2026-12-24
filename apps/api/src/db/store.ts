@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import type { Client, TransactionMode } from "@libsql/client";
 import { type SQL, and, asc, count, desc, eq, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
 import * as pgSchema from "./schema.pg.js";
@@ -24,6 +25,52 @@ export interface Receipt {
 
 const folder = (dialect: string) => fileURLToPath(new URL(`../../migrations/${dialect}`, import.meta.url));
 
+/**
+ * SQLite allows one writer, and its driver would block or fail rather than wait. So work waits its turn here, and a
+ * transaction keeps its turn until it ends.
+ */
+function queued(client: Client): Client {
+  let last: Promise<unknown> = Promise.resolve();
+  const turn = async () => {
+    const before = last;
+    let done = () => {};
+    last = new Promise<void>((resolve) => (done = resolve));
+    await before;
+    return done;
+  };
+  const once = <A extends unknown[], R>(work: (...args: A) => Promise<R>) => async (...args: A): Promise<R> => {
+    const done = await turn();
+    try {
+      return await work(...args);
+    } finally {
+      done();
+    }
+  };
+  const overrides: Partial<Client> = {
+    execute: once((client.execute as (...args: never[]) => ReturnType<Client["execute"]>).bind(client)) as Client["execute"],
+    batch: once(client.batch.bind(client)),
+    migrate: once(client.migrate.bind(client)),
+    async transaction(mode?: TransactionMode) {
+      const done = await turn();
+      try {
+        const tx = await client.transaction(mode ?? "write");
+        const close = tx.close.bind(tx);
+        const ending = (end: () => Promise<void>) => () => end().finally(done);
+        return Object.assign(tx, { commit: ending(tx.commit.bind(tx)), rollback: ending(tx.rollback.bind(tx)), close: () => (close(), done()) });
+      } catch (error) {
+        done();
+        throw error;
+      }
+    },
+  };
+  return new Proxy(client, {
+    get: (target, name) => {
+      const value = overrides[name as keyof Client] ?? Reflect.get(target, name, target);
+      return typeof value === "function" && !(name in overrides) ? value.bind(target) : value;
+    },
+  });
+}
+
 export async function openStore(url: string): Promise<Store> {
   if (url.startsWith("postgres")) {
     const { default: pg } = await import("pg");
@@ -37,22 +84,29 @@ export async function openStore(url: string): Promise<Store> {
   const { createClient } = await import("@libsql/client");
   const { drizzle } = await import("drizzle-orm/libsql");
   const { migrate } = await import("drizzle-orm/libsql/migrator");
-  const client = createClient({ url });
+  // The timeout is for other processes, such as the command-line tools.
+  const client = queued(createClient({ url, timeout: 5000 }));
   if (url.startsWith("file:")) await client.execute("PRAGMA journal_mode = WAL");
   const db = drizzle(client, { schema: sqliteSchema });
   await migrate(db, { migrationsFolder: folder("sqlite") });
   return new Store(db, sqliteSchema, async () => client.close());
 }
 
-export type Claim =
-  | { outcome: "new"; payment: PaymentRow }
-  /** An earlier attempt with this authorization did not finish, and may have moved money. */
-  | { outcome: "resumed"; payment: PaymentRow }
-  | { outcome: "used" }
-  | { outcome: "busy" };
+export type NewPayment = Pick<
+  PaymentRow,
+  "payer" | "authorizationNonce" | "authorizationKey" | "signatureHash" | "requestHash" | "retrievalHash" | "endpoint" | "network" | "asset" | "payTo" | "amountUnits" | "validBefore" | "claimedAtBlock"
+>;
+export type NewCall = Omit<CallRow, "id" | "createdAt" | "checkpointId" | "leafIndex">;
+export interface Transfer {
+  transactionHash: string;
+  transferLogIndex: number;
+  blockNumber: string;
+}
 
-/** Longer than any request can take (queue, read, facilitator and confirmation limits together), so a live one is never resumed. */
-const ABANDONED_MS = 300_000;
+/** A live request renews its lease well within this time, so a longer silence means that it crashed. */
+export const LEASE_MS = 15_000;
+/** How long a paid response that nobody has collected is kept. After that a refund is due. */
+export const UNSIGNED_RETENTION_MS = 30 * 86_400_000;
 
 export class Store {
   constructor(
@@ -75,75 +129,175 @@ export class Store {
     await this.db.delete(this.t.nonces).where(eq(this.t.nonces.nonce, nonce));
   }
 
-  /** Takes exclusive hold of an authorization, so concurrent requests cannot both spend it. */
-  async claimPayment(input: Omit<PaymentRow, "id" | "status" | "transactionHash" | "blockNumber" | "failureReason" | "createdAt" | "updatedAt">): Promise<Claim> {
+  async findPayment(key: { authorizationKey: string } | { id: string }): Promise<PaymentRow | null> {
     const { payments } = this.t;
-    const now = Date.now();
-    const [created] = await this.db
-      .insert(payments)
-      .values({ ...input, id: randomUUID(), status: "pending", createdAt: now, updatedAt: now })
-      .onConflictDoNothing()
-      .returning();
-    if (created) return { outcome: "new", payment: created };
-    const [existing] = await this.db.select().from(payments).where(eq(payments.authorizationKey, input.authorizationKey));
-    if (!existing) return { outcome: "busy" };
-    // The payer and nonce become public once settled. Only the holder of the original request may resume it.
-    if (existing.status === "paid" || existing.signatureHash !== input.signatureHash || existing.kind !== input.kind) return { outcome: "used" };
-    const [resumed] = await this.db
-      .update(payments)
-      .set({ status: "pending", updatedAt: now })
-      .where(
-        and(
-          eq(payments.id, existing.id),
-          eq(payments.updatedAt, existing.updatedAt),
-          or(inArray(payments.status, ["settled", "failed"]), and(eq(payments.status, "pending"), lt(payments.updatedAt, now - ABANDONED_MS))),
-        ),
-      )
-      .returning();
-    return resumed ? { outcome: "resumed", payment: resumed } : { outcome: "busy" };
-  }
-
-  async updatePayment(id: string, change: Partial<Pick<PaymentRow, "status" | "transactionHash" | "blockNumber" | "failureReason">>): Promise<void> {
-    await this.db.update(this.t.payments).set({ ...change, updatedAt: Date.now() }).where(eq(this.t.payments.id, id));
-  }
-
-  async findPayment(authorizationNonce: string): Promise<PaymentRow | null> {
-    const [row] = await this.db.select().from(this.t.payments).where(eq(this.t.payments.authorizationNonce, authorizationNonce.toLowerCase())).limit(1);
+    const [row] = await this.db.select().from(payments).where("id" in key ? eq(payments.id, key.id) : eq(payments.authorizationKey, key.authorizationKey));
     return row ?? null;
   }
 
-  /** Forgets an authorization that was never submitted for settlement, so the payer can use it again. */
-  async releasePayment(id: string): Promise<void> {
-    await this.db.delete(this.t.payments).where(and(eq(this.t.payments.id, id), eq(this.t.payments.status, "pending")));
+  /** Records an authorization the first time it is seen, held by `lease`. Null if it was seen before. */
+  async claimPayment(input: NewPayment, lease: string): Promise<PaymentRow | null> {
+    const now = Date.now();
+    const [row] = await this.db
+      .insert(this.t.payments)
+      .values({ ...input, id: randomUUID(), status: "claimed", lease, leaseUntil: now + LEASE_MS, createdAt: now, updatedAt: now })
+      .onConflictDoNothing()
+      .returning();
+    return row ?? null;
   }
 
-  /** Records a delivered response, together with its confirmed payment if there was one. */
-  async recordCall(call: Omit<CallRow, "id" | "checkpointId" | "leafIndex">, paid?: { transactionHash: string; blockNumber: string }): Promise<string> {
-    const id = randomUUID();
-    await this.db.transaction(async (tx) => {
-      if (call.paymentId && paid)
-        await tx.update(this.t.payments).set({ ...paid, status: "paid", failureReason: null, updatedAt: Date.now() }).where(eq(this.t.payments.id, call.paymentId));
-      await tx.insert(this.t.calls).values({ ...call, id });
+  /**
+   * Takes or renews the lease. Null if another request holds it. The lease only avoids duplicate work: what keeps the
+   * outcome single is that every step below applies only from the state it expects.
+   */
+  async lease(id: string, lease: string): Promise<PaymentRow | null> {
+    const { payments } = this.t;
+    const now = Date.now();
+    const [row] = await this.db
+      .update(payments)
+      .set({ lease, leaseUntil: now + LEASE_MS })
+      .where(and(eq(payments.id, id), or(lt(payments.leaseUntil, now), eq(payments.lease, lease))))
+      .returning();
+    return row ?? null;
+  }
+
+  async unlease(id: string, lease: string): Promise<void> {
+    await this.db.update(this.t.payments).set({ lease: null, leaseUntil: 0 }).where(and(eq(this.t.payments.id, id), eq(this.t.payments.lease, lease)));
+  }
+
+  /** Forgets an authorization that was never submitted, so the payer can use it again. */
+  async releasePayment(id: string, lease: string): Promise<void> {
+    const { payments } = this.t;
+    await this.db.delete(payments).where(and(eq(payments.id, id), eq(payments.lease, lease), eq(payments.status, "claimed")));
+  }
+
+  async #move(db: Pick<Tx, "update">, id: string, from: PaymentRow["status"][], change: Partial<PaymentRow>): Promise<PaymentRow | null> {
+    const { payments } = this.t;
+    const [row] = await db.update(payments).set({ ...change, updatedAt: Date.now() }).where(and(eq(payments.id, id), inArray(payments.status, from))).returning();
+    return row ?? null;
+  }
+
+  /** The row after a step, whether this caller or another one took it. */
+  async #current(id: string, moved: PaymentRow | null): Promise<PaymentRow> {
+    const row = moved ?? (await this.findPayment({ id }));
+    if (!row) throw new Error("payment row disappeared");
+    return row;
+  }
+
+  /** Fixes the exact response. The first one saved wins, and nothing can replace it. False if the client's nonce was used before. */
+  async preparePayment(id: string, content: { payload: string; payloadHash: string; responseNonce: string; clientNonce: boolean }): Promise<PaymentRow | false> {
+    const { clientNonce, ...change } = content;
+    const outcome = await this.db.transaction(async (tx) => {
+      const row = await this.#move(tx, id, ["claimed"], { ...change, status: "prepared" });
+      if (!row || !clientNonce) return row;
+      const claimed = await tx.insert(this.t.nonces).values({ nonce: change.responseNonce, createdAt: Date.now() }).onConflictDoNothing().returning();
+      if (claimed.length) return row;
+      // Undo by hand: rolling back would mean throwing.
+      await tx.update(this.t.payments).set({ status: "claimed", payload: null, payloadHash: null, responseNonce: null }).where(eq(this.t.payments.id, id));
+      return false;
     });
+    return outcome === false ? false : this.#current(id, outcome);
+  }
+
+  /** Saved before the facilitator is contacted, so a crash can never hide that money may have moved. */
+  async markSettling(id: string): Promise<PaymentRow> {
+    return this.#current(id, await this.#move(this.db, id, ["prepared"], { status: "settling" }));
+  }
+
+  /** Records a confirmed transfer. The unique index refuses a transfer that another payment already claimed. */
+  async markSettled(id: string, transfer: Transfer): Promise<PaymentRow> {
+    const { payments } = this.t;
+    const settled = { ...transfer, status: "settled" as const, failureReason: null, retainUntil: Date.now() + UNSIGNED_RETENTION_MS };
+    const moved = await this.#move(this.db, id, ["prepared", "settling"], settled);
+    // Only a payment from before responses were saved has nothing to sign.
+    if (moved && moved.payload === null) {
+      const [row] = await this.db.update(payments).set({ status: "refund_due", failureReason: "paid, but no response was saved" }).where(eq(payments.id, id)).returning();
+      return this.#current(id, row ?? null);
+    }
+    return this.#current(id, moved);
+  }
+
+  /** Ends a payment that the chain shows can no longer happen. Frees the client's nonce, which was never delivered. */
+  async voidPayment(id: string, failureReason: string): Promise<PaymentRow> {
+    const moved = await this.db.transaction(async (tx) => {
+      const row = await this.#move(tx, id, ["prepared", "settling"], { status: "void", failureReason, payload: null });
+      if (row?.responseNonce) await tx.delete(this.t.nonces).where(eq(this.t.nonces.nonce, row.responseNonce));
+      return row;
+    });
+    return this.#current(id, moved);
+  }
+
+  /** Saves the signed response and its receipt together. If another request signed first, its response stands. */
+  async recordSigned(id: string, envelope: string, call: NewCall): Promise<PaymentRow> {
+    const moved = await this.db.transaction(async (tx) => {
+      const row = await this.#move(tx, id, ["settled"], { status: "signed", envelope, payload: null, retainUntil: call.expiresAt });
+      if (row) await tx.insert(this.t.calls).values({ ...call, id: randomUUID(), createdAt: Date.now(), paymentId: id });
+      return row;
+    });
+    return this.#current(id, moved);
+  }
+
+  async recordCall(call: NewCall): Promise<string> {
+    const id = randomUUID();
+    await this.db.insert(this.t.calls).values({ ...call, id, createdAt: Date.now() });
     return id;
+  }
+
+  /** Payments that no request is working on and whose fate the chain has to decide. */
+  async unresolvedPayments(limit: number): Promise<PaymentRow[]> {
+    const { payments } = this.t;
+    return this.db.select().from(payments).where(and(inArray(payments.status, ["prepared", "settling"]), lt(payments.leaseUntil, Date.now()))).orderBy(asc(payments.updatedAt)).limit(limit);
+  }
+
+  /** Applies the retention policy. Returns the payments for which a refund has just become due. */
+  async purge(now = Date.now()): Promise<PaymentRow[]> {
+    const { payments } = this.t;
+    await this.db.update(payments).set({ envelope: null }).where(and(eq(payments.status, "signed"), sql`${payments.envelope} is not null`, lt(payments.retainUntil, now)));
+    // Never submitted, so nothing was charged.
+    await this.db.delete(payments).where(and(eq(payments.status, "claimed"), lt(payments.leaseUntil, now), lt(payments.validBefore, Math.floor(now / 1000))));
+    return this.db
+      .update(payments)
+      .set({ status: "refund_due", payload: null, failureReason: "not collected within the retention period", updatedAt: now })
+      .where(and(eq(payments.status, "settled"), lt(payments.leaseUntil, now), lt(payments.retainUntil, now)))
+      .returning();
+  }
+
+  /** Paid but unsigned payments, for the operator. */
+  async unsignedPayments(): Promise<PaymentRow[]> {
+    const { payments } = this.t;
+    return this.db.select().from(payments).where(inArray(payments.status, ["settled", "refund_due", "refunded"])).orderBy(asc(payments.createdAt));
+  }
+
+  /** Gives up on a response, so it can no longer be signed. Done before a refund is sent, so nobody gets both. */
+  async closeForRefund(id: string, failureReason: string): Promise<PaymentRow | null> {
+    return this.#move(this.db, id, ["settled"], { status: "refund_due", payload: null, failureReason });
+  }
+
+  async recordRefund(id: string, refund: { refundTransactionHash: string; refundLogIndex: number }): Promise<PaymentRow | null> {
+    return this.#move(this.db, id, ["refund_due"], { ...refund, status: "refunded" });
+  }
+
+  async refundTransferUsed(transactionHash: string, logIndex: number): Promise<boolean> {
+    const { payments } = this.t;
+    return (await this.db.select({ id: payments.id }).from(payments).where(and(eq(payments.refundTransactionHash, transactionHash), eq(payments.refundLogIndex, logIndex)))).length > 0;
   }
 
   async stats() {
     const { calls, payments } = this.t;
-    const [[all], [paid], kinds] = await Promise.all([
+    const [[all], [paid], endpoints] = await Promise.all([
       this.db.select({ n: count() }).from(calls),
       this.db
         .select({ n: count(), units: sql<string | null>`cast(sum(cast(${payments.amountUnits} as numeric)) as text)` })
         .from(payments)
         .innerJoin(calls, eq(calls.paymentId, payments.id))
-        .where(eq(payments.status, "paid")),
-      this.db.select({ kind: calls.kind, n: count() }).from(calls).groupBy(calls.kind),
+        .where(eq(payments.status, "signed")),
+      this.db.select({ endpoint: calls.endpoint, n: count() }).from(calls).groupBy(calls.endpoint),
     ]);
     return {
       verifiedCalls: all?.n ?? 0,
       paidCalls: paid?.n ?? 0,
       feeUnits: BigInt(paid?.units ?? 0),
-      byKind: Object.fromEntries(kinds.map((k) => [k.kind, k.n])),
+      byEndpoint: Object.fromEntries(endpoints.map((e) => [e.endpoint, e.n])),
     };
   }
 
@@ -155,28 +309,28 @@ export class Store {
       .leftJoin(payments, eq(calls.paymentId, payments.id))
       .leftJoin(checkpoints, eq(calls.checkpointId, checkpoints.id))
       .where(where)
-      .orderBy(desc(calls.issuedAt), desc(calls.id))
+      .orderBy(desc(calls.createdAt), desc(calls.id))
       .limit(limit);
   }
 
-  async listReceipts(options: { limit: number; cursor?: string; kind?: string; paid?: boolean }): Promise<{ receipts: Receipt[]; nextCursor: string | null }> {
+  async listReceipts(options: { limit: number; cursor?: string; endpoint?: string; paid?: boolean }): Promise<{ receipts: Receipt[]; nextCursor: string | null }> {
     const { calls } = this.t;
     const filters: (SQL | undefined)[] = [];
     if (options.cursor) {
-      const [last] = await this.db.select({ issuedAt: calls.issuedAt, id: calls.id }).from(calls).where(eq(calls.id, options.cursor));
+      const [last] = await this.db.select({ createdAt: calls.createdAt, id: calls.id }).from(calls).where(eq(calls.id, options.cursor));
       if (!last) return { receipts: [], nextCursor: null };
-      filters.push(or(lt(calls.issuedAt, last.issuedAt), and(eq(calls.issuedAt, last.issuedAt), lt(calls.id, last.id))));
+      filters.push(or(lt(calls.createdAt, last.createdAt), and(eq(calls.createdAt, last.createdAt), lt(calls.id, last.id))));
     }
-    if (options.kind) filters.push(eq(calls.kind, options.kind));
+    if (options.endpoint) filters.push(eq(calls.endpoint, options.endpoint));
     if (options.paid !== undefined) filters.push(options.paid ? sql`${calls.paymentId} is not null` : isNull(calls.paymentId));
     const rows = await this.#receipts(and(...filters), options.limit + 1);
     const receipts = rows.slice(0, options.limit);
     return { receipts, nextCursor: rows.length > options.limit ? (receipts.at(-1)?.call.id ?? null) : null };
   }
 
-  async findReceipt(key: { id: string } | { payloadHash: string }): Promise<Receipt | null> {
+  async findReceipt(key: { id: string } | { signature: string } | { paymentId: string }): Promise<Receipt | null> {
     const { calls } = this.t;
-    const [row] = await this.#receipts("id" in key ? eq(calls.id, key.id) : eq(calls.payloadHash, key.payloadHash), 1);
+    const [row] = await this.#receipts("id" in key ? eq(calls.id, key.id) : "signature" in key ? eq(calls.signature, key.signature) : eq(calls.paymentId, key.paymentId), 1);
     return row ?? null;
   }
 

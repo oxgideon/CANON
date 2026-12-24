@@ -1,22 +1,22 @@
 "use client";
 import Link from "next/link";
 import { useState } from "react";
-import { ApiError, KIND_LABEL, type Receipt, ago, getJson, short, useApi } from "@/lib/api";
+import { ApiError, ENDPOINT_LABEL, type Receipt, ago, getJson, short, useApi } from "@/lib/api";
 import { Code } from "./code";
 
 type Page = { receipts: Receipt[]; nextCursor: string | null };
 
-export function Freshness({ status }: { status: Receipt["freshness"] }) {
-  return <span className={`badge ${status === "fresh" ? "good" : status === "stale" ? "warn" : ""}`}>{status === "fresh" ? "Fresh" : status === "stale" ? "Stale" : "Undated"}</span>;
+export function Freshness({ stale }: { stale: boolean }) {
+  return <span className={`badge ${stale ? "warn" : "good"}`}>{stale ? "Stale" : "Fresh"}</span>;
 }
 
 export function Receipts({ full = false }: { full?: boolean }) {
-  const [kind, setKind] = useState("");
+  const [endpoint, setEndpoint] = useState("");
   const [paid, setPaid] = useState("");
   const [older, setOlder] = useState<Page | null>(null);
   const [moreError, setMoreError] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
-  const query = new URLSearchParams({ limit: full ? "25" : "6", ...(kind && { kind }), ...(paid && { paid }) });
+  const query = new URLSearchParams({ limit: full ? "25" : "6", ...(endpoint && { endpoint }), ...(paid && { paid }) });
   const { data, error } = useApi<Page>(`/v1/receipts?${query}`, 10_000);
   const detail = useApi<Receipt & { checkpointProof: { status: string } }>(selected && `/v1/receipts/${selected}`);
 
@@ -42,7 +42,7 @@ export function Receipts({ full = false }: { full?: boolean }) {
       {full && (
         <div className="row" style={{ maxWidth: 460 }}>
           <label className="field"><span>Type</span>
-            <select value={kind} onChange={filter(setKind)}><option value="">All types</option>{Object.entries(KIND_LABEL).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
+            <select value={endpoint} onChange={filter(setEndpoint)}><option value="">All types</option>{Object.entries(ENDPOINT_LABEL).map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select>
           </label>
           <label className="field"><span>Payment</span>
             <select value={paid} onChange={filter(setPaid)}><option value="">Any</option><option value="true">Paid</option><option value="false">Not paid</option></select>
@@ -56,9 +56,9 @@ export function Receipts({ full = false }: { full?: boolean }) {
           <tbody>
             {rows.map((r) => (
               <tr key={r.id}>
-                <td>{KIND_LABEL[r.kind] ?? r.kind}</td>
+                <td>{ENDPOINT_LABEL[r.endpoint] ?? r.endpoint}</td>
                 <td className="mono" title={r.payloadHash}>{short(r.payloadHash, 8, 6)}</td>
-                <td><Freshness status={r.freshness} /></td>
+                <td><Freshness stale={r.isStale} /></td>
                 <td>{r.payment.status === "paid" ? <a className="link" href={r.payment.explorerUrl} target="_blank" rel="noreferrer">{r.payment.amount.decimal} USDG</a> : <span className="muted">Not paid</span>}</td>
                 <td>{r.checkpoint ? `#${r.checkpoint.id}` : <span className="muted">Waiting</span>}</td>
                 <td className="num" title={r.issuedAt}>{ago(r.issuedAt)}</td>
@@ -66,7 +66,7 @@ export function Receipts({ full = false }: { full?: boolean }) {
               </tr>
             ))}
             {rows.length === 0 && (
-              <tr><td className="center" colSpan={full ? 7 : 6}>{!data ? (error ? "Receipts could not be loaded." : "Loading receipts…") : kind || paid ? "No receipts match these filters." : <>No calls recorded yet. <Link className="link" href="/sandbox">Make the first one</Link>.</>}</td></tr>
+              <tr><td className="center" colSpan={full ? 7 : 6}>{!data ? (error ? "Receipts could not be loaded." : "Loading receipts…") : endpoint || paid ? "No receipts match these filters." : <>No calls recorded yet. <Link className="link" href="/sandbox">Make the first one</Link>.</>}</td></tr>
             )}
           </tbody>
         </table>

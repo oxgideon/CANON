@@ -207,3 +207,17 @@ contract MockVenues {
         return _prices[id] == 0 ? 0 : 42;
     }
 }
+
+/// @dev Runs any calls in one transaction, as a relayer that batches payments would.
+contract MockBatcher {
+    function run(address[] calldata targets, bytes[] calldata data) external {
+        for (uint256 i; i < targets.length; ++i) {
+            (bool ok, bytes memory result) = targets[i].call(data[i]);
+            if (!ok) {
+                assembly {
+                    revert(add(result, 32), mload(result))
+                }
+            }
+        }
+    }
+}

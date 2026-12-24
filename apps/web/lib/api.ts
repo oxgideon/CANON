@@ -10,8 +10,8 @@ export const PINNED_SIGNER = process.env.NEXT_PUBLIC_CANON_SIGNER || null;
 export interface Amount { decimal: string; units: string; decimals: number }
 export type PaymentView = { status: "not_paid" } | { status: "paid"; amount: Amount; payer: string; transactionHash: string; explorerUrl: string };
 export interface Receipt {
-  id: string; kind: string; transport: string; payloadHash: string; nonce: string; signer: string; signature: string; issuedAt: string; expiresAt: string;
-  freshness: "fresh" | "stale" | "unknown"; latencyMs: number; payment: PaymentView; checkpoint: { id: string; root: string; transactionHash: string | null } | null;
+  id: string; endpoint: string; transport: string; payloadHash: string; nonce: string; signer: string; signature: string; issuedAt: string; expiresAt: string;
+  isStale: boolean; latencyMs: number; payment: PaymentView; checkpoint: { id: string; root: string; transactionHash: string | null } | null;
 }
 export interface Stats {
   verifiedCalls: number; paidCalls: number; usdgFees: Amount;
@@ -22,13 +22,13 @@ export interface Info {
   signer: { address: string; authorizedOnchain: boolean | null };
   chain: { id: number; explorerUrl: string };
   payments: { enforced: boolean; asset: { address: string }; payTo: string | null };
-  endpoints: { kind: string; method: string; path: string; tool: string; price: Amount }[];
+  endpoints: { method: string; path: string; tool: string; price: Amount }[];
   tiers: { tier: number; name: string; requestsPerMinute: number; discountBps: number; queuePriority: number; minimumStake: string | null }[];
   sources: { quotes: string[]; equitiesWithFeeds: string[]; secEdgar: boolean };
 }
 
 export class ApiError extends Error {
-  constructor(readonly code: string, message: string) {
+  constructor(readonly code: string, message: string, readonly status = 0) {
     super(message);
   }
 }
@@ -43,7 +43,7 @@ async function send(path: string, init?: RequestInit): Promise<Response> {
 
 async function unwrap<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new ApiError(body?.error?.code ?? "HTTP_ERROR", body?.error?.message ?? `HTTP ${response.status}`);
+  if (!response.ok) throw new ApiError(body?.error?.code ?? "HTTP_ERROR", body?.error?.message ?? `HTTP ${response.status}`, response.status);
   return body as T;
 }
 
@@ -53,8 +53,14 @@ export const postJson = async <T,>(path: string, body: unknown) =>
 
 export type CallOutcome = { envelope: CanonicalEnvelope; receiptId: string | null } | { paymentRequired: PaymentRequired };
 
-export async function callOracle(path: string, init: RequestInit = {}, payment?: string): Promise<CallOutcome> {
-  const response = await send(path, { ...init, headers: { ...init.headers, ...(payment && { "PAYMENT-SIGNATURE": payment }) } });
+/** A signed payment and the secret that fetches its response. Both are reused for every attempt. */
+export interface Payment { header: string; retrievalNonce: string }
+
+/** True if asking again with the same payment can still succeed. */
+export const canRetry = (error: ApiError) => error.status === 0 || error.status === 409 || error.status === 429 || error.status >= 500;
+
+export async function callOracle(path: string, init: RequestInit = {}, payment?: Payment): Promise<CallOutcome> {
+  const response = await send(path, { ...init, headers: { ...init.headers, ...(payment && { "PAYMENT-SIGNATURE": payment.header, "X-Canon-Retrieval-Nonce": payment.retrievalNonce }) } });
   if (response.status === 402) return { paymentRequired: (await response.json()) as PaymentRequired };
   return { envelope: await unwrap<CanonicalEnvelope>(response), receiptId: response.headers.get("x-canon-receipt") };
 }
@@ -92,6 +98,6 @@ export function ago(iso: string): string {
   if (seconds < 86_400) return `${Math.floor(seconds / 3600)}h ago`;
   return `${Math.floor(seconds / 86_400)}d ago`;
 }
-export const KIND_LABEL: Record<string, string> = {
-  normalize: "Normalize", "stock.quote": "Stock quote", "dex.liquidity": "DEX liquidity", "wallet.state": "Wallet state", "tx.decode": "Transaction",
+export const ENDPOINT_LABEL: Record<string, string> = {
+  "/v1/normalize": "Normalize", "/v1/quote": "Stock quote", "/v1/dex/liquidity": "DEX liquidity", "/v1/wallet/state": "Wallet state", "/v1/tx/decode": "Transaction",
 };

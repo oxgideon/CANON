@@ -1,4 +1,4 @@
-import { type CanonicalEnvelope, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, useEnvironmentProxy, verifyCanonicalEnvelope } from "@canon/core";
+import { type CanonicalEnvelope, type EndpointPath, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, randomNonce, useEnvironmentProxy, verifyCanonicalEnvelope } from "@canon/core";
 import { x402Client } from "@x402/core/client";
 import type { PaymentPayload, PaymentRequired } from "@x402/core/types";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
@@ -26,27 +26,50 @@ export async function trustedSigner(): Promise<string> {
   return signer.address;
 }
 
+export interface Payment {
+  payload: PaymentPayload;
+  /** Secret. Whoever has it and the payment can fetch the response, so a real agent saves both before sending them. */
+  retrievalNonce: string;
+}
+
 /** Signs a payment only if it is USDG on the expected chain and within the agent's own limit. */
-export async function pay(required: PaymentRequired): Promise<PaymentPayload> {
+export async function pay(required: PaymentRequired): Promise<Payment> {
   if (!account) throw new Error("This API requires payment. Set AGENT_PRIVATE_KEY to a wallet that holds USDG.");
   const terms = required.accepts.find((t) => t.network === NETWORK && t.scheme === "exact" && isAddressEqual(t.asset as Hex, ROBINHOOD_DEFAULTS.usdg));
   if (!terms) throw new Error("The API did not offer USDG on Robinhood Chain");
   const price = amountFromUnits(BigInt(terms.amount), 6).decimal;
   if (BigInt(terms.amount) > maxPerCall) throw new Error(`Price ${price} USDG is over this agent's limit per call`);
   log("payment", `authorizing ${price} USDG from ${account.address}`);
-  return new x402Client().register(NETWORK, new ExactEvmScheme(account)).createPaymentPayload({ ...required, accepts: [terms] });
+  const payload = await new x402Client().register(NETWORK, new ExactEvmScheme(account)).createPaymentPayload({ ...required, accepts: [terms] });
+  return { payload, retrievalNonce: randomNonce() };
+}
+
+/**
+ * Sends a paid request until it is answered. Every attempt uses the same payment and retrieval nonce, so it is charged
+ * once and always gets the same response. `attempt` returns null if the answer is lost or not ready.
+ */
+export async function collect<T>(attempt: () => Promise<T | null>): Promise<T> {
+  for (let tries = 1; tries <= 20; tries++) {
+    const answer = await attempt();
+    if (answer !== null) return answer;
+    log("waiting", "no answer yet, asking again with the same payment");
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  throw new Error("No answer to a paid request. Keep the payment and its retrieval nonce, and ask again later");
 }
 
 /** Checks everything an agent needs to know before it acts on a response. */
-export async function accept(value: unknown, signer: string, expected: { kind: string; request: Record<string, unknown> }): Promise<CanonicalEnvelope> {
+export async function accept(value: unknown, signer: string, expected: { endpoint: EndpointPath; request: Record<string, unknown>; payment: Payment | null }): Promise<CanonicalEnvelope> {
   const check = await verifyCanonicalEnvelope(value, signer, { expectedChainId: ROBINHOOD_CHAIN_ID });
   if (!check.valid) throw new Error(`Rejected response: ${check.reason}`);
   const envelope = value as CanonicalEnvelope;
-  if (envelope.kind !== expected.kind) throw new Error(`Rejected response: expected ${expected.kind}, got ${envelope.kind}`);
+  if (envelope.endpoint !== expected.endpoint) throw new Error(`Rejected response: expected ${expected.endpoint}, got ${envelope.endpoint}`);
+  const paidWith = (expected.payment?.payload.payload.authorization as { nonce: string } | undefined)?.nonce ?? null;
+  if (envelope.attestation.paymentAuthorizationNonce !== paidWith) throw new Error("Rejected response: it names a different payment");
   for (const [name, wanted] of Object.entries(expected.request))
     if (envelope.request[name] !== wanted) throw new Error(`Rejected response: it answers a different ${name}`);
   if (!guard.accept(envelope)) throw new Error("Rejected response: expired or already used");
-  log("verified", `${envelope.kind} signed by ${check.recoveredSigner}, data is ${envelope.freshness.status}`);
+  log("verified", `${envelope.endpoint} signed by ${check.recoveredSigner}, data is ${check.staleNow ? "stale" : "fresh"}`);
   return envelope;
 }
 

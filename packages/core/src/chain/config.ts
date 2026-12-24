@@ -133,13 +133,18 @@ export async function takeSnapshot(chain: ChainContext): Promise<Snapshot> {
   return { blockNumber: block.number, observedAt: new Date(Number(block.timestamp) * 1000), started };
 }
 
+/** A healthy chain head is seconds old, so an older one means that the RPC has fallen behind. */
+const MAX_BLOCK_AGE_SECONDS = 120;
+
 export function chainSource(snapshot: Snapshot, locator: string | null, name = "Robinhood Chain"): Source {
   return {
     name,
-    type: "chain",
+    type: "onchain",
+    role: "data",
     locator,
     fetchedAt: new Date().toISOString(),
     observedAt: snapshot.observedAt.toISOString(),
+    maxAgeSeconds: MAX_BLOCK_AGE_SECONDS,
     latencyMs: Date.now() - snapshot.started,
     blockNumber: snapshot.blockNumber.toString(),
     contentHash: null,

@@ -28,17 +28,19 @@ contract CanonRegistry is Ownable2Step {
         bytes32 paymentTransaction;
     }
 
-    /// @dev Mirrors the EIP-712 type signed offchain by the oracle.
-    struct CanonicalPayload {
+    /// @dev The EIP-712 type signed offchain by the oracle. A free response has zero in both payment fields.
+    struct CanonAttestation {
         bytes32 payloadHash;
+        string endpoint;
         bytes32 nonce;
-        string kind;
+        bytes32 paymentTransactionHash;
+        bytes32 paymentAuthorizationNonce;
         uint64 issuedAt;
         uint64 expiresAt;
     }
 
-    bytes32 public constant PAYLOAD_TYPEHASH = keccak256(
-        "CanonicalPayload(bytes32 payloadHash,bytes32 nonce,string kind,uint64 issuedAt,uint64 expiresAt)"
+    bytes32 public constant ATTESTATION_TYPEHASH = keccak256(
+        "CanonAttestation(bytes32 payloadHash,string endpoint,bytes32 nonce,bytes32 paymentTransactionHash,bytes32 paymentAuthorizationNonce,uint64 issuedAt,uint64 expiresAt)"
     );
 
     mapping(address signer => bool) public isSigner;
@@ -110,7 +112,7 @@ contract CanonRegistry is Ownable2Step {
 
     /// @notice True when exactly this receipt was committed in checkpoint `id`.
     /// @dev Proves inclusion only. It does not require the signer to still be authorized, so rotating a key does
-    ///      not invalidate old receipts. Use `verifyPayload` for the signature itself.
+    ///      not invalidate old receipts. Use `verifyAttestation` for the signature itself.
     function verifyReceipt(uint256 id, Receipt calldata receipt, bytes32[] calldata proof) external view returns (bool) {
         bytes32 leaf = receiptLeaf(
             receipt.payloadHash, receipt.nonce, receipt.signer, receipt.issuedAt, receipt.paymentTransaction
@@ -123,22 +125,35 @@ contract CanonRegistry is Ownable2Step {
         return MerkleProof.verifyCalldata(proof, getCheckpoint(id).root, leaf);
     }
 
-    /// @notice True when `signature` over `payload` comes from a currently authorized signer and is unexpired.
-    function verifyPayload(CanonicalPayload calldata payload, bytes calldata signature) external view returns (bool) {
-        if (block.timestamp > payload.expiresAt) return false;
-        bytes32 digest = _digest(
+    /// @notice The EIP-712 digest that an oracle signs for `attestation`.
+    function attestationDigest(CanonAttestation calldata attestation) public view returns (bytes32) {
+        return _digest(
             keccak256(
                 abi.encode(
-                    PAYLOAD_TYPEHASH,
-                    payload.payloadHash,
-                    payload.nonce,
-                    keccak256(bytes(payload.kind)),
-                    payload.issuedAt,
-                    payload.expiresAt
+                    ATTESTATION_TYPEHASH,
+                    attestation.payloadHash,
+                    keccak256(bytes(attestation.endpoint)),
+                    attestation.nonce,
+                    attestation.paymentTransactionHash,
+                    attestation.paymentAuthorizationNonce,
+                    attestation.issuedAt,
+                    attestation.expiresAt
                 )
             )
         );
-        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(digest, signature);
+    }
+
+    /// @notice True when `signature` over `attestation` comes from a currently authorized signer and is unexpired.
+    /// @dev Follows the offchain rules: the two payment fields are both set or both zero, and it expires after it is
+    ///      issued. It cannot check the payload behind `payloadHash`, nor that the payment took place.
+    function verifyAttestation(CanonAttestation calldata attestation, bytes calldata signature)
+        external
+        view
+        returns (bool)
+    {
+        if (block.timestamp > attestation.expiresAt || attestation.expiresAt <= attestation.issuedAt) return false;
+        if ((attestation.paymentTransactionHash == 0) != (attestation.paymentAuthorizationNonce == 0)) return false;
+        (address recovered, ECDSA.RecoverError err,) = ECDSA.tryRecover(attestationDigest(attestation), signature);
         return err == ECDSA.RecoverError.NoError && isSigner[recovered];
     }
 
@@ -149,7 +164,7 @@ contract CanonRegistry is Ownable2Step {
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId)"),
                 keccak256("CANON"),
-                keccak256("1"),
+                keccak256("2"),
                 block.chainid
             )
         );

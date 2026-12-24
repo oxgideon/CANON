@@ -2,11 +2,10 @@ import { erc20Abi, parseAbi } from "viem";
 import { z } from "zod";
 import { type ChainContext, chainSource, optionalRead, takeSnapshot } from "../chain/config.js";
 import { type Amount, amountFromDecimal, amountFromUnits, exactDecimal } from "../decimal.js";
-import { type Source, assessFreshness } from "../envelope.js";
+import type { HandlerResult, Source, Warning } from "../envelope.js";
 import { CanonError } from "../errors.js";
 import { type HttpOptions, fetchDocument } from "../http.js";
 import type { Cell } from "../normalize/cells.js";
-import type { HandlerResult } from "../normalize/index.js";
 import { parseJsonExact } from "../normalize/parsers.js";
 
 export const QUOTE_SOURCES = ["chainlink", "finnhub", "twelvedata"] as const;
@@ -36,6 +35,7 @@ interface Quote {
   observedAt: Date | null;
   source: Source;
   detail: Record<string, unknown>;
+  checks: string[];
 }
 
 type Adapter = (symbol: string) => Promise<Quote>;
@@ -47,7 +47,7 @@ const feedAbi = parseAbi([
 ]);
 const multiplierAbi = parseAbi(["function uiMultiplier() view returns (uint256)", "function oraclePaused() view returns (bool)"]);
 
-function chainlink(chain: ChainContext): Adapter {
+function chainlink(chain: ChainContext, maxAgeSeconds: number): Adapter {
   return async (symbol) => {
     const listing = chain.config.equities[symbol];
     if (!listing) throw new CanonError("NOT_FOUND", `No Chainlink feed is configured for ${symbol}`);
@@ -82,7 +82,10 @@ function chainlink(chain: ChainContext): Adapter {
       source: {
         ...chainSource(snapshot, `${chain.config.explorerUrl}/address/${listing.feed}`, "Chainlink Data Feed"),
         observedAt: observedAt.toISOString(),
+        maxAgeSeconds,
       },
+      // Not every token has a pause switch, and a check that could not run is not listed.
+      checks: ["chain_id", "feed_matches_symbol", "token_matches_symbol", "price_positive", ...(paused === false ? ["oracle_not_paused"] : [])],
       detail: {
         feed: listing.feed, feedDescription: description, roundId: roundId.toString(), token: listing.token,
         uiMultiplier: multiplier === null ? null : amountFromUnits(multiplier, 18),
@@ -141,14 +144,16 @@ function httpAdapter(
   url: (symbol: string) => string,
   headers: Record<string, string>,
   parse: typeof parseFinnhub,
-  http: HttpOptions,
+  config: QuoteConfig,
+  checks: string[],
 ): Adapter {
   return async (symbol) => {
-    const document = await fetchDocument(url(encodeURIComponent(symbol)), http, { name, headers });
+    const document = await fetchDocument(url(encodeURIComponent(symbol)), config.http, { name, headers, maxAgeSeconds: config.maxAgeSeconds });
     const parsed = parse(document.text, symbol);
     return {
       ...parsed,
       basis: "per_share",
+      checks,
       source: { ...document.source, observedAt: parsed.observedAt?.toISOString() ?? null },
     };
   };
@@ -156,12 +161,12 @@ function httpAdapter(
 
 export function createQuoteReader(chain: ChainContext, config: QuoteConfig) {
   const adapters: Record<QuoteSource, Adapter | null> = {
-    chainlink: chainlink(chain),
+    chainlink: chainlink(chain, config.maxAgeSeconds),
     finnhub: config.finnhubApiKey
-      ? httpAdapter("Finnhub", (s) => `https://finnhub.io/api/v1/quote?symbol=${s}`, { "x-finnhub-token": config.finnhubApiKey }, parseFinnhub, config.http)
+      ? httpAdapter("Finnhub", (s) => `https://finnhub.io/api/v1/quote?symbol=${s}`, { "x-finnhub-token": config.finnhubApiKey }, parseFinnhub, config, ["price_positive"])
       : null,
     twelvedata: config.twelveDataApiKey
-      ? httpAdapter("Twelve Data", (s) => `https://api.twelvedata.com/quote?symbol=${s}`, { authorization: `apikey ${config.twelveDataApiKey}` }, parseTwelveData, config.http)
+      ? httpAdapter("Twelve Data", (s) => `https://api.twelvedata.com/quote?symbol=${s}`, { authorization: `apikey ${config.twelveDataApiKey}` }, parseTwelveData, config, ["instrument_matches_symbol", "price_positive"])
       : null,
   };
 
@@ -170,6 +175,8 @@ export function createQuoteReader(chain: ChainContext, config: QuoteConfig) {
     async read(input: QuoteInput): Promise<HandlerResult> {
       const order = input.source === "auto" ? QUOTE_SOURCES.filter((name) => adapters[name]) : [input.source];
       const skipped: { source: string; code: string; reason: string }[] = [];
+      // Falling back changes what the price means, so it is part of the signed answer.
+      const warnings = (): Warning[] => skipped.map((s) => ({ code: "source_skipped", message: `${s.source}: ${s.reason}`, field: null }));
       let last: CanonError | undefined;
       for (const name of order) {
         const adapter = adapters[name];
@@ -179,13 +186,11 @@ export function createQuoteReader(chain: ChainContext, config: QuoteConfig) {
           return {
             request: { ...input },
             data: {
-              symbol: input.symbol, currency: "USD", price: quote.price, basis: quote.basis, provider: name,
-              observedAt: quote.observedAt?.toISOString() ?? null, ...quote.detail,
-              // Falling back changes what the price means, so it is part of the signed answer.
-              skippedSources: skipped,
+              symbol: input.symbol, currency: "USD", price: quote.price, basis: quote.basis, provider: name, ...quote.detail,
             },
             sources: [quote.source],
-            freshness: assessFreshness(quote.observedAt, config.maxAgeSeconds, new Date()),
+            checks: quote.checks,
+            warnings: warnings(),
           };
         } catch (error) {
           if (!(error instanceof CanonError)) throw error;

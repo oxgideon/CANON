@@ -3,7 +3,8 @@ import { x402Client } from "@x402/core/client";
 import { encodePaymentSignatureHeader } from "@x402/core/http";
 import type { PaymentRequired } from "@x402/core/types";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
-import { type EIP1193Provider, createWalletClient, custom, defineChain } from "viem";
+import type { Payment } from "./api";
+import { type EIP1193Provider, createWalletClient, custom, defineChain, toHex } from "viem";
 
 declare global {
   interface Window {
@@ -14,7 +15,7 @@ declare global {
 export const hasWallet = () => typeof window !== "undefined" && Boolean(window.ethereum);
 
 /** Asks the browser wallet to sign the USDG authorization. The API submits it, so the payer needs no gas. */
-export async function signPayment(required: PaymentRequired, explorerUrl: string): Promise<string> {
+export async function signPayment(required: PaymentRequired, explorerUrl: string): Promise<Payment> {
   if (!window.ethereum) throw new Error("No browser wallet was found");
   const network = required.accepts[0]?.network ?? "";
   const id = Number(network.split(":")[1]);
@@ -37,5 +38,5 @@ export async function signPayment(required: PaymentRequired, explorerUrl: string
   }
   const signer = { address, signTypedData: (message: Record<string, unknown>) => wallet.signTypedData({ account: address, ...message } as never) };
   const payload = await new x402Client().register(network as `eip155:${number}`, new ExactEvmScheme(signer as never)).createPaymentPayload(required);
-  return encodePaymentSignatureHeader(payload);
+  return { header: encodePaymentSignatureHeader(payload), retrievalNonce: toHex(crypto.getRandomValues(new Uint8Array(32))) };
 }

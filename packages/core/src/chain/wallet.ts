@@ -1,8 +1,7 @@
 import { type Address, erc20Abi, getAddress, isAddress } from "viem";
 import { z } from "zod";
 import { amountFromUnits } from "../decimal.js";
-import { assessFreshness } from "../envelope.js";
-import type { HandlerResult } from "../normalize/index.js";
+import type { HandlerResult } from "../envelope.js";
 import { type ChainContext, chainSource, optionalRead, rpc, takeSnapshot } from "./config.js";
 import { tokenInfo } from "./tokens.js";
 
@@ -22,8 +21,6 @@ export const walletInput = z.strictObject({
   tokens: addressList.default([]).describe("Extra ERC-20 addresses to read, at most 25 (comma-separated over REST)"),
 });
 export type WalletInput = z.infer<typeof walletInput>;
-
-const MAX_BLOCK_AGE_SECONDS = 120;
 
 export async function readWallet(chain: ChainContext, input: WalletInput): Promise<HandlerResult> {
   const { client, config } = chain;
@@ -67,6 +64,7 @@ export async function readWallet(chain: ChainContext, input: WalletInput): Promi
       explorerUrl: `${config.explorerUrl}/address/${input.address}`,
     },
     sources: [chainSource(snapshot, `${config.explorerUrl}/address/${input.address}`)],
-    freshness: assessFreshness(snapshot.observedAt, MAX_BLOCK_AGE_SECONDS, new Date()),
+    checks: ["chain_id", "balances_at_one_block"],
+    warnings: [],
   };
 }

@@ -1,4 +1,5 @@
 import { exactDecimal } from "../decimal.js";
+import type { Warning } from "../envelope.js";
 
 export type FieldType = "decimal" | "boolean" | "date" | "timestamp" | "string" | "nested" | "empty";
 
@@ -75,9 +76,10 @@ function fieldName(original: string, index: number, used: Set<string>): string {
 export function normalizeTable(
   columns: string[],
   rows: Cell[][],
-): { fields: Field[]; records: Record<string, Cell>[]; warnings: string[] } {
+): { fields: Field[]; records: Record<string, Cell>[]; warnings: Warning[] } {
   const used = new Set<string>();
-  const warnings: string[] = [];
+  const warnings: Warning[] = [];
+  const warn = (code: string, field: string, problem: string) => warnings.push({ code, field, message: `Column "${field}" ${problem}, so its values were left as text` });
   const converted: Cell[][] = [];
   const fields = columns.map((originalName, index): Field => {
     const name = fieldName(originalName, index, used);
@@ -111,7 +113,7 @@ export function normalizeTable(
         const scale = parsed.reduce((max, n) => Math.max(max, n.value.split(".")[1]?.length ?? 0), 0);
         return { ...field, type: "decimal", unit: parsed[0]?.unit ?? null, scale };
       }
-      warnings.push(`Column "${name}" mixes units, so its values were left as text`);
+      warn("mixed_units", name, "mixes units");
       return field;
     }
     const times = asText.map((cell) => (cell === null ? null : parseTimestamp(cell)));
@@ -121,9 +123,9 @@ export function normalizeTable(
       return { ...field, type: types.has("date") ? "date" : "timestamp" };
     }
     if (texts.every((text) => /^\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}$/.test(text)))
-      warnings.push(`Column "${name}" has dates in an ambiguous day/month order, so its values were left as text`);
+      warn("ambiguous_dates", name, "has dates in an ambiguous day/month order");
     else if (parsed.length * 2 > present.length)
-      warnings.push(`Column "${name}" is mostly numeric but not entirely, so its values were left as text`);
+      warn("mostly_numeric", name, "is mostly numeric but not entirely");
     return field;
   });
   const records = rows.map((_, row) =>

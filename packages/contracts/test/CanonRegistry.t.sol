@@ -181,56 +181,141 @@ contract CanonRegistryTest is TestBase {
         assertFalse(registry.verifyInclusion(id, other, proof));
     }
 
-    function _signed(uint256 key, CanonRegistry.CanonicalPayload memory p) internal view returns (bytes memory) {
+    function _attestation() internal view returns (CanonRegistry.CanonAttestation memory) {
+        return CanonRegistry.CanonAttestation({
+            payloadHash: keccak256("data"),
+            endpoint: "/v1/quote",
+            nonce: bytes32(uint256(9)),
+            paymentTransactionHash: keccak256("payment"),
+            paymentAuthorizationNonce: keccak256("authorization"),
+            issuedAt: uint64(block.timestamp),
+            expiresAt: uint64(block.timestamp + 60)
+        });
+    }
+
+    /// @dev Written out again here instead of calling attestationDigest, so a mistake there would be seen.
+    function _signed(uint256 key, CanonRegistry.CanonAttestation memory a) internal view returns (bytes memory) {
         bytes32 domain = keccak256(
             abi.encode(
                 keccak256("EIP712Domain(string name,string version,uint256 chainId)"),
                 keccak256("CANON"),
-                keccak256("1"),
+                keccak256("2"),
                 block.chainid
             )
         );
+        bytes32 typeHash = keccak256(
+            "CanonAttestation(bytes32 payloadHash,string endpoint,bytes32 nonce,bytes32 paymentTransactionHash,bytes32 paymentAuthorizationNonce,uint64 issuedAt,uint64 expiresAt)"
+        );
         bytes32 structHash = keccak256(
             abi.encode(
-                registry.PAYLOAD_TYPEHASH(), p.payloadHash, p.nonce, keccak256(bytes(p.kind)), p.issuedAt, p.expiresAt
+                typeHash,
+                a.payloadHash,
+                keccak256(bytes(a.endpoint)),
+                a.nonce,
+                a.paymentTransactionHash,
+                a.paymentAuthorizationNonce,
+                a.issuedAt,
+                a.expiresAt
             )
         );
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(key, keccak256(abi.encodePacked(hex"1901", domain, structHash)));
         return abi.encodePacked(r, s, v);
     }
 
-    function test_verifyPayload() public {
-        CanonRegistry.CanonicalPayload memory p = CanonRegistry.CanonicalPayload(
-            keccak256("data"), bytes32(uint256(9)), "stock.quote", uint64(block.timestamp), uint64(block.timestamp + 60)
-        );
-        bytes memory sig = _signed(signerKey, p);
-        assertTrue(registry.verifyPayload(p, sig));
-        assertFalse(registry.verifyPayload(p, _signed(0xDEAD, p)));
-        assertFalse(registry.verifyPayload(p, hex"1234"));
-
-        p.payloadHash = keccak256("tampered");
-        assertFalse(registry.verifyPayload(p, sig));
-        p.payloadHash = keccak256("data");
-
+    function test_verifyAttestation() public {
+        CanonRegistry.CanonAttestation memory a = _attestation();
+        bytes memory sig = _signed(signerKey, a);
+        assertTrue(registry.verifyAttestation(a, sig));
+        assertFalse(registry.verifyAttestation(a, _signed(0xDEAD, a)));
+        assertFalse(registry.verifyAttestation(a, hex"1234"));
         vm.warp(block.timestamp + 60);
-        assertTrue(registry.verifyPayload(p, sig));
+        assertTrue(registry.verifyAttestation(a, sig));
         vm.warp(block.timestamp + 1);
-        assertFalse(registry.verifyPayload(p, sig));
+        assertFalse(registry.verifyAttestation(a, sig));
+    }
+
+    function test_everyAttestationFieldIsSigned() public view {
+        bytes memory sig = _signed(signerKey, _attestation());
+        for (uint256 i; i < 7; ++i) {
+            CanonRegistry.CanonAttestation memory a = _attestation();
+            if (i == 0) a.payloadHash = keccak256("tampered");
+            if (i == 1) a.endpoint = "/v1/normalize";
+            if (i == 2) a.nonce = 0;
+            if (i == 3) a.paymentTransactionHash = keccak256("tampered");
+            if (i == 4) a.paymentAuthorizationNonce = keccak256("tampered");
+            if (i == 5) a.issuedAt -= 1;
+            if (i == 6) a.expiresAt += 1;
+            assertFalse(registry.verifyAttestation(a, sig));
+        }
+        assertTrue(registry.verifyAttestation(_attestation(), sig));
+    }
+
+    /// @dev A paid response cannot be shown as free, nor a free one as paid.
+    function test_paymentFieldsAreBothSetOrBothZero() public view {
+        CanonRegistry.CanonAttestation memory a = _attestation();
+        a.paymentTransactionHash = 0;
+        assertFalse(registry.verifyAttestation(a, _signed(signerKey, a)));
+        a = _attestation();
+        a.paymentAuthorizationNonce = 0;
+        assertFalse(registry.verifyAttestation(a, _signed(signerKey, a)));
+        a.paymentTransactionHash = 0;
+        assertTrue(registry.verifyAttestation(a, _signed(signerKey, a)));
+        assertFalse(registry.verifyAttestation(a, _signed(signerKey, _attestation())));
+    }
+
+    function test_expiryMustFollowIssue() public view {
+        CanonRegistry.CanonAttestation memory a = _attestation();
+        a.issuedAt = a.expiresAt;
+        assertFalse(registry.verifyAttestation(a, _signed(signerKey, a)));
+    }
+
+    function test_rejectsMalleableTwin() public view {
+        CanonRegistry.CanonAttestation memory a = _attestation();
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(signerKey, registry.attestationDigest(a));
+        assertTrue(registry.verifyAttestation(a, abi.encodePacked(r, s, v)));
+        bytes32 twin = bytes32(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141 - uint256(s));
+        assertFalse(registry.verifyAttestation(a, abi.encodePacked(r, twin, v == 27 ? uint8(28) : uint8(27))));
     }
 
     function test_revokedSignerAndOtherChainAreRejected() public {
-        CanonRegistry.CanonicalPayload memory p = CanonRegistry.CanonicalPayload(
-            keccak256("data"), 0, "normalize", uint64(block.timestamp), uint64(block.timestamp + 60)
-        );
-        bytes memory sig = _signed(signerKey, p);
+        CanonRegistry.CanonAttestation memory a = _attestation();
+        bytes memory sig = _signed(signerKey, a);
         uint256 original = block.chainid;
         vm.chainId(original + 1);
-        assertFalse(registry.verifyPayload(p, sig));
+        assertFalse(registry.verifyAttestation(a, sig));
         vm.chainId(original);
-        assertTrue(registry.verifyPayload(p, sig));
+        assertTrue(registry.verifyAttestation(a, sig));
         vm.prank(owner);
         registry.setSigner(signer, false);
-        assertFalse(registry.verifyPayload(p, sig));
+        assertFalse(registry.verifyAttestation(a, sig));
+    }
+
+    /// @dev Vectors shared with packages/core/test/envelope.test.ts: made and signed by the TypeScript code.
+    function test_attestationMatchesOffchainVectors() public {
+        vm.chainId(4663);
+        vm.warp(1_767_323_045);
+        vm.prank(owner);
+        registry.setSigner(0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A, true);
+        CanonRegistry.CanonAttestation memory a = CanonRegistry.CanonAttestation({
+            payloadHash: 0x4008673afb3085147ad5ba8377a3626c315fc4c6585325e4def9292aae292039,
+            endpoint: "/v1/quote",
+            nonce: 0xabababababababababababababababababababababababababababababababab,
+            paymentTransactionHash: 0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd,
+            paymentAuthorizationNonce: 0xefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef,
+            issuedAt: 1_767_323_045,
+            expiresAt: 1_767_323_345
+        });
+        bytes memory paid =
+            hex"b3b5d6ee6045ae61ec4dc176bbf18662dc488b5faaaccc79edfa6162e87097467b42b81a935f3e691387b6d3639c9928104278663c2bf357ff5777bc2a5fff361c";
+        bytes memory free =
+            hex"97c0e9a9bfb94a27ee00131b8cfd0a47fe0aa7681b586db0bb49f13c967b3042023d21d8fb722fb953ffd1d31c3fa37a37101d60f1c5d740cf622d4195c8be621c";
+        assertEq(registry.attestationDigest(a), 0x0b888ffe05a5b56bc4b4d49139f9767d6aa68ec3d7d14c13cbaa2d71234e8748);
+        assertTrue(registry.verifyAttestation(a, paid));
+        assertFalse(registry.verifyAttestation(a, free));
+        (a.paymentTransactionHash, a.paymentAuthorizationNonce) = (0, 0);
+        assertEq(registry.attestationDigest(a), 0xd3e5e4c8426ef2b309c031b05a6780438c40b88b9a692f9052810a0cf0aeab03);
+        assertTrue(registry.verifyAttestation(a, free));
+        assertFalse(registry.verifyAttestation(a, paid));
     }
 
     /// @dev Vector shared with packages/core/test/base.test.ts, so the two implementations cannot drift.

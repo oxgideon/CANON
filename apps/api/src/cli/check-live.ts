@@ -1,6 +1,6 @@
 /** Read-only checks of every external assumption CANON makes, against the configured network. Sends no transactions. */
 import {
-  DEX_VENUES, createChain, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo, useEnvironmentProxy,
+  DEX_VENUES, assessFreshness, createChain, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo, useEnvironmentProxy,
 } from "@canon/core";
 import { domainSeparator, toFunctionSelector, zeroHash } from "viem";
 import { loadConfig } from "../config.js";
@@ -16,8 +16,12 @@ async function check(name: string, run: () => Promise<string>) {
     console.log(`ok    ${name}: ${await run()}`);
   } catch (error) {
     failed++;
-    console.log(`FAIL  ${name}: ${(error as Error).message}`);
+    let cause = error as Error & { details?: string };
+    while (cause.cause instanceof Error) cause = cause.cause;
+    console.log(`FAIL  ${name}: ${(error as Error).message}${cause === error ? "" : ` (${cause.details ?? cause.name})`}`);
   }
+  // The public RPC limits how fast one address may read.
+  await new Promise((resolve) => setTimeout(resolve, 2500));
 }
 const ensure = (condition: unknown, message: string) => {
   if (!condition) throw new Error(message);
@@ -54,8 +58,8 @@ await check("Stock Token addresses", async () => {
 for (const symbol of Object.keys(settings.equities))
   await check(`Chainlink ${symbol}`, async () => {
     const quotes = createQuoteReader(chain, { finnhubApiKey: null, twelveDataApiKey: null, http, maxAgeSeconds: env.QUOTE_MAX_AGE_SECONDS });
-    const { data, freshness } = await quotes.read({ symbol, source: "chainlink" });
-    return `${(data.price as { decimal: string }).decimal} USD per token, ${freshness.status} (${freshness.ageSeconds}s old)`;
+    const { data, sources } = await quotes.read({ symbol, source: "chainlink" });
+    return `${(data.price as { decimal: string }).decimal} USD per token, ${assessFreshness(sources).isStale ? "stale" : "fresh"} (updated ${sources[0]?.observedAt})`;
   });
 for (const venue of DEX_VENUES)
   await check(`WETH/USDG on ${venue}`, async () => {

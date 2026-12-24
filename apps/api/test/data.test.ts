@@ -37,10 +37,11 @@ describe("quotes", () => {
     expect(status).toBe(200);
     await authentic(body);
     expect(body.data).toMatchObject({ symbol: "AAPL", provider: "chainlink", basis: "per_token", price: { decimal: "250.12345678", units: "25012345678", decimals: 8 }, uiMultiplier: { decimal: "1.0005" } });
-    expect(body.freshness.status).toBe("fresh");
+    expect(body).toMatchObject({ endpoint: "/v1/quote", sourceType: "onchain", isStale: false, validation: { status: "passed" }, attestation: { paymentTransactionHash: null, paymentAuthorizationNonce: null } });
+    expect(body.validation.checks).toEqual(["data_schema", "chain_id", "feed_matches_symbol", "token_matches_symbol", "price_positive", ...(body.validation.checks.includes("oracle_not_paused") ? ["oracle_not_paused"] : [])]);
     expect(body.request).toEqual({ symbol: "AAPL", source: "auto" });
   });
-  it("marks an old answer stale", async () => expect((await get("/v1/quote?symbol=OLD")).body.freshness.status).toBe("stale"));
+  it("marks an old answer stale", async () => expect((await get("/v1/quote?symbol=OLD")).body).toMatchObject({ isStale: true, maxAgeSeconds: 86_400 }));
   it("reports a paused oracle as unavailable", async () => {
     expect((await get("/v1/quote?symbol=PAUSED")).body.error).toMatchObject({ code: "UPSTREAM_UNAVAILABLE", message: expect.stringMatching(/paused/) });
   });
@@ -152,7 +153,7 @@ describe("api behaviour", () => {
   it("binds a caller's nonce once", async () => {
     const nonce = `0x${"cd".repeat(32)}`;
     const first = await get("/v1/quote?symbol=AAPL", { "x-canon-nonce": nonce });
-    expect(first.body.nonce).toBe(nonce);
+    expect(first.body.attestation.nonce).toBe(nonce);
     expect((await get("/v1/quote?symbol=AAPL", { "x-canon-nonce": nonce })).body.error.code).toBe("NONCE_REUSED");
     expect((await get("/v1/quote?symbol=AAPL", { "x-canon-nonce": "0x1" })).status).toBe(400);
   });
@@ -167,8 +168,8 @@ describe("api behaviour", () => {
     expect((await (await post("/v1/verify", { envelope })).json()) as any).toMatchObject({ signature: { valid: false }, receiptId: null, paymentReceipt: null });
     expect((await post("/v1/normalize", { format: "json", content: "{" })).status).toBe(422);
     expect((await post("/v1/normalize", { format: "json", content: "1", nope: 1 })).status).toBe(400);
-    expect((await get(`/v1/receipts/${report.receiptId}`)).body.payloadHash).toBe(envelope.payloadHash);
-    const { body } = await get("/v1/receipts?limit=1&kind=normalize");
+    expect((await get(`/v1/receipts/${report.receiptId}`)).body.payloadHash).toBe(envelope.attestation.payloadHash);
+    const { body } = await get("/v1/receipts?limit=1&endpoint=/v1/normalize");
     expect(body.receipts[0].id).toBe(report.receiptId);
   });
   it("describes the same inputs in OpenAPI, MCP and llms.txt as the handlers accept", async () => {

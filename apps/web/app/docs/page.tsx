@@ -5,17 +5,22 @@ import { Code } from "@/components/code";
 export const metadata: Metadata = { title: "API Docs" };
 
 const ENVELOPE = `{
-  "version": "canon/1",
-  "kind": "stock.quote",
-  "chainId": 4663,
+  "schemaVersion": "canon/2",
+  "endpoint": "/v1/quote",
+  "sourceType": "web | onchain | inline | mixed",
   "request": { … },       // the request this answers
-  "data": { … },          // the normalized result
   "sources": [ … ],       // where, when, latency, block or content hash
-  "freshness": { "status": "fresh | stale | unknown", … },
-  "issuedAt": "…", "expiresAt": "…",
-  "nonce": "0x…", "signer": "0x…",
-  "payloadHash": "0x…",   // keccak256 of the RFC 8785 form of everything above
-  "signature": { "scheme": "eip712", "value": "0x…" }
+  "observedAt": "…", "maxAgeSeconds": 86400, "isStale": false,
+  "data": { … },          // the normalized result
+  "validation": { "status": "passed", "checks": [ … ], "warnings": [ … ] },
+  "attestation": {
+    "chainId": 4663, "signer": "0x…",
+    "payloadHash": "0x…", // keccak256 of the RFC 8785 form of everything above
+    "nonce": "0x…",
+    "paymentTransactionHash": "0x…", "paymentAuthorizationNonce": "0x…", // null if free
+    "issuedAt": "…", "expiresAt": "…",
+    "signature": "0x…"    // EIP-712
+  }
 }`;
 const VERIFY = `import { ReplayGuard, verifyCanonicalEnvelope } from "@canon/core/verify";
 
@@ -56,14 +61,15 @@ export default function Page() {
             <p>Three separate things can be proven, and none stands in for another:</p>
             <ol className="steps">
               <li><strong>Signature.</strong> CANON produced this exact response. It does not prove that the source was right.</li>
-              <li><strong>Payment receipt.</strong> A USDG transfer paid for the call.</li>
+              <li><strong>Payment.</strong> A USDG transfer paid for the call. The signature names the transaction, but only the chain proves it.</li>
               <li><strong>Checkpoint proof.</strong> The receipt was included in a Merkle root committed to the registry.</li>
             </ol>
           </section>
           <section id="payment" className="stack">
             <h2>Payment</h2>
-            <p>Paid calls use x402 version 2 with the <code>exact</code> scheme and USDG. An unpaid request gets a 402 response with terms in the <code>PAYMENT-REQUIRED</code> header. Sign them and retry with <code>PAYMENT-SIGNATURE</code>. The response then includes <code>PAYMENT-RESPONSE</code> with the transaction hash.</p>
-            <p>You are charged only after a signed response is ready. Each authorization works once. If settlement cannot be confirmed, retry with the same payment: it cannot be charged twice.</p>
+            <p>Paid calls use x402 version 2 with the <code>exact</code> scheme and USDG. An unpaid request gets a 402 response with terms in the <code>PAYMENT-REQUIRED</code> header. Sign them and retry with <code>PAYMENT-SIGNATURE</code> and <code>X-Canon-Retrieval-Nonce</code>. The response then includes <code>PAYMENT-RESPONSE</code> with the transaction hash.</p>
+            <p>The retrieval nonce is a random 32-byte secret that you make for each payment: <code>0x</code> and 64 lowercase hex digits. Over MCP it goes in <code>_meta["canon/retrieval-nonce"]</code>. Without one, a paid request is refused and not charged. Payments are public onchain, so this secret is what proves that a response is yours.</p>
+            <p>You are charged only after the exact response has been saved. If the reply is lost, repeat the same request with the same payment and nonce until the response expires. You get the same bytes and are not charged again. Sign a new payment only after another 402.</p>
           </section>
           <section id="access" className="stack">
             <h2>Access tiers</h2>
@@ -76,7 +82,7 @@ export default function Page() {
             <h2>Errors</h2>
             <p>Errors look like <code>{`{"error": {"code": "…", "message": "…"}}`}</code>. If a source is down or not configured, you get an error and never a substitute value.</p>
             <div className="card scroll"><table><thead><tr><th>Code</th><th>HTTP</th><th>Meaning</th></tr></thead><tbody>
-              {[["INVALID_REQUEST", 400, "The input is wrong. Not charged."], ["UNAUTHORIZED", 401, "The access signature or origin was rejected."], ["NOT_FOUND", 404, "The source has no such item."], ["NONCE_REUSED", 409, "The nonce was used before, or the payment is still being processed."], ["PARSE_FAILED", 422, "The document does not match its format."], ["RATE_LIMITED", 429, "Wait, or stake for a higher limit."], ["OVERLOADED", 503, "The service is busy. Not charged; retry shortly."], ["SOURCE_NOT_CONFIGURED", 501, "The operator has not set up this source."], ["UPSTREAM_INVALID", 502, "A source answered with something that failed CANON's checks."], ["PAYMENT_ERROR", 502, "Settlement could not be confirmed yet. Retry with the same payment."], ["UPSTREAM_UNAVAILABLE", 503, "A source could not be reached."]].map(([code, http, meaning]) => <tr key={code}><td className="mono">{code}</td><td>{http}</td><td className="wraps">{meaning}</td></tr>)}
+              {[["INVALID_REQUEST", 400, "The input is wrong. Not charged."], ["UNAUTHORIZED", 401, "The access signature or origin was rejected."], ["NOT_FOUND", 404, "The source has no such item."], ["PAYMENT_MISMATCH", 403, "The payment belongs to another request or another retrieval nonce."], ["NONCE_REUSED", 409, "The X-Canon-Nonce was used before. Not charged."], ["PAYMENT_IN_PROGRESS", 409, "Another request is working on this payment. Retry with the same payment."], ["RESPONSE_EXPIRED", 410, "Paid and signed, but no longer kept. Not charged again."], ["REFUND_DUE", 410, "Paid, but no response was signed. The operator refunds it by hand."], ["PARSE_FAILED", 422, "The document does not match its format."], ["RATE_LIMITED", 429, "Wait, or stake for a higher limit."], ["OVERLOADED", 503, "The service is busy. Not charged; retry shortly."], ["SOURCE_NOT_CONFIGURED", 501, "The operator has not set up this source."], ["UPSTREAM_INVALID", 502, "A source answered with something that failed CANON's checks."], ["PAYMENT_ERROR", 502, "Settlement could not be confirmed yet. Retry with the same payment and retrieval nonce."], ["UPSTREAM_UNAVAILABLE", 503, "A source could not be reached."]].map(([code, http, meaning]) => <tr key={code}><td className="mono">{code}</td><td>{http}</td><td className="wraps">{meaning}</td></tr>)}
             </tbody></table></div>
           </section>
         </div>

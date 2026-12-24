@@ -38,7 +38,7 @@ export function VerifyForm() {
   return (
     <div className="card split">
       <form onSubmit={submit}>
-        <label className="field"><span>Signed envelope</span><textarea name="envelope" required spellCheck={false} placeholder='{"version":"canon/1", …}' /></label>
+        <label className="field"><span>Signed envelope</span><textarea name="envelope" required spellCheck={false} placeholder='{"schemaVersion":"canon/2", …}' /></label>
         <div><button className="button primary">Verify</button></div>
       </form>
       <div className="result" aria-live="polite">

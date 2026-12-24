@@ -1,9 +1,8 @@
 import { type Abi, type Address, type Hex, decodeEventLog, decodeFunctionData, erc20Abi, erc721Abi, getAddress, parseAbi } from "viem";
 import { z } from "zod";
 import { amountFromUnits } from "../decimal.js";
-import { assessFreshness } from "../envelope.js";
+import type { HandlerResult } from "../envelope.js";
 import { CanonError } from "../errors.js";
-import type { HandlerResult } from "../normalize/index.js";
 import { type ChainContext, chainSource, rpc, takeSnapshot } from "./config.js";
 import { tokenInfo } from "./tokens.js";
 
@@ -140,8 +139,9 @@ export async function readTransaction(chain: ChainContext, input: TxInput): Prom
       eventCount: receipt?.logs.length ?? 0,
       explorerUrl,
     },
-    sources: [chainSource(snapshot, explorerUrl)],
     // A mined transaction does not go stale. What can be out of date is the chain head it was read against.
-    freshness: assessFreshness(snapshot.observedAt, 120, new Date()),
+    sources: [chainSource(snapshot, explorerUrl)],
+    checks: ["chain_id", "transaction_found"],
+    warnings: [],
   };
 }

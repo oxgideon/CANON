@@ -1,4 +1,4 @@
-import { verifyCanonicalEnvelope, verifyMerkleProof } from "@canon/core";
+import { randomNonce, verifyCanonicalEnvelope, verifyMerkleProof } from "@canon/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { x402Client } from "@x402/core/client";
@@ -34,8 +34,9 @@ const get = (headers: Record<string, string> = {}, target = path, base = api.url
 async function authorize(target = path, account?: LocalAccount, base = api.url) {
   const terms = decodePaymentRequiredHeader((await get({}, target, base)).headers.get("payment-required") as string);
   const payload = await payerClient(account).createPaymentPayload(terms);
-  return { terms, payload, header: { "payment-signature": encodePaymentSignatureHeader(payload) } };
+  return { terms, payload, header: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": randomNonce() } };
 }
+const authorizationKey = (payload: any) => `eip155:4663:${USDG}:${payload.payload.authorization.from}:${payload.payload.authorization.nonce}`.toLowerCase();
 
 describe("x402 over REST", () => {
   it("asks for payment, and leaves no record of an unpaid request", async () => {
@@ -52,7 +53,8 @@ describe("x402 over REST", () => {
     const { header } = await authorize();
     const response = await get(header);
     expect(response.status).toBe(200);
-    const envelope = await response.json();
+    const text = await response.text();
+    const envelope = JSON.parse(text);
     expect((await verifyCanonicalEnvelope(envelope, accounts.oracle.address)).valid).toBe(true);
     const settlement = decodePaymentResponseHeader(response.headers.get("payment-response") as string);
     expect(settlement).toMatchObject({ success: true, payer: accounts.payer.address });
@@ -62,15 +64,19 @@ describe("x402 over REST", () => {
     const report = await (await fetch(`${api.url}/v1/verify`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ envelope }) })).json();
     expect(report).toMatchObject({ signature: { valid: true }, paymentReceipt: { status: "paid", transactionHash: settlement.transaction, amount: { decimal: "0.002" } } });
 
-    const replay = await get(header);
-    expect(replay.status).toBe(402);
-    expect(decodePaymentRequiredHeader(replay.headers.get("payment-required") as string).error).toMatch(/already used/);
+    expect(envelope.attestation).toMatchObject({ paymentTransactionHash: settlement.transaction, paymentAuthorizationNonce: ((await api.store.findReceipt({ id: response.headers.get("x-canon-receipt") as string }))?.payment?.authorizationNonce) });
+
+    const retry = await get(header);
+    expect(retry.status).toBe(200);
+    expect(await retry.text()).toBe(text);
+    for (const name of ["x-canon-receipt", "payment-response"]) expect(retry.headers.get(name)).toBe(response.headers.get(name));
+    expect(await stats()).toMatchObject({ verifiedCalls: 1, paidCalls: 1 });
     expect(await balance(chain.vault)).toBe(2000n);
   });
   it("rejects altered terms, forged signatures, poor payers and junk", async () => {
     const before = await balance(chain.vault);
     const { payload } = await authorize();
-    const send = (p: object) => get({ "payment-signature": encodePaymentSignatureHeader(p as typeof payload) });
+    const send = (p: object) => get({ "payment-signature": encodePaymentSignatureHeader(p as typeof payload), "x-canon-retrieval-nonce": `0x${"5e".repeat(32)}` });
     expect((await send({ ...payload, accepted: { ...payload.accepted, amount: "1" } })).status).toBe(402);
     const inner = payload.payload as { signature: string; authorization: Record<string, string> };
     // Terms claim the full price while the signed authorization is changed underneath them.
@@ -96,7 +102,10 @@ describe("x402 over REST", () => {
     const before = await balance(chain.vault);
     const { header } = await authorize();
     const results = await Promise.all(Array.from({ length: 5 }, () => get(header)));
-    expect(results.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(results.map((r) => r.status).filter((s) => s !== 200 && s !== 409)).toEqual([]);
+    const bodies = await Promise.all(results.filter((r) => r.status === 200).map((r) => r.text()));
+    expect(new Set([...bodies, await (await get(header)).text()]).size).toBe(1);
+    for (const r of results.filter((r) => r.status === 409)) expect(r.headers.get("retry-after")).toBe("2");
     expect(await balance(chain.vault)).toBe(before + 2000n);
   });
   it("never trusts a facilitator that claims success without a transfer", async () => {
@@ -107,7 +116,9 @@ describe("x402 over REST", () => {
     const real = (await (await fetch(`${api.url}/v1/receipts?paid=true`)).json()) as any;
     lie.mockResolvedValueOnce({ success: true, transaction: real.receipts[0].payment.transactionHash, network: "eip155:4663", payer: accounts.payer.address });
     const { header } = await authorize();
-    expect((await get(header)).status).toBe(402);
+    const refused = await get(header);
+    expect(refused.status).toBe(502);
+    expect(((await refused.json()) as any).error).toMatchObject({ code: "PAYMENT_ERROR", message: expect.stringMatching(/Do not sign another/) });
     lie.mockRestore();
     expect((await stats()).paidCalls).toBe(before.paidCalls);
   });
@@ -164,11 +175,12 @@ describe("hosted facilitator protocol, against a local HTTP server", () => {
     facilitator.failNext("settle", 502);
     const failed = await get(header, path, hosted.url);
     expect(failed.status).toBe(502);
-    expect(((await failed.json()) as any).error).toMatchObject({ code: "PAYMENT_ERROR", message: expect.stringMatching(/Retry with the same payment/) });
+    expect(((await failed.json()) as any).error).toMatchObject({ code: "PAYMENT_ERROR", message: expect.stringMatching(/Retry with the same payment[\s\S]*Do not sign another/) });
     expect(await paidCalls()).toBe(paid);
     expect((await get(header, path, hosted.url)).status).toBe(200);
     expect(await balance(chain.vault)).toBe(funds + 2000n);
-    expect((await get(header, path, hosted.url)).status).toBe(402);
+    expect((await get(header, path, hosted.url)).status).toBe(200);
+    expect(await balance(chain.vault)).toBe(funds + 2000n);
   });
   it("delivers when the transfer landed but the reply was lost", async () => {
     const funds = await balance(chain.vault);
@@ -192,13 +204,13 @@ describe("hosted facilitator protocol, against a local HTTP server", () => {
   });
   it("saves the transaction hash before delivery", async () => {
     const { header, payload } = await authorize(path, undefined, hosted.url);
-    const crash = vi.spyOn(hosted.store, "recordCall").mockRejectedValueOnce(new Error("disk full"));
+    const crash = vi.spyOn(hosted.store, "recordSigned").mockRejectedValueOnce(new Error("disk full"));
     const paid = await paidCalls();
-    expect((await get(header, path, hosted.url)).status).toBe(500);
+    expect((await get(header, path, hosted.url)).status).toBe(502);
     crash.mockRestore();
     expect(await paidCalls()).toBe(paid);
-    const row = await hosted.store.findPayment((payload.payload as any).authorization.nonce);
-    expect(row).toMatchObject({ status: "pending", transactionHash: expect.stringMatching(/^0x[0-9a-f]{64}$/) });
+    const row = await hosted.store.findPayment({ authorizationKey: authorizationKey(payload) });
+    expect(row).toMatchObject({ status: "settled", transferLogIndex: expect.any(Number), transactionHash: expect.stringMatching(/^0x[0-9a-f]{64}$/) });
   });
   it("is not ready with a facilitator that does not support this network", async () => {
     const wrong = await startFacilitator(chain.rpcUrl, key(4), "secret-token", "eip155:8453");
@@ -301,7 +313,14 @@ describe("mcp", () => {
     const unpaid = await client.callTool(call);
     expect(unpaid).toMatchObject({ isError: true, structuredContent: { x402Version: 2 } });
     const payment = await payerClient().createPaymentPayload(unpaid.structuredContent as any);
-    const paid = await client.callTool({ ...call, _meta: { "x402/payment": payment } });
+    const open = await client.callTool({ ...call, _meta: { "x402/payment": payment } });
+    expect(open).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/retrieval nonce/) }] });
+    const _meta = { "x402/payment": payment, "canon/retrieval-nonce": randomNonce() };
+    const paid = await client.callTool({ ...call, _meta });
+    expect((await client.callTool({ ...call, _meta })).structuredContent).toEqual(paid.structuredContent);
+    const wrong = await client.callTool({ ...call, _meta: { ..._meta, "canon/retrieval-nonce": randomNonce() } });
+    expect(wrong).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/PAYMENT_MISMATCH/) }] });
+    expect(JSON.stringify([paid, wrong])).not.toContain(_meta["canon/retrieval-nonce"]);
     expect(paid.isError).toBeFalsy();
     expect((await verifyCanonicalEnvelope(paid.structuredContent, accounts.oracle.address)).valid).toBe(true);
     expect(paid._meta?.["x402/payment-response"]).toMatchObject({ success: true });

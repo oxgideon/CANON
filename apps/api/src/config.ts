@@ -1,4 +1,4 @@
-import { type ChainConfig, DEFAULT_EQUITIES, type EnvelopeKind, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS } from "@canon/core";
+import { type ChainConfig, DEFAULT_EQUITIES, type EndpointPath, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS } from "@canon/core";
 import { type Address, type Hex, getAddress, isAddress } from "viem";
 import { z } from "zod";
 
@@ -68,6 +68,7 @@ const schema = z.object({
   X402_FACILITATOR_PRIVATE_KEY: optional(privateKey),
   X402_ASSET_NAME: withDefault(z.string(), "Global Dollar"),
   X402_ASSET_VERSION: withDefault(z.string(), "1"),
+  X402_CONFIRMATIONS: withDefault(int(1, 10_000), 10),
   PRICE_NORMALIZE: withDefault(usdg, "0.01"),
   PRICE_QUOTE: withDefault(usdg, "0.005"),
   PRICE_DEX: withDefault(usdg, "0.005"),
@@ -90,8 +91,8 @@ export type Env = z.infer<typeof schema>;
 export interface Config {
   env: Env;
   chain: ChainConfig;
-  /** Base price of each paid kind, in USDG units. */
-  prices: Record<EnvelopeKind, bigint>;
+  /** Base price of each endpoint, in USDG units. */
+  prices: Record<EndpointPath, bigint>;
   corsOrigins: string[];
   publicUrl: string;
 }
@@ -132,11 +133,11 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     corsOrigins,
     publicUrl: env.PUBLIC_API_URL ?? `http://localhost:${env.PORT}`,
     prices: {
-      normalize: toUnits(env.PRICE_NORMALIZE),
-      "stock.quote": toUnits(env.PRICE_QUOTE),
-      "dex.liquidity": toUnits(env.PRICE_DEX),
-      "wallet.state": toUnits(env.PRICE_WALLET),
-      "tx.decode": toUnits(env.PRICE_TX),
+      "/v1/normalize": toUnits(env.PRICE_NORMALIZE),
+      "/v1/quote": toUnits(env.PRICE_QUOTE),
+      "/v1/dex/liquidity": toUnits(env.PRICE_DEX),
+      "/v1/wallet/state": toUnits(env.PRICE_WALLET),
+      "/v1/tx/decode": toUnits(env.PRICE_TX),
     },
     chain: {
       chainId: env.CHAIN_ID, rpcUrl: env.RPC_URL, explorerUrl: env.EXPLORER_URL, usdg: env.USDG_ADDRESS, weth: env.WETH_ADDRESS,

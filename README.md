@@ -43,6 +43,12 @@ if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
 
 `TRUSTED_SIGNER` must come from your own configuration or from `CanonRegistry.isSigner`, never from the response.
 
+This proves who signed it, not that the data is right or that a payment happened. [What the signature proves](docs/ENVELOPE.md#what-the-signature-proves) has the details.
+
+## Pay for a response
+
+Send your own random secret in `X-Canon-Retrieval-Nonce` with every payment. If the reply is lost, repeat the same request with the same payment and secret: you get the same response and are not charged again. [Payments](docs/ARCHITECTURE.md#payments) explains the rules.
+
 ## Commands
 
 | Command | Does |
@@ -52,11 +58,12 @@ if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
 | `pnpm check:live` | Checks each external assumption against the configured network. Read-only |
 | `pnpm check:fork` | Pays with the real USDG contract on a private local copy of the chain. Sends nothing to mainnet |
 | `pnpm demo` | Runs both agents against `CANON_API_URL` |
+| `pnpm --filter @canon/api refunds` | Lists paid calls that were never signed, and records refunds you have sent. Sends nothing |
 | `pnpm --filter @canon/api checkpoint` | Commits waiting receipts to the registry. Sends a transaction |
 
 ## More
 
 - [Architecture](docs/ARCHITECTURE.md): envelope, payment flow, trust model and design decisions
 - [Canonical envelope](docs/ENVELOPE.md): exact format, rationale and test vector
-- [Deployment](docs/DEPLOYMENT.md): contracts, API, web app and Postgres
+- [Deployment](docs/DEPLOYMENT.md): contracts, API, web app, refunds and Postgres
 - [Readiness](docs/READINESS.md): what has been verified, what has not, and what needs credentials

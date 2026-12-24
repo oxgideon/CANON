@@ -1,5 +1,5 @@
 import { randomNonce } from "@canon/core";
-import { type Hex, parseSignature } from "viem";
+import { type Hex, parseSignature, toEventSelector } from "viem";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { type Chain, USDG, accounts, startChain } from "./harness.js";
 
@@ -13,6 +13,7 @@ const domain = { name: "Global Dollar", version: "1", chainId: 4663, verifyingCo
 const fields = (...names: [string, string][]) => names.map(([name, type]) => ({ name, type }));
 const TRANSFER = { TransferWithAuthorization: fields(["from", "address"], ["to", "address"], ["value", "uint256"], ["validAfter", "uint256"], ["validBefore", "uint256"], ["nonce", "bytes32"]) };
 const CANCEL = { CancelAuthorization: fields(["authorizer", "address"], ["nonce", "bytes32"]) };
+const ALREADY_USED = [expect.objectContaining({ topics: expect.arrayContaining([toEventSelector("AuthorizationAlreadyUsed(address,bytes32)")]) })];
 const now = async () => (await chain.test.getBlock()).timestamp;
 const balance = () => chain.read("MockUSDG", "MockUSDG", USDG, "balanceOf", [accounts.stranger.address]) as Promise<bigint>;
 
@@ -26,20 +27,20 @@ async function cancel(nonce: Hex) {
   return chain.send("MockUSDG", "MockUSDG", USDG, "cancelAuthorization", [accounts.payer.address, nonce, Number(v), r, s]);
 }
 
-it("reports success but does nothing when an authorization is used again, whatever it now says", async () => {
+it("reports success but moves nothing when an authorization is used again, whatever it now says", async () => {
   const nonce = randomNonce() as Hex;
   expect((await transfer(nonce)).logs).toHaveLength(2);
   const before = await balance();
-  for (const value of [5n, 7n]) expect(await transfer(nonce, value)).toMatchObject({ status: "success", logs: [] });
-  expect(await cancel(nonce)).toMatchObject({ status: "success", logs: [] });
+  for (const value of [5n, 7n]) expect(await transfer(nonce, value)).toMatchObject({ status: "success", logs: ALREADY_USED });
+  expect(await cancel(nonce)).toMatchObject({ status: "success", logs: ALREADY_USED });
   expect(await balance()).toBe(before);
 });
 
-it("reports success but does nothing after a cancellation", async () => {
+it("reports success but moves nothing after a cancellation", async () => {
   const nonce = randomNonce() as Hex;
   expect((await cancel(nonce)).logs).toHaveLength(1);
   const before = await balance();
-  expect(await transfer(nonce)).toMatchObject({ status: "success", logs: [] });
+  expect(await transfer(nonce)).toMatchObject({ status: "success", logs: ALREADY_USED });
   expect(await balance()).toBe(before);
 });
 

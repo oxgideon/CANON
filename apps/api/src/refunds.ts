@@ -1,5 +1,5 @@
 import { type ChainContext, CanonError, TRANSFER_WITH_AUTHORIZATION, matchPayment, rpc } from "@canon/core";
-import { type Address, type Hex, encodeAbiParameters, encodeFunctionData, getAddress, keccak256, parseAbiParameters, slice } from "viem";
+import { type Address, type Hex, concat, encodeAbiParameters, encodeFunctionData, getAddress, keccak256, parseAbiParameters, slice } from "viem";
 import type { Config } from "./config.js";
 import { multisigAbi, usdgAbi } from "./contracts.js";
 import type { PaymentRow, RefundRow, Store } from "./db/store.js";
@@ -14,7 +14,7 @@ import type { PaymentRow, RefundRow, Store } from "./db/store.js";
  *   investigate  the authorization was used up without that transfer. People have to look
  *
  * CANON never holds a key that could pay one, and never submits one. Whether a transaction succeeded is never taken as
- * proof: USDG reports success for an authorization that was used before, and does nothing.
+ * proof: USDG reports success for an authorization that was used before, and moves nothing.
  */
 
 /** Until a real multisig has passed the check on a copy of the real chain. See Refunds in docs/DEPLOYMENT.md. */
@@ -22,9 +22,20 @@ const PRODUCTION_REFUNDS_ENABLED: boolean = false;
 const VALID_SECONDS = 24 * 3600;
 const LOG_WINDOW = 9_000n;
 const [MIN_THRESHOLD, MIN_OWNERS] = [2n, 3];
-const IMPLEMENTATION_SLOT = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-/** Code of the USDG implementation whose rules this file relies on, read on 2026-12-24. */
-export const REVIEWED_USDG_CODE: Hex = "0x3a551ac5c744af57e68a1d1431ac403c0f516ffd7d224a75746aee11fc4f3baf";
+/** Where USDG keeps the address of its implementation, and that of a second contract, which holds the rules for authorizations. */
+const CODE_SLOTS = ["0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc", "0x2fd2aaa45bbe436fda05d4bfa9527cf171065653c03726b9b3188b6240718865"] as const;
+/** The code of both whose rules this file relies on, read on 2026-12-24. */
+export const REVIEWED_USDG_CODE: Hex = keccak256(concat(["0x3a551ac5c744af57e68a1d1431ac403c0f516ffd7d224a75746aee11fc4f3baf", "0x2512bf74f82939b5f4ac8f48057e4903fc53c894c7415228c3f4d5c8685a9f06"]));
+
+/** One hash over all the code that USDG runs for a payment. */
+export async function usdgCode(client: ChainContext["client"], usdg: Address): Promise<Hex> {
+  const hashes = await Promise.all(CODE_SLOTS.map(async (slot) => {
+    const value = await rpc(client.getStorageAt({ address: usdg, slot }));
+    const code = await rpc(client.getCode({ address: value && BigInt(value) !== 0n ? getAddress(slice(value, 12)) : usdg }));
+    return keccak256(code ?? "0x");
+  }));
+  return keccak256(concat(hashes));
+}
 
 /** One for each payment, for ever: whatever is forgotten or done twice, USDG makes at most one transfer with it. */
 export const refundNonce = (deployment: string, paymentKey: string): Hex =>
@@ -60,10 +71,7 @@ export class Refunds {
     const isLocal = /^anvil\//.test(await rpc(client.request({ method: "web3_clientVersion" } as never)).then(String, () => ""));
     if (!PRODUCTION_REFUNDS_ENABLED && (!isLocal || this.config.env.NODE_ENV === "production")) throw refuse("Refunds are disabled outside a local test chain, until a real multisig has passed the check in docs/DEPLOYMENT.md");
     const usdg = this.config.chain.usdg as Address;
-    const slot = await rpc(client.getStorageAt({ address: usdg, slot: IMPLEMENTATION_SLOT }));
-    const implementation = slot && BigInt(slot) !== 0n ? getAddress(slice(slot, 12)) : usdg;
-    const code = await rpc(client.getCode({ address: implementation }));
-    if (!code || keccak256(code) !== (isLocal ? this.reviewedCode : REVIEWED_USDG_CODE)) throw refuse(`The code of USDG changed (${implementation}). Refunds are paused until its rules have been reviewed again`);
+    if ((await usdgCode(client, usdg)) !== (isLocal ? this.reviewedCode : REVIEWED_USDG_CODE)) throw refuse(`The code of USDG changed. Refunds are paused until its rules have been reviewed again`);
     const wallet = this.config.env.REFUND_WALLET_ADDRESS as Address | undefined;
     if (!wallet) throw refuse("Set REFUND_WALLET_ADDRESS");
     if (!(await rpc(client.getCode({ address: wallet })))) throw refuse("The refund wallet must be a multisig contract, not an ordinary wallet");

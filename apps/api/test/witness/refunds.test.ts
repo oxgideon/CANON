@@ -1,10 +1,10 @@
 // Refunds, through the real commands, with a mock multisig and USDG stand-in on a local chain. No real multisig has been tested.
-import { type Hex, concat, createWalletClient, encodeFunctionData, http, keccak256 } from "viem";
+import { type Hex, concat, createWalletClient, encodeFunctionData, http, pad } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { usdgAbi } from "../../src/contracts.js";
-import { REVIEWED_USDG_CODE, Refunds } from "../../src/refunds.js";
-import { type Api, USDG, accounts, artifact, key } from "../harness.js";
+import { REVIEWED_USDG_CODE, Refunds, usdgCode } from "../../src/refunds.js";
+import { type Api, USDG, accounts, key } from "../harness.js";
 import { type Payment } from "../attacks/client.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS } from "./cluster.js";
@@ -16,12 +16,13 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
   let api: Api;
   let wallet: Hex;
   const owners = [accounts.deployer, accounts.oracle, accounts.stranger];
-  const code = keccak256(artifact("MockUSDG").deployedBytecode.object);
+  let code: Hex;
   beforeAll(async () => {
     world = await createWorld();
     wallet = await world.chain.deploy("Fixtures", "MockMultisig", [owners.map((o) => o.address), 2n]);
     await world.chain.send("MockUSDG", "MockUSDG", USDG, "mint", [wallet, 1_000_000n]);
     api = await world.start();
+    code = await usdgCode(api.service.chain.client, USDG);
   }, 90_000);
   afterEach(() => void vi.restoreAllMocks());
   afterAll(() => world?.close());
@@ -163,6 +164,11 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     const production = { NODE_ENV: "production", PUBLIC_API_URL: "https://a.example", DATABASE_URL: "postgres://x.example/a" };
     expect(await attempt(production)).toMatch(/disabled/);
     expect(await attempt({}, REVIEWED_USDG_CODE)).toMatch(/code of USDG changed/);
+    // The real one keeps its payment rules in a second contract, whose address is in its storage.
+    const slot = { address: USDG, index: "0x2fd2aaa45bbe436fda05d4bfa9527cf171065653c03726b9b3188b6240718865" } as const;
+    await world.chain.test.setStorageAt({ ...slot, value: pad(wallet) });
+    expect(await attempt({})).toMatch(/code of USDG changed/);
+    await world.chain.test.setStorageAt({ ...slot, value: pad("0x") });
     expect(await attempt({ REFUND_WALLET_ADDRESS: accounts.stranger.address })).toMatch(/not an ordinary wallet/);
     const weak = async (count: number, threshold: bigint) => attempt({ REFUND_WALLET_ADDRESS: await world.chain.deploy("Fixtures", "MockMultisig", [owners.slice(0, count).map((o) => o.address), threshold]) });
     expect(await weak(3, 1n)).toMatch(/at least 3 owners/);

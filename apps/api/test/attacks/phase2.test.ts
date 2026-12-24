@@ -1,0 +1,233 @@
+import { randomUUID } from "node:crypto";
+import { copyFileSync, rmSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import { type AddressInfo, type Server, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { merkleRoot, randomNonce } from "@canon/core";
+import { sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+import { leafOf } from "../../src/checkpoints.js";
+import { startFacilitator } from "../facilitator.js";
+import { type Chain, POSTGRES, USDG, accounts, key, startApi, startChain } from "../harness.js";
+import { PRICE, WALLET, authorize, longestFreeze, post, send, sleep, vaultBalance } from "./client.js";
+import { openFinding } from "./finding.js";
+import { document } from "./inputs.js";
+
+// API and payment hardening from the security review, with the inputs that worked then. See docs/SECURITY.md.
+let chain: Chain;
+let facilitator: Awaited<ReturnType<typeof startFacilitator>>;
+let paid: Record<string, string>;
+const files: string[] = [];
+const database = () => {
+  const file = join(tmpdir(), `canon-${randomUUID()}.db`);
+  files.push(file);
+  return file;
+};
+beforeAll(async () => {
+  chain = await startChain();
+  facilitator = await startFacilitator(chain.rpcUrl, key(4), "facilitator-token");
+  paid = { RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_URL: facilitator.url, X402_FACILITATOR_TOKEN: "facilitator-token", TIER_RATE_LIMITS: "9000,9000,9000,9000" };
+}, 60_000);
+afterEach(() => void vi.restoreAllMocks());
+afterAll(() => {
+  facilitator?.close();
+  chain?.stop();
+  for (const file of files) for (const suffix of ["", "-wal", "-shm", ".bak"]) rmSync(file + suffix, { force: true });
+});
+
+openFinding("M1: 100 tool calls in one MCP request must not count as one", /got 100 answers/, async () => {
+  let rpcCalls = 0;
+  const rpc = createHttpServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const parsed = JSON.parse(body);
+    rpcCalls += Array.isArray(parsed) ? parsed.length : 1;
+    response.writeHead(200, { "content-type": "application/json" }).end(await (await fetch(chain.rpcUrl, post(body))).text());
+  });
+  await new Promise<void>((resolve) => rpc.listen(0, "127.0.0.1", resolve));
+  const api = await startApi({ RPC_URL: `http://127.0.0.1:${(rpc.address() as AddressInfo).port}` });
+  try {
+    const calls = Array.from({ length: 100 }, (_, i) => ({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name: "canon_wallet_state", arguments: { address: USDG } } }));
+    const response = await fetch(`${api.url}/mcp`, { ...post(JSON.stringify(calls)), headers: { ...post("").headers, accept: "application/json, text/event-stream" } });
+    const body = (await response.json()) as any;
+    const answers = Array.isArray(body) ? body.filter((r) => r.result && !r.result.isError).length : 0;
+    // The public limit is 60 a minute.
+    if (answers > 60) throw new Error(`one request got ${answers} answers, for ${rpcCalls} RPC calls`);
+  } finally {
+    await api.close();
+    rpc.closeAllConnections();
+    rpc.close();
+  }
+});
+
+openFinding("M2: a caller must not escape the limit by changing address within one IPv6 /64", /200 of 200/, async () => {
+  const api = await startApi({ RPC_URL: chain.rpcUrl });
+  try {
+    const allowed = async (address: (i: number) => string) => {
+      let count = 0;
+      for (let i = 0; i < 200; i++) if ((await api.app.inject({ url: "/v1/receipts", remoteAddress: address(i) })).statusCode === 200) count++;
+      return count;
+    };
+    expect(await allowed(() => "9.9.9.9")).toBe(60);
+    const rotating = await allowed((i) => `2600:1f18::${(i + 1).toString(16)}`);
+    if (rotating > 60) throw new Error(`${rotating} of 200 requests were allowed`);
+  } finally {
+    await api.close();
+  }
+});
+
+openFinding("M3: looking up a receipt in a full checkpoint must not freeze the API", /frozen for \d+ ms/, async () => {
+  const api = await startApi({ RPC_URL: chain.rpcUrl, REGISTRY_ADDRESS: chain.registry });
+  try {
+    const at = Date.now() - 60_000;
+    const rows = Array.from({ length: 5000 }, (_, i) => ({
+      id: `r${i}`, endpoint: "/v1/quote", transport: "rest" as const, payloadHash: randomNonce(), nonce: randomNonce(), signer: accounts.oracle.address,
+      signature: `${randomNonce()}00`, issuedAt: at, expiresAt: at + 1, createdAt: at, isStale: false, latencyMs: 1,
+    }));
+    for (let i = 0; i < rows.length; i += 500) await api.store.db.insert(api.store.t.calls).values(rows.slice(i, i + 500));
+    const checkpoint = await api.store.createCheckpoint(Date.now(), 5000, (receipts) => merkleRoot(receipts.map(leafOf)));
+    await api.store.markCheckpoint(checkpoint!.id, { status: "committed", onchainId: "1", transactionHash: null });
+    let worst = 0;
+    for (let i = 0; i < 3; i++) worst = Math.max(worst, await longestFreeze(async () => (await fetch(`${api.url}/v1/receipts/r7`)).text()));
+    if (worst > 150) throw new Error(`the API was frozen for ${Math.round(worst)} ms`);
+  } finally {
+    await api.close();
+  }
+}, 90_000);
+
+openFinding("M4: slow documents must not hold up onchain reads", /waited \d+ ms/, async () => {
+  // Stands in for 32 slow websites: a proxy that accepts connections and never answers.
+  const sockets = new Set<import("node:net").Socket>();
+  const tarpit: Server = createServer((socket) => void sockets.add(socket.on("error", () => {})));
+  await new Promise<void>((resolve) => tarpit.listen(0, "127.0.0.1", resolve));
+  for (const name of ["HTTPS_PROXY", "https_proxy"]) vi.stubEnv(name, `http://127.0.0.1:${(tarpit.address() as AddressInfo).port}`);
+  for (const name of ["NO_PROXY", "no_proxy"]) vi.stubEnv(name, "127.0.0.1");
+  const api = await startApi({ RPC_URL: chain.rpcUrl, OUTBOUND_USE_ENV_PROXY: "true", HTTP_TIMEOUT_MS: "4000", TIER_RATE_LIMITS: "9000,9000,9000,9000" });
+  try {
+    const slow = Array.from({ length: 32 }, (_, i) => fetch(`${api.url}/v1/normalize`, post(JSON.stringify({ format: "json", url: `https://slow${i}.example.com/` }))));
+    await sleep(300);
+    const started = Date.now();
+    expect((await send(api)).status).toBe(200);
+    const waited = Date.now() - started;
+    await Promise.all(slow);
+    if (waited > 1000) throw new Error(`an honest read waited ${waited} ms`);
+  } finally {
+    await api.close();
+    for (const socket of sockets) socket.destroy();
+    tarpit.close();
+    vi.unstubAllEnvs();
+  }
+});
+
+openFinding("M10: one payment must not be served by two deployments that share an address", /served by both/, async () => {
+  const [a, b] = [await startApi(paid), await startApi(paid)];
+  try {
+    const before = await vaultBalance(chain);
+    for (let i = 0; i < 5; i++) {
+      const p = await authorize(a);
+      const answers = await Promise.all([send(a, p.headers), send(b, { ...p.headers, "x-canon-retrieval-nonce": randomNonce() })]);
+      if (answers.every((r) => r.status === 200)) throw new Error(`${(await vaultBalance(chain)) - before} units were charged and the call was served by both`);
+    }
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+/** Runs an API, saves its database at one moment, and later goes back to it. */
+async function restoredFromBackup() {
+  const file = database();
+  let api = await startApi({ ...paid, DATABASE_URL: `file:${file}` });
+  return {
+    api: () => api,
+    backup: async () => {
+      await api.store.db.run(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
+      copyFileSync(file, `${file}.bak`);
+    },
+    restore: async () => {
+      await api.close();
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
+      copyFileSync(`${file}.bak`, file);
+      await sleep(1100); // Signatures cover whole seconds, so that a second one would differ.
+      api = await startApi({ ...paid, DATABASE_URL: `file:${file}` });
+    },
+  };
+}
+// Copying a file is how SQLite is restored. Postgres is restored by other means, with the same effect on these rows.
+if (POSTGRES) it.skip("M11: restores (SQLite files only)");
+else {
+  openFinding("M11: a restored database must not sign a second response for one payment", /two different responses/, async () => {
+    const run = await restoredFromBackup();
+    try {
+      const p = await authorize(run.api());
+      vi.spyOn(run.api().store, "recordSigned").mockRejectedValueOnce(new Error("process died"));
+      expect((await send(run.api(), p.headers)).status).toBe(502);
+      await run.backup();
+      const first = await send(run.api(), p.headers);
+      expect(first.status).toBe(200);
+      await run.restore();
+      const second = await send(run.api(), p.headers);
+      if (second.status === 200 && second.text !== first.text) throw new Error("two different responses were signed for one payment");
+    } finally {
+      await run.api().close();
+    }
+  });
+  openFinding("M11: a payment made after the backup must not be asked for again", /asked to pay again/, async () => {
+    const run = await restoredFromBackup();
+    try {
+      await run.backup();
+      const p = await authorize(run.api());
+      expect((await send(run.api(), p.headers)).status).toBe(200);
+      await run.restore();
+      if ((await send(run.api(), p.headers)).status === 402) throw new Error("a payer who had paid was asked to pay again");
+    } finally {
+      await run.api().close();
+    }
+  });
+}
+
+openFinding("M12: turning payments off must not strand paid responses", /not the paid response/, async () => {
+  const file = `file:${database()}`;
+  const first = await startApi({ ...paid, DATABASE_URL: file });
+  const [done, waiting] = [await authorize(first), await authorize(first)];
+  const original = await send(first, done.headers);
+  vi.spyOn(first.store, "recordSigned").mockRejectedValueOnce(new Error("process died"));
+  expect((await send(first, waiting.headers)).status).toBe(502);
+  await first.close();
+  await sleep(1100);
+  const second = await startApi({ ...paid, X402_ENFORCE: "false", DATABASE_URL: file });
+  try {
+    if ((await send(second, done.headers)).text !== original.text) throw new Error("the payer got something that is not the paid response");
+    expect((await send(second, waiting.headers)).body.attestation.paymentTransactionHash).toMatch(/^0x/);
+  } finally {
+    await second.close();
+  }
+});
+
+openFinding("M13: payments that arrive together must all settle when CANON runs the facilitator", /of 12 were served/, async () => {
+  const { X402_FACILITATOR_URL: _, X402_FACILITATOR_TOKEN: __, ...rest } = paid;
+  const api = await startApi({ ...rest, X402_FACILITATOR_PRIVATE_KEY: key(4) });
+  try {
+    const payments = await Promise.all(Array.from({ length: 12 }, () => authorize(api)));
+    const before = await vaultBalance(chain);
+    // Transactions now wait in the pool for a block, as on a real chain.
+    await chain.test.setAutomine(false);
+    await chain.test.setIntervalMining({ interval: 1 });
+    const answers = await Promise.all(payments.map((p) => send(api, p.headers)));
+    const served = answers.filter((r) => r.status === 200).length;
+    if (served < 12) throw new Error(`only ${served} of 12 were served`);
+    expect((await vaultBalance(chain)) - before).toBe(12n * PRICE);
+  } finally {
+    await chain.test.setIntervalMining({ interval: 0 });
+    await chain.test.setAutomine(true);
+    await api.close();
+  }
+}, 60_000);
+
+it("keeps the exact free path used above working", async () => {
+  const api = await startApi({ RPC_URL: chain.rpcUrl });
+  expect((await send(api, {}, WALLET)).status).toBe(200);
+  expect((await fetch(`${api.url}/v1/normalize`, post(document("json", "[1]")))).status).toBe(200);
+  await api.close();
+});

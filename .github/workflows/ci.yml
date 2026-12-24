@@ -11,7 +11,16 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      TEST_POSTGRES_URL: postgres://postgres:ci-only@127.0.0.1:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -23,8 +32,10 @@ jobs:
       - run: pnpm typecheck
       - name: forge test
         run: pnpm test:contracts
-      - name: Core and API tests
+      - name: Core and API tests, on Postgres
         run: pnpm --filter "!@canon/contracts" -r --if-present test
+      - name: API tests on SQLite
+        run: env -u CI -u TEST_POSTGRES_URL pnpm --filter @canon/api test
       - run: pnpm build
       - name: Migrations match the schema
         run: pnpm --filter @canon/api db:generate && git diff --exit-code -- apps/api/migrations && test -z "$(git status --porcelain apps/api/migrations)"

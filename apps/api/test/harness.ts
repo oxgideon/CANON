@@ -1,10 +1,12 @@
 import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { v4PoolId } from "@canon/core";
 import { type Abi, type Address, type Hex, createTestClient, createWalletClient, getAddress, http, publicActions, toHex, zeroAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import pg from "pg";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openStore } from "../src/db/store.js";
@@ -17,7 +19,7 @@ export const accounts = {
 };
 export const USDG: Address = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
 
-const artifact = (file: string, name = file) =>
+export const artifact = (file: string, name = file) =>
   JSON.parse(readFileSync(new URL(`../../../packages/contracts/out/${file}.sol/${name}.json`, import.meta.url), "utf8")) as {
     abi: Abi; bytecode: { object: Hex }; deployedBytecode: { object: Hex };
   };
@@ -32,13 +34,13 @@ async function freePort(): Promise<number> {
 }
 
 /**
- * Starts a local chain with Robinhood Chain's id and deploys CANON's contracts to it. It has a mock USDG at the
+ * Starts a local chain with Robinhood Chain's id, where a block is final once two more follow it, and deploys CANON's contracts to it. It has a mock USDG at the
  * real address, or with forkUrl, a private copy of the real chain with the real USDG.
  */
 export async function startChain(forkUrl?: string) {
   const port = await freePort();
   const bin = fileURLToPath(new URL("../node_modules/@foundry-rs/anvil/bin.mjs", import.meta.url));
-  const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--port", String(port), "--silent", ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
+  const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const chain = { id: 4663, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
   const test = createTestClient({ mode: "anvil", chain, transport: http(rpcUrl, { retryCount: 0 }) }).extend(publicActions);
@@ -137,11 +139,45 @@ export async function deployMarket(chain: Chain) {
   };
 }
 
+/** With this set, every API in the tests runs on a real Postgres server instead of SQLite. */
+export const POSTGRES = process.env.TEST_POSTGRES_URL;
+
+export async function onPostgres<T>(work: (client: pg.Client) => Promise<T>, database?: string): Promise<T> {
+  const url = new URL(POSTGRES as string);
+  if (database) url.pathname = database;
+  const client = new pg.Client({ connectionString: url.href });
+  await client.connect();
+  try {
+    return await work(client);
+  } finally {
+    await client.end();
+  }
+}
+
+/** The Postgres database that stands in for an SQLite one. The same file name gives the same database. */
+export async function postgresFor(url: string): Promise<{ url: string; name: string }> {
+  const name = `canon_test_${createHash("md5").update(url.startsWith("file:") ? url : randomUUID()).digest("hex")}`;
+  await onPostgres(async (client) => {
+    if (!(await client.query("SELECT 1 FROM pg_database WHERE datname = $1", [name])).rowCount) await client.query(`CREATE DATABASE ${name}`);
+  });
+  const target = new URL(POSTGRES as string);
+  target.pathname = name;
+  return { url: target.href, name };
+}
+
 export async function startApi(env: Record<string, string>, logStream?: { write(line: string): void }) {
-  const config = loadConfig({ NODE_ENV: "test", LOG_LEVEL: "silent", DATABASE_URL: ":memory:", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "http://canon.test", X402_CONFIRMATIONS: "1", ...env });
+  const wanted = env.DATABASE_URL ?? ":memory:";
+  const database = POSTGRES && !wanted.startsWith("postgres") ? await postgresFor(wanted) : null;
+  const config = loadConfig({ NODE_ENV: "test", LOG_LEVEL: "silent", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "http://canon.test", X402_CONFIRMATIONS: "1", ...env, DATABASE_URL: database?.url ?? wanted });
   const store = await openStore(config.env.DATABASE_URL);
   const { app, service } = await buildApp(config, store, logStream);
   const url = await app.listen({ host: "127.0.0.1", port: Number(env.PORT ?? 0) });
-  return { app, service, store, url, config, close: () => app.close() };
+  return {
+    app, service, store, url, config,
+    close: async () => {
+      await app.close();
+      if (database && wanted === ":memory:") await onPostgres((client) => client.query(`DROP DATABASE ${database.name}`));
+    },
+  };
 }
 export type Api = Awaited<ReturnType<typeof startApi>>;

@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 
 /// @dev Test-only token with USDG's EIP-712 domain, 6 decimals and EIP-3009 interface. The API integration
 ///      tests install this bytecode at the USDG address on a local anvil chain with id 4663.
@@ -95,9 +96,22 @@ contract MockUSDG is ERC20 {
         require(!authorizationState[from][nonce], "authorization used");
         bytes32 structHash = keccak256(abi.encode(TYPEHASH, from, to, value, validAfter, validBefore, nonce));
         bytes32 digest = keccak256(abi.encodePacked(hex"1901", DOMAIN_SEPARATOR(), structHash));
-        require(ECDSA.recover(digest, signature) == from, "invalid signature");
+        // Like the real USDG, this also accepts contract wallets, whose check can use any amount of gas.
+        require(SignatureChecker.isValidSignatureNow(from, digest, signature), "invalid signature");
         authorizationState[from][nonce] = true;
+        _pay(from, to, value, nonce);
+    }
+
+    function _pay(address from, address to, uint256 value, bytes32 nonce) internal virtual {
         emit AuthorizationUsed(from, nonce);
         _transfer(from, to, value);
+    }
+}
+
+/// @dev What an upgrade of USDG might do: the same transfers, with the events in another order.
+contract MockUSDGReordered is MockUSDG {
+    function _pay(address from, address to, uint256 value, bytes32 nonce) internal override {
+        _transfer(from, to, value);
+        emit AuthorizationUsed(from, nonce);
     }
 }

@@ -221,3 +221,20 @@ contract MockBatcher {
         }
     }
 }
+
+/// @dev A contract wallet that approves everything, after burning `burn` gas in its signature check. With `hide` it
+///      burns only in real transactions: simulations have no gas price.
+contract MockWallet {
+    uint256 private immutable _burn;
+    bool private immutable _hide;
+
+    constructor(uint256 burn, bool hide) {
+        (_burn, _hide) = (burn, hide);
+    }
+
+    function isValidSignature(bytes32, bytes calldata) external view returns (bytes4) {
+        uint256 start = gasleft();
+        if (!(_hide && tx.gasprice == 0)) while (start - gasleft() < _burn) {}
+        return this.isValidSignature.selector;
+    }
+}

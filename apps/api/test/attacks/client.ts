@@ -1,0 +1,72 @@
+import { randomNonce } from "@canon/core";
+import { x402Client } from "@x402/core/client";
+import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
+import { ExactEvmScheme } from "@x402/evm/exact/client";
+import { type Chain, USDG, accounts } from "../harness.js";
+
+/** A caller of the API who pays with real signatures on the local chain. */
+export const WALLET = `/v1/wallet/state?address=${USDG}`;
+export const PRICE = 2000n;
+export const JSON_HEADERS = { "content-type": "application/json" };
+
+export interface Payment {
+  payload: any;
+  headers: Record<string, string>;
+  key: string;
+}
+type Base = { url: string };
+
+export const post = (body: string): RequestInit => ({ method: "POST", headers: JSON_HEADERS, body });
+
+export function present(payload: any, retrievalNonce = randomNonce()): Payment {
+  const { from, nonce } = payload.payload.authorization;
+  return {
+    payload, key: `eip155:4663:${USDG}:${from}:${nonce}`.toLowerCase(),
+    headers: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": retrievalNonce },
+  };
+}
+
+export const termsOf = async (api: Base, path = WALLET, init?: RequestInit) =>
+  decodePaymentRequiredHeader((await fetch(api.url + path, init)).headers.get("payment-required") as string);
+
+/** Signs a payment for a request without sending it. `seconds` shortens its validity. */
+export async function authorize(api: Base, path = WALLET, init?: RequestInit, seconds?: number): Promise<Payment> {
+  const terms = await termsOf(api, path, init);
+  const signing = seconds ? { ...terms, accepts: terms.accepts.map((a) => ({ ...a, maxTimeoutSeconds: seconds })) } : terms;
+  const payload = await new x402Client().register("eip155:4663", new ExactEvmScheme(accounts.payer)).createPaymentPayload(signing);
+  return present({ ...payload, accepted: terms.accepts[0] });
+}
+
+export async function send(api: Base, headers: Record<string, string> = {}, path = WALLET) {
+  const response = await fetch(api.url + path, { headers });
+  const text = await response.text();
+  return { status: response.status, headers: response.headers, text, body: JSON.parse(text) as any };
+}
+
+export const vaultBalance = (chain: Chain) => chain.read("MockUSDG", "MockUSDG", USDG, "balanceOf", [chain.vault]) as Promise<bigint>;
+
+/** Submits a payment's authorization without CANON, as anyone who has seen it can, a facilitator above all. */
+export function submitDirectly(chain: Chain, { payload }: Payment) {
+  const { authorization: a, signature } = payload.payload;
+  return chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [a.from, a.to, BigInt(a.value), BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, signature]);
+}
+
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** The longest time this process, and so an API running in it, could not react to anything. */
+export async function longestFreeze(work: () => Promise<unknown>): Promise<number> {
+  let [last, longest] = [performance.now(), 0];
+  const tick = () => {
+    const now = performance.now();
+    longest = Math.max(longest, now - last);
+    last = now;
+  };
+  const timer = setInterval(tick, 5);
+  try {
+    await work();
+  } finally {
+    tick();
+    clearInterval(timer);
+  }
+  return longest;
+}

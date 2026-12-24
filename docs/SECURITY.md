@@ -33,7 +33,7 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 
 | Finding | Status |
 | --- | --- |
-| M1. One MCP request can carry 100 calls and count as one | Open |
+| M1. One MCP request can carry 100 calls and count as one | Fixed. Batches are refused before any work is done. The current MCP version has none |
 | M2. A caller can escape rate limits by changing address within an IPv6 network | Fixed. An IPv6 /64 is one caller, a /48 together gets the top tier's limit, and a payer can always collect a response already paid for |
 | M3. Looking up a receipt in a full checkpoint freezes the API | Open |
 | M4. Slow websites hold up onchain reads | Open |

@@ -36,7 +36,7 @@ afterAll(() => {
   for (const file of files) for (const suffix of ["", "-wal", "-shm", ".bak"]) rmSync(file + suffix, { force: true });
 });
 
-openFinding("M1: 100 tool calls in one MCP request must not count as one", /got 100 answers/, async () => {
+it("M1: 100 tool calls in one MCP request must not count as one", async () => {
   let rpcCalls = 0;
   const rpc = createHttpServer(async (request, response) => {
     let body = "";
@@ -50,10 +50,9 @@ openFinding("M1: 100 tool calls in one MCP request must not count as one", /got 
   try {
     const calls = Array.from({ length: 100 }, (_, i) => ({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name: "canon_wallet_state", arguments: { address: USDG } } }));
     const response = await fetch(`${api.url}/mcp`, { ...post(JSON.stringify(calls)), headers: { ...post("").headers, accept: "application/json, text/event-stream" } });
-    const body = (await response.json()) as any;
-    const answers = Array.isArray(body) ? body.filter((r) => r.result && !r.result.isError).length : 0;
-    // The public limit is 60 a minute.
-    if (answers > 60) throw new Error(`one request got ${answers} answers, for ${rpcCalls} RPC calls`);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ jsonrpc: "2.0", id: null, error: { code: -32600, message: expect.stringMatching(/one at a time/) } });
+    expect(rpcCalls).toBe(0);
   } finally {
     await api.close();
     rpc.closeAllConnections();

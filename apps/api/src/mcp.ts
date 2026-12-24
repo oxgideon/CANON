@@ -86,6 +86,8 @@ export async function handleMcp(service: CanonService, request: FastifyRequest, 
   const { origin } = request.headers;
   // Required by the MCP specification, to stop a web page from reaching a local server through DNS rebinding.
   if (origin && !service.config.corsOrigins.includes(origin)) throw new CanonError("UNAUTHORIZED", "This origin is not allowed");
+  // A batch would count as one request against every limit. MCP dropped batches in its version 2025-06-18.
+  if (Array.isArray(request.body)) return void reply.status(400).send({ jsonrpc: "2.0", error: { code: -32600, message: "Batches are not supported. Send requests one at a time" }, id: null });
   const server = buildMcpServer(service, request);
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   reply.raw.on("close", () => void server.close());

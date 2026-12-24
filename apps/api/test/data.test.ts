@@ -207,7 +207,7 @@ describe("api behaviour", () => {
     expect(CanonicalEnvelope.additionalProperties).toBe(false);
   });
   it("says that limits and priority apply to one instance", async () => {
-    expect((await get("/v1/oracle/info")).body.capacity).toEqual({ scope: "instance", maxConcurrentReads: 32, maxConcurrentDocuments: 16, maxDocumentsPerCaller: 4, queueSize: 500, queueTimeoutMs: 10_000 });
+    expect((await get("/v1/oracle/info")).body.capacity).toEqual({ scope: "instance", maxConcurrentReads: 32, maxConcurrentDocuments: 16, maxDocumentsPerCaller: 4, maxConcurrentReadsPerProvider: 8, maxProviderReadsPerCaller: 4, queueSize: 500, queueTimeoutMs: 10_000 });
   });
   it("serves info, health, docs and errors", async () => {
     const { body: info } = await get("/v1/oracle/info");

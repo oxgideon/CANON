@@ -49,6 +49,7 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | Finding | Status |
 | --- | --- |
 | H1. A made-up payment header opened the way past the rate limits on every metered route and tool | Fixed. Over the limit, a request is let through only if its payment is on record with the same signature, its secret is the payer's, and it asks for exactly what was paid for. Routes and tools that nobody pays for have no exception at all |
+| M-1. The SEC, Finnhub and Twelve Data were still asked in the slots meant for the chain, so a slow one held up onchain reads | Fixed. Each has a queue of its own, with a limit for each caller. No request holds two slots at once |
 
 ## Phase 3: integrity and operations
 
@@ -139,3 +140,4 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 - Each payment gives its payer 10 more requests a minute, for that one response, until it is delivered and has expired. Somebody with many open payments gets as many for each. All payers at one address together get 60 a minute, so a neighbour who copies settled payments from the chain can use those up.
 - Looking up whether a payment is on record costs one database query. A /48, or an address outside IPv6, gets as many of these a minute as the highest tier gets requests.
 - An attacker with many networks can still use many limits.
+- Two callers can take all eight slots of one provider while it is slow. The others then wait for that provider, and for nothing else.

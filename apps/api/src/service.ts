@@ -93,6 +93,9 @@ export interface CallResult {
   settlement: SettleResponse | null;
 }
 
+/** Services that CANON asks over the internet. */
+type Provider = "sec" | "finnhub" | "twelvedata";
+
 const NONCE = /^0x[0-9a-f]{64}$/;
 
 export class CanonService {
@@ -102,6 +105,7 @@ export class CanonService {
   readonly payments: PaymentGate;
   readonly #scheduler: PriorityScheduler;
   readonly #documents: PriorityScheduler;
+  readonly #providers: Record<Provider, PriorityScheduler>;
   readonly #quotes: ReturnType<typeof createQuoteReader>;
   readonly #http: HttpOptions;
   readonly #parser = createParser();
@@ -121,6 +125,8 @@ export class CanonService {
     this.payments = new PaymentGate(config, this.chain, store, decider, log);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#documents = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_DOCUMENTS, perCaller: env.MAX_DOCUMENTS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
+    const provider = () => new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_PROVIDER_READS, perCaller: env.MAX_PROVIDER_READS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
+    this.#providers = { sec: provider(), finnhub: provider(), twelvedata: provider() };
     this.#http = { ...DEFAULT_HTTP, timeoutMs: env.HTTP_TIMEOUT_MS, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
     this.#quotes = createQuoteReader(this.chain, {
       finnhubApiKey: env.FINNHUB_API_KEY ?? null, twelveDataApiKey: env.TWELVE_DATA_API_KEY ?? null, http: this.#http, maxAgeSeconds: env.QUOTE_MAX_AGE_SECONDS,
@@ -142,18 +148,28 @@ export class CanonService {
     return this.#parser.close();
   }
 
-  #handle(endpoint: EndpointPath, input: unknown): Promise<HandlerResult> {
+  /**
+   * Reads the data, each source in its own queue. Websites and providers can be as slow as they like, so waiting for
+   * one must use up the slots of neither the chain nor another one. No request holds two slots at once.
+   */
+  #handle(endpoint: EndpointPath, rawInput: unknown, { access: { tier, wallet }, caller = "unknown" }: CallContext): Promise<HandlerResult> {
+    const onChain = <T>(work: () => Promise<T>) => this.#scheduler.run(tier, work);
+    const outside = <T>(queue: PriorityScheduler, work: () => Promise<T>) => queue.run(tier, work, tier > 0 ? (wallet as string) : caller);
     switch (endpoint) {
-      case "/v1/normalize":
-        return normalize(normalizeInput.parse(input), { http: this.#http, secUserAgent: this.config.env.SEC_USER_AGENT ?? null, parse: this.#parser.parse });
+      case "/v1/normalize": {
+        const input = normalizeInput.parse(rawInput);
+        const work = () => normalize(input, { http: this.#http, secUserAgent: this.config.env.SEC_USER_AGENT ?? null, parse: this.#parser.parse });
+        if (input.content !== undefined) return onChain(work);
+        return outside(input.format === "sec-edgar" ? this.#providers.sec : this.#documents, work);
+      }
       case "/v1/quote":
-        return this.#quotes.read(quoteInput.parse(input));
+        return this.#quotes.read(quoteInput.parse(rawInput), (source, work) => (source === "chainlink" ? onChain(work) : outside(this.#providers[source], work)));
       case "/v1/dex/liquidity":
-        return readDex(this.chain, dexInput.parse(input));
+        return onChain(() => readDex(this.chain, dexInput.parse(rawInput)));
       case "/v1/wallet/state":
-        return readWallet(this.chain, walletInput.parse(input));
+        return onChain(() => readWallet(this.chain, walletInput.parse(rawInput)));
       case "/v1/tx/decode":
-        return readTransaction(this.chain, txInput.parse(input));
+        return onChain(() => readTransaction(this.chain, txInput.parse(rawInput)));
     }
   }
 
@@ -164,11 +180,8 @@ export class CanonService {
     return keccak256(stringToHex(canonicalJson({ endpoint: endpoint.path, input, nonce: nonce ?? null })));
   }
 
-  async #read(endpoint: Endpoint, rawInput: unknown, { access: { tier, wallet }, caller = "unknown" }: CallContext): Promise<CanonicalPayload> {
-    // Other people's websites can be as slow as they like, so waiting for them must not use up the slots for the chain.
-    const remote = endpoint.path === "/v1/normalize" && (rawInput as { url?: unknown }).url !== undefined;
-    const work = () => this.#handle(endpoint.path, rawInput);
-    return buildPayload(endpoint.path, await (remote ? this.#documents.run(tier, work, tier > 0 ? (wallet as string) : caller) : this.#scheduler.run(tier, work)));
+  async #read(endpoint: Endpoint, rawInput: unknown, context: CallContext): Promise<CanonicalPayload> {
+    return buildPayload(endpoint.path, await this.#handle(endpoint.path, rawInput, context));
   }
 
   /** Never deliver, count as verified or charge for anything a client's own check would reject. */
@@ -457,7 +470,7 @@ export class CanonService {
         minimumStake: tier === 0 ? "0" : (thresholds?.[tier - 1]?.toString() ?? null),
       })),
       // Rate limits and queue order are kept in memory, so they hold within one instance and not across several.
-      capacity: { scope: "instance", maxConcurrentReads: env.MAX_CONCURRENT_READS, maxConcurrentDocuments: env.MAX_CONCURRENT_DOCUMENTS, maxDocumentsPerCaller: env.MAX_DOCUMENTS_PER_CALLER, queueSize: env.READ_QUEUE_SIZE, queueTimeoutMs: env.READ_QUEUE_TIMEOUT_MS },
+      capacity: { scope: "instance", maxConcurrentReads: env.MAX_CONCURRENT_READS, maxConcurrentDocuments: env.MAX_CONCURRENT_DOCUMENTS, maxDocumentsPerCaller: env.MAX_DOCUMENTS_PER_CALLER, maxConcurrentReadsPerProvider: env.MAX_CONCURRENT_PROVIDER_READS, maxProviderReadsPerCaller: env.MAX_PROVIDER_READS_PER_CALLER, queueSize: env.READ_QUEUE_SIZE, queueTimeoutMs: env.READ_QUEUE_TIMEOUT_MS },
       contracts: { registry: env.REGISTRY_ADDRESS ?? null, staking: env.STAKING_ADDRESS ?? null },
       sources: {
         quotes: this.#quotes.configured, equitiesWithFeeds: Object.keys(chain.equities), secEdgar: Boolean(env.SEC_USER_AGENT),

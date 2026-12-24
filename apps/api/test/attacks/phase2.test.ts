@@ -9,7 +9,7 @@ import { x402Client } from "@x402/core/client";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
-import { type Chain, USDG, accounts, key, startApi, startChain } from "../harness.js";
+import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "../harness.js";
 import { PRICE, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
 import { document } from "./inputs.js";
 
@@ -97,41 +97,123 @@ it("M3: neither a full checkpoint nor a receipt in it may freeze the API", async
   }
 }, 90_000);
 
-it("M4: slow documents must not hold up onchain reads", async () => {
-  // Stands in for 32 slow websites: a proxy that accepts connections and never answers.
-  const sockets = new Set<import("node:net").Socket>();
-  const tarpit: Server = createServer((socket) => void sockets.add(socket.on("error", () => {})));
-  await new Promise<void>((resolve) => tarpit.listen(0, "127.0.0.1", resolve));
+/** Stands in for websites and data providers that accept a connection and never answer: a proxy that stays silent. */
+const [sockets, hosts] = [new Set<import("node:net").Socket>(), [] as string[]];
+// One for all tests, because the first proxy that is used stays in use for the whole process.
+const tarpit: Server = createServer((socket) => {
+  sockets.add(socket.on("error", () => {}));
+  socket.once("data", (data) => hosts.push(/^CONNECT ([^:]+)/.exec(data.toString())?.[1] ?? ""));
+});
+beforeAll(() => new Promise<void>((resolve) => tarpit.listen(0, "127.0.0.1", resolve)));
+afterAll(() => void tarpit.close());
+async function withTarpit(env: Record<string, string>, body: (api: Api, asked: (host: string) => number) => Promise<void>): Promise<void> {
   for (const name of ["HTTPS_PROXY", "https_proxy"]) vi.stubEnv(name, `http://127.0.0.1:${(tarpit.address() as AddressInfo).port}`);
   for (const name of ["NO_PROXY", "no_proxy"]) vi.stubEnv(name, "127.0.0.1");
-  const api = await startApi({ RPC_URL: chain.rpcUrl, OUTBOUND_USE_ENV_PROXY: "true", HTTP_TIMEOUT_MS: "2000", TIER_RATE_LIMITS: "9000,9000,9000,9000" });
+  hosts.length = 0;
+  const api = await startApi({ RPC_URL: chain.rpcUrl, OUTBOUND_USE_ENV_PROXY: "true", HTTP_TIMEOUT_MS: "2000", TIER_RATE_LIMITS: "9000,9000,9000,9000", ...env });
   try {
-    const slow = Array.from({ length: 32 }, (_, i) => fetch(`${api.url}/v1/normalize`, post(JSON.stringify({ format: "json", url: `https://slow${i}.example.com/` }))));
-    await sleep(300);
-    const started = Date.now();
-    expect((await send(api)).status).toBe(200);
-    const waited = Date.now() - started;
-    await Promise.all(slow);
-    expect(waited).toBeLessThan(1000);
-    // Nor may a caller with many slow documents hold up the documents of another one.
-    const flood = Array.from({ length: 20 }, () => api.app.inject({ method: "POST", url: "/v1/normalize", remoteAddress: "9.9.9.9", payload: { format: "json", url: "https://slow.example.com/" } }));
-    await sleep(100);
-    const before = sockets.size;
-    const other = api.app.inject({ method: "POST", url: "/v1/normalize", remoteAddress: "8.8.8.8", payload: { format: "json", url: "https://other.example.com/" } });
-    await sleep(300);
-    expect(sockets.size).toBeGreaterThan(before);
-    // A document sent inline needs no website, so it does not wait for one either.
-    const inline = Date.now();
-    expect((await fetch(`${api.url}/v1/normalize`, post(document("json", "[1]")))).status).toBe(200);
-    expect(Date.now() - inline).toBeLessThan(1000);
-    await Promise.all([...flood, other]);
+    await body(api, (host) => hosts.filter((h) => h.endsWith(host)).length);
   } finally {
     await api.close();
     for (const socket of sockets) socket.destroy();
-    tarpit.close();
+    sockets.clear();
     vi.unstubAllEnvs();
+    // Until the client has noticed that they are closed, the next test's first request would fail on one of them.
+    await sleep(100);
   }
-}, 30_000);
+}
+/** Milliseconds until an onchain read is answered. */
+async function chainRead(api: Api): Promise<number> {
+  const started = Date.now();
+  expect((await send(api)).status).toBe(200);
+  return Date.now() - started;
+}
+/** Counts the requests that had a slot until the provider's time was up. */
+function counted(all: Promise<{ body: string }>[]) {
+  let finished = 0;
+  for (const one of all) void one.then(({ body }) => void (/timed out/.test(body) && finished++));
+  return { all, finished: () => finished };
+}
+const normalizeAs = (api: Api, remoteAddress: string, payload: object) => api.app.inject({ method: "POST", url: "/v1/normalize", remoteAddress, payload });
+
+it("M4: slow documents must not hold up onchain reads", () => withTarpit({}, async (api, asked) => {
+  const slow = Array.from({ length: 32 }, (_, i) => fetch(`${api.url}/v1/normalize`, post(JSON.stringify({ format: "json", url: `https://slow${i}.example.com/` }))));
+  await sleep(300);
+  const waited = await chainRead(api);
+  await Promise.all(slow);
+  expect(waited).toBeLessThan(1000);
+  // Nor may a caller with many slow documents hold up the documents of another one.
+  const flood = Array.from({ length: 20 }, () => normalizeAs(api, "9.9.9.9", { format: "json", url: "https://slow.example.com/" }));
+  await sleep(100);
+  const other = normalizeAs(api, "8.8.8.8", { format: "json", url: "https://other.example.com/" });
+  await sleep(300);
+  expect(asked("other.example.com")).toBe(1);
+  // A document sent inline needs no website, so it does not wait for one either.
+  const inline = Date.now();
+  expect((await fetch(`${api.url}/v1/normalize`, post(document("json", "[1]")))).status).toBe(200);
+  expect(Date.now() - inline).toBeLessThan(1000);
+  await Promise.all([...flood, other]);
+}), 30_000);
+
+// M-1 of the phase 2 review: the SEC, Finnhub and Twelve Data were still asked in the slots meant for the chain.
+const PROVIDERS = { SEC_USER_AGENT: "test canon@example.com", FINNHUB_API_KEY: "f", TWELVE_DATA_API_KEY: "t" };
+const quote = (api: Api, remoteAddress: string, source: string) => api.app.inject({ url: `/v1/quote?symbol=ZZZ&source=${source}`, remoteAddress });
+const ASK: Record<string, { host: string; ask: (api: Api, from: string) => Promise<{ statusCode: number; body: string }> }> = {
+  "the SEC by CIK": { host: "sec.gov", ask: (api, from) => normalizeAs(api, from, { format: "sec-edgar", cik: "320193" }) },
+  "the SEC by ticker": { host: "sec.gov", ask: (api, from) => normalizeAs(api, from, { format: "sec-edgar", ticker: "AAPL" }) },
+  "the SEC by address": { host: "sec.gov", ask: (api, from) => normalizeAs(api, from, { format: "sec-edgar", url: "https://www.sec.gov/x.json" }) },
+  Finnhub: { host: "finnhub.io", ask: (api, from) => quote(api, from, "finnhub") },
+  "Twelve Data": { host: "twelvedata.com", ask: (api, from) => quote(api, from, "twelvedata") },
+};
+for (const [name, { host, ask }] of Object.entries(ASK))
+  it(`M-1: a silent ${name} holds up neither onchain reads nor documents nor the other providers`, () => withTarpit({ ...PROVIDERS, MAX_CONCURRENT_READS: "8" }, async (api, asked) => {
+    const { all, finished } = counted(Array.from({ length: 17 }, (_, i) => ask(api, `9.9.9.${i}`)));
+    await sleep(300);
+    expect(await chainRead(api)).toBeLessThan(1000);
+    const others = [normalizeAs(api, "8.8.8.8", { format: "json", url: "https://other.example.com/" }), ...Object.values(ASK).filter((o) => o.host !== host).map((o) => o.ask(api, "8.8.8.8"))];
+    await sleep(300);
+    expect(asked("other.example.com")).toBe(1);
+    for (const o of Object.values(ASK)) expect([o.host, asked(o.host) > 0]).toEqual([o.host, true]);
+    // Each gives up after two seconds. So many are asked at once and no more, however many wait.
+    await sleep(2000);
+    expect(finished()).toBe(8);
+    expect(await chainRead(api)).toBeLessThan(1000);
+    await Promise.all([...all, ...others]);
+  }), 30_000);
+
+it("M-1: slow documents hold up no provider, and one caller cannot take all the slots of one", () => withTarpit({ ...PROVIDERS, MAX_CONCURRENT_DOCUMENTS: "2", MAX_DOCUMENTS_PER_CALLER: "2" }, async (api, asked) => {
+  const slow = Array.from({ length: 8 }, () => normalizeAs(api, "9.9.9.9", { format: "json", url: "https://slow.example.com/" }));
+  const greedy = counted(Array.from({ length: 12 }, () => quote(api, "9.9.9.9", "finnhub")));
+  const other = counted([quote(api, "8.8.8.8", "finnhub")]);
+  await sleep(300);
+  expect(asked("finnhub.io")).toBeGreaterThan(0);
+  await sleep(2300);
+  expect([greedy.finished(), other.finished()]).toEqual([4, 1]);
+  await Promise.all([...slow, ...greedy.all]);
+}), 30_000);
+
+it("M-1: a quote that goes from source to source holds one slot at a time", () => withTarpit({ ...PROVIDERS, MAX_CONCURRENT_READS: "1", MAX_CONCURRENT_PROVIDER_READS: "1", MAX_PROVIDER_READS_PER_CALLER: "1", HTTP_TIMEOUT_MS: "1000" }, async (api, asked) => {
+  // The chain has no feed for this symbol, so Finnhub is asked, and then Twelve Data.
+  const auto = quote(api, "9.9.9.9", "auto");
+  await sleep(300);
+  expect([asked("finnhub.io"), asked("twelvedata.com")]).toEqual([1, 0]);
+  expect(await chainRead(api)).toBeLessThan(500);
+  await sleep(1000);
+  expect(asked("twelvedata.com")).toBe(1);
+  // By now it has given Finnhub's only slot back, so the next caller does not wait for Twelve Data's answer.
+  const started = Date.now();
+  await quote(api, "8.8.8.8", "finnhub");
+  expect(Date.now() - started).toBeLessThan(1300);
+  expect((await auto).json().error.message).toMatch(/finnhub.*timed out.*twelvedata.*timed out/);
+}), 30_000);
+
+it("M-1: a quote is turned away, and not taken from another source, if its queue is full", () => withTarpit({ ...PROVIDERS, MAX_CONCURRENT_PROVIDER_READS: "1", READ_QUEUE_SIZE: "0" }, async (api, asked) => {
+  const first = quote(api, "9.9.9.9", "finnhub");
+  await sleep(200);
+  const refused = await quote(api, "8.8.8.8", "auto");
+  expect([refused.statusCode, refused.json().error.code, asked("twelvedata.com")]).toEqual([503, "OVERLOADED", 0]);
+  await first;
+}), 30_000);
 
 it("M10: one payment must not be served by two deployments that share an address", async () => {
   const [a, b] = [await startApi(paid), await startApi(paid)];

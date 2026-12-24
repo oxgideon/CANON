@@ -118,6 +118,7 @@ What each part does when several instances run behind a load balancer:
 | Receipts, payments, caller nonces | Yes, with Postgres | Safe. One payment or nonce works once across all instances |
 | Priority queue | No | Each instance orders only its own requests. A public request at an idle instance runs before a top-tier request waiting at a busy one |
 | `MAX_CONCURRENT_READS`, `READ_QUEUE_SIZE` | No | Multiplied by the number of instances. The RPC can receive that many more reads |
+| `MAX_CONCURRENT_PROVIDER_READS` | No | Multiplied by the number of instances. The SEC, Finnhub and Twelve Data each have a limit on your account or address |
 | Rate limits | No | A caller spread over N instances can reach up to N times its limit |
 | Tier cache | No | Each instance can use a tier for up to 10 seconds after unstaking |
 | Paid calls and interrupted payments | One instance at a time | The one that holds the witness's lease |

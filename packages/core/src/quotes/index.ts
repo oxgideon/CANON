@@ -172,7 +172,8 @@ export function createQuoteReader(chain: ChainContext, config: QuoteConfig) {
 
   return {
     configured: QUOTE_SOURCES.filter((name) => adapters[name]),
-    async read(input: QuoteInput): Promise<HandlerResult> {
+    /** `run` starts each source in turn, so that a caller can queue them apart from each other. */
+    async read(input: QuoteInput, run: <T>(source: QuoteSource, work: () => Promise<T>) => Promise<T> = (_, work) => work()): Promise<HandlerResult> {
       const order = input.source === "auto" ? QUOTE_SOURCES.filter((name) => adapters[name]) : [input.source];
       const skipped: { source: string; code: string; reason: string }[] = [];
       // Falling back changes what the price means, so it is part of the signed answer.
@@ -182,7 +183,7 @@ export function createQuoteReader(chain: ChainContext, config: QuoteConfig) {
         const adapter = adapters[name];
         if (!adapter) throw new CanonError("SOURCE_NOT_CONFIGURED", `The ${name} quote source needs an API key that is not configured`);
         try {
-          const quote = await adapter(input.symbol);
+          const quote = await run(name, () => adapter(input.symbol));
           return {
             request: { ...input },
             data: {
@@ -193,7 +194,8 @@ export function createQuoteReader(chain: ChainContext, config: QuoteConfig) {
             warnings: warnings(),
           };
         } catch (error) {
-          if (!(error instanceof CanonError)) throw error;
+          // Being busy says nothing about the source. Another one can mean a different price, so it is no way out.
+          if (!(error instanceof CanonError) || error.code === "OVERLOADED") throw error;
           last = error;
           skipped.push({ source: name, code: error.code, reason: error.message });
         }

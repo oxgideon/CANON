@@ -1,8 +1,10 @@
 import { CanonError } from "@canon/core";
 import { ZodError } from "zod";
+import type { PaymentView } from "./payment-state.js";
 
 export interface ErrorBody {
   error: { code: string; message: string; details?: { path: string; message: string }[] };
+  payment?: PaymentView;
 }
 
 /** Turns any thrown value into something safe to send. Unexpected errors are not described to the caller. */

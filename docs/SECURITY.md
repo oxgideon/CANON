@@ -50,6 +50,7 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | --- | --- |
 | H1. A made-up payment header opened the way past the rate limits on every metered route and tool | Fixed. Over the limit, a request is let through only if its payment is on record with the same signature, its secret is the payer's, and it asks for exactly what was paid for. Routes and tools that nobody pays for have no exception at all |
 | M-1. The SEC, Finnhub and Twelve Data were still asked in the slots meant for the chain, so a slow one held up onchain reads | Fixed. Each has a queue of its own, with a limit for each caller. No request holds two slots at once |
+| M-2a. Errors said that a payment was not charged without looking, even right after a charge. The website then deleted the payment and its secret | Fixed. What became of a payment is looked up on the chain for every error, and sent as `payment`. Only a finalized block can rule a charge out. The website keeps each payment until there is a response or a charge is ruled out. See [What errors say about a payment](ARCHITECTURE.md#what-errors-say-about-a-payment) |
 
 ## Phase 3: integrity and operations
 
@@ -125,13 +126,20 @@ The figures below the cap were measured with the real USDG contract on a private
 
 The tests in `apps/api/test/witness` run the real API and real Postgres servers through kills, network faults, restores, snapshots and promotions of a standby. They shorten some of the waiting times. `model.test.ts` is different: it tries every order of events in a small model of the rules, with one payment, two instances, two copies, two restores and at most six entries of history. It shows that the design holds within those bounds, and that each rule is needed. It says nothing about the code, and leaves out `quarantine`, corrections and visible restarts.
 
+**What errors say (M-2a)**
+- `payment.status` is as good as the RPC. One that lies about the chain can make it wrong, as it can for a payment itself (see M9).
+- If CANON stopped before a payment was registered at the witness, that payment is held and cannot be finished. Its error says so, and the payment can still be taken by whoever holds it.
+- `not_submitted` speaks for CANON only. A facilitator that has seen a payment could submit it on its own.
+- The website cannot keep a payment in a browser that stores nothing, or after the visitor clears its data. In the first case it says so and warns before the page is closed.
+- Anyone who can run scripts on the website's origin, or use the same browser profile, can read the saved payments and secrets, and so fetch those responses. They cannot redirect the money.
+
 **Refunds**
 - They are switched off in production until a real multisig has been tested. Only a mock multisig has been, with the real USDG contract on a private copy of the chain.
 - The nonce protects against a second refund from one wallet. A changed `REFUND_WALLET_ADDRESS` loses that protection, so the wallet is part of what the second person approves.
 - USDG's owner can change its rules. The refund commands stop if its code changes, but payments do not (see L7).
 
 **Payments (M10, M12, M13)**
-- Ordinary x402 clients are refused, without being charged. Clients need `createCanonPayment`.
+- Ordinary x402 clients are refused before their payment is submitted. Clients need `createCanonPayment`.
 - After a restart of the API, a client has to ask for new terms before it can pay, because the epoch changed.
 - The gas wallet must be used by nothing else. A transaction sent by hand from it can take the place of a settlement.
 

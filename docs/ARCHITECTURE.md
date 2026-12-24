@@ -6,7 +6,7 @@ REST routes and MCP tools both call `CanonService.call` (`apps/api/src/service.t
 
 1. Validate the input. Invalid requests are never asked for payment.
 2. If payment is on, check the retrieval nonce, claim the x402 authorization in the database, and have the facilitator verify it. [The witness](#the-witness) records it before anyone can charge it.
-3. Read the source and build the payload. Sign it once as a trial, and verify that as a client would. On failure, release the claim: nothing is charged.
+3. Read the source and build the payload. Sign it once as a trial, and verify that as a client would. On failure, release the claim and do not submit the payment.
 4. Save the exact payload and its hash.
 5. Submit the payment, then wait until the chain shows it at the required depth.
 6. Sign the saved payload, have the witness record that this exact response is the one outcome of the payment, and save it together with its receipt.
@@ -93,7 +93,7 @@ If the network to the witness fails, paid calls stop, and go on when it returns.
 | `settling` | May have been submitted | Asks the chain first, and submits again only if the authorization is unspent |
 | `settled` | Paid and confirmed | Signs the saved payload |
 | `signed` | Response saved | Returns the saved response |
-| `void` | A finalized block shows that it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment |
+| `void` | A finalized block shows that it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment, with `payment.status` `never_charged_final` |
 | `refund_due`, `refunded` | Paid, and the witness decided that no response will be delivered; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
 | `reversed` | Response delivered, but a reorganization undid the payment | 410 |
 
@@ -110,12 +110,29 @@ Sources are read in `claimed`, and once more if the saved data has grown too old
 
 Every paid request needs a retrieval nonce: a random 32-byte secret made by the client, in `X-Canon-Retrieval-Nonce` or, over MCP, `_meta["canon/retrieval-nonce"]`. A payment's payer, nonce and signature are public once it settles, so they cannot show who is asking.
 
-- Without a valid one, a paid request gets a 400 before anything is claimed or charged.
+- Without a valid one, a paid request gets a 400 before anything is claimed or submitted.
 - CANON stores only `keccak256` over the authorization, the request and the nonce. The nonce itself is never stored, logged, or put in a response or receipt.
-- A retry must repeat the payment, the request and the nonce. Otherwise it gets a 403, which does not say what differed or what state the payment is in.
+- A retry must repeat the payment, the request and the nonce. Otherwise it gets a 403, which does not say what differed or what state the payment is in. Its `payment.status` is always `may_be_charged`.
 - The same request over REST and MCP counts as the same, so either can fetch the response.
 
 A client that signs a new payment for each retry, as generic x402 wrappers do, can pay twice. Sign once and repeat the request.
+
+### What errors say about a payment
+
+A failure says nothing about whether a payment was charged: the witness can be lost right after a settlement, or the queue can be full for a retry. So an error text only says what went wrong. What became of the payment is looked up on the chain when the error is sent, in `PaymentGate.stateOf`, and put into words only in `payment-state.ts`. It goes into the text and into the field `payment`, over REST and MCP:
+
+| `payment.status` | When |
+| --- | --- |
+| `not_submitted` | The chain shows it unused, and CANON has not submitted it. Whoever holds it still can |
+| `may_be_charged` | It was submitted and has not arrived, its failure is not final, it could not be looked up within 3 seconds, or the request does not prove to come from the payer |
+| `charged_not_final`, `charged_final` | The transfer is on the chain, before or after its block was finalized |
+| `never_charged_final` | A finalized block shows that it can never pay |
+
+A request over the rate limit is not looked up, so that it stays cheap. It gets `may_be_charged`, and the text says that nothing was checked.
+
+A 402 to a request that holds a payment asks for a second one. It is sent only if the first can never be charged, or if CANON has not taken it on record or shown it to a facilitator. Otherwise the answer is a `PAYMENT_ERROR`.
+
+The website keeps every payment in the browser's storage, each in an entry of its own, from before it is sent until there is a response or its status is `never_charged_final`. Otherwise only the visitor can remove it.
 
 ### Retention
 
@@ -167,7 +184,7 @@ If a source fails, the call returns an error. Nothing is substituted.
 - **URL retrieval** accepts only https on the default port. The address is checked when the connection is made, so DNS rebinding cannot reach internal hosts. Redirects are checked again, and size and time are limited. With `OUTBOUND_USE_ENV_PROXY=true` the proxy resolves names, so it must block internal addresses.
 - **XML** with a DTD is refused, which rules out entity attacks.
 - **Rate limits** apply twice: by IP before any work, then by staking tier. An IPv6 /64 counts as one caller, and a /48 together gets the limit of the top tier. `SHARED_IPV6_RANGES` is for hosts that split a /64 between customers, and is empty by default.
-- **Priority**: at most `MAX_CONCURRENT_READS` reads run at once. When they are all busy, the highest tier goes next. Waiting 2 seconds counts as one tier, so nobody waits forever. A request turned away is not charged. Websites have a queue of their own, and so do the SEC, Finnhub and Twelve Data, each with a limit for one caller. A quote that falls back from one source to the next gives up one slot before it waits for another. All queues belong to one API instance.
+- **Priority**: at most `MAX_CONCURRENT_READS` reads run at once. When they are all busy, the highest tier goes next. Waiting 2 seconds counts as one tier, so nobody waits forever. A request turned away is told what became of its payment, if it holds one. Websites have a queue of their own, and so do the SEC, Finnhub and Twelve Data, each with a limit for one caller. A quote that falls back from one source to the next gives up one slot before it waits for another. All queues belong to one API instance.
 - **Stake cycling**: with no lock, one balance can be moved between wallets to give each a tier for up to 10 seconds, which is how long a tier is cached.
 - **Logs** redact payment and access signatures, retrieval nonces, the RPC URL and provider keys.
 - **Third-party text** in `data` can contain instructions aimed at an AI model. MCP and `llms.txt` tell agents to treat it as data.

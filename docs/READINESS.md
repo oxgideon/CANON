@@ -106,7 +106,7 @@ What the payment tests cover:
 - **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized. It marks the receipt `reversed` and leaves it out of checkpoints, or signs a correction if the payment landed in another transaction.
 - **An expired or cancelled payment** is confirmed as such only by a finalized block, about 18 minutes later when measured.
 - **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
-- **Ordinary x402 clients** are refused when they pay, and not charged. Payments must be made with `createCanonPayment`. Clients that sign a new payment on every retry can pay twice.
+- **Ordinary x402 clients** are refused when they pay, before the payment is submitted. Payments must be made with `createCanonPayment`. Clients that sign a new payment on every retry can pay twice.
 - **One instance takes paid calls**, and after it restarts, payments that were charged and undecided wait for two operators.
 - **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.
 - **Paid responses are stored unencrypted** while they are kept. See [Retention and backups](DEPLOYMENT.md#retention-and-backups).

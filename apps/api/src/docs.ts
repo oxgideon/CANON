@@ -47,7 +47,7 @@ export function openApi(config: Config): Json {
           402: { description: "Payment required. The PAYMENT-REQUIRED header and the body hold the x402 terms.", content: content({ type: "object" }) },
           403: { description: "This payment was made for a different request or with a different retrieval nonce", content: content(ref("Error")) },
           409: { description: "This payment is still being processed: retry it after Retry-After seconds. Or (PAYMENT_HELD) it waits for the operator: do not sign another", content: content(ref("Error")) },
-          410: { description: "Paid, but no longer retrievable: the response expired (RESPONSE_EXPIRED) or a refund is due (REFUND_DUE). Never charged again", content: content(ref("Error")) },
+          410: { description: "Paid, but no longer retrievable: the response expired (RESPONSE_EXPIRED) or a refund is due (REFUND_DUE)", content: content(ref("Error")) },
           502: { description: "A source returned something unusable, or (PAYMENT_ERROR) the payment could not be completed yet: retry the same payment, do not sign another", content: content(ref("Error")) },
           ...errors,
         },
@@ -81,7 +81,15 @@ export function openApi(config: Config): Json {
     components: {
       schemas: {
         CanonicalEnvelope: jsonSchema(envelopeSchema),
-        Error: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" }, details: { type: "array", items: { type: "object" } } } } } },
+        Error: { type: "object", required: ["error"], properties: { error: { type: "object", required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" }, details: { type: "array", items: { type: "object" } } } }, payment: ref("PaymentState") } },
+        PaymentState: {
+          type: "object", description: "What became of the payment in the request, as the chain shows it. Sent with every error about a request that holds a payment. Sign another payment only after a 402, or if the status is never_charged_final.",
+          required: ["status", "authorizationNonce", "transactionHash", "validBefore"],
+          properties: {
+            status: { type: "string", enum: ["not_submitted", "may_be_charged", "charged_not_final", "charged_final", "never_charged_final"] },
+            authorizationNonce: { type: ["string", "null"] }, transactionHash: { type: ["string", "null"] }, validBefore: { type: ["string", "null"], format: "date-time" },
+          },
+        },
       },
     },
   };
@@ -128,8 +136,19 @@ ${config.env.X402_ENFORCE ? "Payment is required." : "Payment is currently not r
 
 Every paid request also needs a retrieval nonce: a random 32-byte secret of your own (0x and 64 lowercase hex digits), in the X-Canon-Retrieval-Nonce header or \`_meta["canon/retrieval-nonce"]\`. Make a new one for each payment and store both before you send them.
 
-The payment must commit to that secret and to this deployment, so that nobody else can use it. The 402 terms hold \`extra.canon\` with \`api\`, \`deployment\` and \`epoch\`. The EIP-3009 nonce must be keccak256(abi.encode("CANON payment/1", api, deployment, epoch, retrievalNonce)), with the types (string, string, string, string, bytes32). \`createCanonPayment\` in @canon/core/pay does this. An ordinary x402 client picks a random nonce, which is refused without a charge.
+The payment must commit to that secret and to this deployment, so that nobody else can use it. The 402 terms hold \`extra.canon\` with \`api\`, \`deployment\` and \`epoch\`. The EIP-3009 nonce must be keccak256(abi.encode("CANON payment/1", api, deployment, epoch, retrievalNonce)), with the types (string, string, string, string, bytes32). \`createCanonPayment\` in @canon/core/pay does this. An ordinary x402 client picks a random nonce, which is refused before it is submitted.
 
-If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repeat the same request with the same payment and the same retrieval nonce. You get the same response and are not charged again. Sign a new payment only after a 402. PAYMENT_HELD means that the payment waits for the operator: do not sign another. An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
+If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repeat the same request with the same payment and the same retrieval nonce. You get the same response, and the token accepts a payment only once. PAYMENT_HELD means that the payment waits for the operator.
+
+Every error about a request with a payment holds \`payment\`: \`status\`, \`authorizationNonce\`, \`transactionHash\` and \`validBefore\`. The status is what the chain shows, whatever the error is:
+
+- \`not_submitted\`: CANON has not submitted it. It can still be used until it expires. Repeat the request; sign another only after a 402.
+- \`may_be_charged\`: not certain yet, or not checked. Repeat the request. Do not sign another.
+- \`charged_not_final\`, \`charged_final\`: it was charged. Repeat the request, unless the error is RESPONSE_EXPIRED or REFUND_DUE.
+- \`never_charged_final\`: a finalized block shows that it was not charged and never will be. Sign another if you still want the data.
+
+Only a request that proves to come from the payer (the same request, payment and retrieval nonce) gets the details of a payment on record. Others get \`may_be_charged\`. Keep a payment and its retrieval nonce until you have the response or the status is \`never_charged_final\`.
+
+An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
 `;
 }

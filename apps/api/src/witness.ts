@@ -189,12 +189,12 @@ export class Witness implements Decider {
   #active(): Active {
     const state = this.#state;
     if (state.is === "active" && !state.blocked && !this.#open) return state;
-    throw new CanonError("UPSTREAM_UNAVAILABLE", "Paid calls are unavailable for the moment, because this instance cannot record decisions about payments. Nothing was charged for this request; retry it later");
+    throw new CanonError("UPSTREAM_UNAVAILABLE", "Paid calls are unavailable for the moment, because this instance cannot record decisions about payments. Retry later");
   }
 
   async identity(): Promise<{ id: string; epoch: string }> {
     const { deployment, epoch, minValidBefore } = this.#active();
-    if (Date.now() / 1000 + PAYMENT_TIMEOUT_SECONDS <= minValidBefore + 5) throw new CanonError("UPSTREAM_UNAVAILABLE", `Paid calls are unavailable until ${new Date(minValidBefore * 1000).toISOString()}, while earlier payments expire. Nothing was charged for this request`);
+    if (Date.now() / 1000 + PAYMENT_TIMEOUT_SECONDS <= minValidBefore + 5) throw new CanonError("UPSTREAM_UNAVAILABLE", `Paid calls are unavailable until ${new Date(minValidBefore * 1000).toISOString()}, while earlier payments expire`);
     return { id: deployment, epoch };
   }
 
@@ -411,7 +411,7 @@ export class Witness implements Decider {
         } catch (error) {
           const code = codeOf(error);
           if (code === "CW008") return null;
-          if (code === "CW005") throw new CanonError("PAYMENT_MISMATCH", "This authorization cannot be accepted: it must expire within 900 seconds, and not be from before a loss of records. It was not charged", { cause: error });
+          if (code === "CW005") throw new CanonError("PAYMENT_MISMATCH", "This authorization cannot be accepted: it must expire within 900 seconds, and not be from before a loss of records", { cause: error });
           // The lease ran out, which a renewal repairs, or an operator did something, which the renewal reads.
           const renew = code === "CW003" || code === "CW004";
           if (error instanceof Unknown) this.#open = { before: { seq: state.seq, head: state.head }, entry, fences: [] };

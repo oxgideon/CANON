@@ -11,6 +11,7 @@ import { usdgAbi } from "./contracts.js";
 import { LEASE_MS, type PaymentRow, type Store, type Transfer } from "./db/store.js";
 import { selfHostedFacilitator } from "./facilitator.js";
 import type { GasSender } from "./gas.js";
+import type { PaymentState } from "./payment-state.js";
 import { type Decider, PAYMENT_TIMEOUT_SECONDS, type Registration, type Standing } from "./witness.js";
 
 /** Thrown when a call needs payment. Carries the x402 PaymentRequired object to return to the client. */
@@ -78,11 +79,12 @@ const authorizationSchema = z.object({
   }),
 });
 
-const RETRY = "Retry with the same payment and retrieval nonce; it cannot be charged twice. Do not sign another payment";
+/** How long an error waits for the chain to say what became of the payment. */
+const STATE_TIMEOUT_MS = 3_000;
 
 export const registration = (row: PaymentRow): Registration => ({ key: row.authorizationKey, validBefore: row.validBefore, payer: row.payer, asset: row.asset, payTo: row.payTo, amountUnits: row.amountUnits });
 export const heldError = (row: Pick<PaymentRow, "authorizationNonce">) =>
-  new CanonError("PAYMENT_HELD", `This payment waits for the operator, who has to make sure that nothing was decided about it before a restart. Do not sign another one. Retry with the same payment later, or ask the operator about authorization nonce ${row.authorizationNonce}`);
+  new CanonError("PAYMENT_HELD", `This payment waits for the operator, who has to make sure that nothing was decided about it before a restart. The operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
 
 type Outcome =
   | ({ status: "paid" } & Transfer)
@@ -232,12 +234,17 @@ export class PaymentGate {
     if (!this.enforced && !input.onlyRecorded && !(await this.store.findPayment({ authorizationKey: this.#identify(input.payment)?.key ?? "" }))) return null;
     const payload = input.payment as PaymentPayload;
     const parsed = authorizationSchema.safeParse(payload?.payload);
-    if (payload?.x402Version !== 2 || !parsed.success) throw await this.#demand(input, "Expected an x402 v2 exact payment with an EIP-3009 authorization");
+    // Not a request for another payment, because this could be a damaged copy of one that was taken.
+    if (!parsed.success) throw new CanonError("INVALID_REQUEST", "Expected an x402 v2 exact payment with an EIP-3009 authorization");
     const { signature, authorization } = parsed.data;
     const { from: payer, nonce } = authorization;
+    if (payload.x402Version !== 2) {
+      const reason = "Expected an x402 v2 payment";
+      throw (await this.store.findPayment({ authorizationKey: this.#key(payer, nonce) })) ? new CanonError("INVALID_REQUEST", reason) : await this.#demand(input, reason);
+    }
     const { retrievalNonce } = input;
     if (retrievalNonce === undefined || !hash32.test(retrievalNonce) || retrievalNonce === zeroHash || retrievalNonce === nonce)
-      throw new CanonError("INVALID_REQUEST", "A paid request needs your own random retrieval nonce (0x and 64 lowercase hex digits, different from the payment nonce). It was not charged");
+      throw new CanonError("INVALID_REQUEST", "A paid request needs your own random retrieval nonce (0x and 64 lowercase hex digits, different from the payment nonce)");
 
     const authorizationKey = this.#key(payer, nonce);
     const signatureHash = hashSignature(signature);
@@ -246,7 +253,7 @@ export class PaymentGate {
 
     let row = await this.store.findPayment({ authorizationKey });
     if (!row) {
-      if (input.onlyRecorded) throw new CanonError("RATE_LIMITED", "Too many requests from this address. Only payments already on record are served; retry in a minute. This one was not charged");
+      if (input.onlyRecorded) throw new CanonError("RATE_LIMITED", "Too many requests from this address. Only payments already on record are served; retry in a minute");
       if (input.units === 0n) return null;
       const refuse = (reason: string) => this.#demand(input, reason);
       await this.ready();
@@ -260,9 +267,9 @@ export class PaymentGate {
         // would be wrong, and so would serving it.
         if (await this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })) {
           this.log.warn({ payer, authorizationNonce: nonce }, "someone presented a payment that was taken but is not on record here");
-          throw new CanonError("PAYMENT_HELD", `This payment was already taken, but it is not on record here for this request. Do not sign another one. If it was yours, ask the operator to look into authorization nonce ${nonce}`);
+          throw new CanonError("PAYMENT_HELD", `This payment was already used or cancelled, but it is not on record here for this request. If it was yours, ask the operator to look into authorization nonce ${nonce}`);
         }
-        throw await refuse(bound ? "The payment does not match the current terms" : "The payment nonce was not made from these terms and your retrieval nonce. It was not charged");
+        throw await refuse(bound ? "The payment does not match the current terms" : "The payment nonce was not made from these terms and your retrieval nonce");
       }
       if (authorization.validBefore > BigInt(Math.floor(Date.now() / 1000) + MAX_VALIDITY_SECONDS)) throw await refuse(`The authorization must expire within ${MAX_VALIDITY_SECONDS} seconds`);
       // A payment is kept until the chain has decided it, so one that cannot be taken now is not accepted at all. No
@@ -271,7 +278,7 @@ export class PaymentGate {
       if (!spent && authorization.validBefore <= BigInt(Math.floor(Date.now() / 1000))) throw await refuse("The authorization has expired");
       if (!spent && balance < authorization.value) throw await refuse("The payer does not hold enough USDG");
       const from = spent ? await this.#spentIn(payer, nonce, head) : head;
-      if (from === null) throw new CanonError("PAYMENT_HELD", `This payment was taken too long ago to be served now. Do not sign another one. Ask the operator to look into authorization nonce ${nonce}`);
+      if (from === null) throw new CanonError("PAYMENT_HELD", `This payment was used or cancelled too long ago to be served now. Ask the operator to look into authorization nonce ${nonce}`);
       const created = await this.store.claimPayment(
         {
           payer, authorizationNonce: nonce, authorizationKey, signatureHash, requestHash: input.requestHash, retrievalHash,
@@ -289,7 +296,7 @@ export class PaymentGate {
           throw await refuse("Too many payments by this payer are still open for the USDG it holds");
         }
       }
-      if (created) return this.#admitted(this.#hold(created, payload, lease), input, false, true);
+      if (created) return this.#admitted(this.#hold(created, payload, lease), false, true);
       row = await this.store.findPayment({ authorizationKey });
       if (!row) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly");
     }
@@ -305,11 +312,11 @@ export class PaymentGate {
       await session.release();
       throw error;
     });
-    return this.#admitted(session, input, true, isBound);
+    return this.#admitted(session, true, isBound);
   }
 
   /** Has the payment registered before any facilitator sees it, and stops here if operators have to look at it. */
-  async #admitted(session: HeldPayment, input: PaidRequest, seenBefore: boolean, isBound: boolean): Promise<HeldPayment> {
+  async #admitted(session: HeldPayment, seenBefore: boolean, isBound: boolean): Promise<HeldPayment> {
     const { row } = session;
     try {
       session.standing = await this.decider.register(registration(row), isBound);
@@ -320,8 +327,9 @@ export class PaymentGate {
     }
     if (!session.standing) {
       await session.release();
-      // CANON stopped just after it first saw this payment. No facilitator was shown it, so it is very likely to expire.
-      throw new CanonError("PAYMENT_HELD", `This payment was not processed before CANON restarted, and will not be charged. Do not sign another one before ${new Date(row.validBefore * 1000).toISOString()}, when it expires`);
+      // CANON stopped just after it first saw this payment. No facilitator was shown it, so it is very likely to expire,
+      // but whoever holds it can still submit it.
+      throw new CanonError("PAYMENT_HELD", `CANON stopped before this payment was registered, so it cannot be processed now. If it is taken, the operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
     }
     if (session.standing.held) {
       await session.release();
@@ -337,7 +345,7 @@ export class PaymentGate {
       await session.release();
       throw this.#notCollecting(row);
     }
-    return this.#verified(session, input, seenBefore);
+    return this.#verified(session, seenBefore);
   }
 
   /** Renews the lease while the request runs, so only a crash lets it lapse. */
@@ -370,7 +378,7 @@ export class PaymentGate {
    * Has the facilitator check the signature and balance. CANON has not asked for a charge at this point, but whoever has
    * seen an authorization can submit it. So whatever the answer, the payment stays on record until it cannot be spent.
    */
-  async #verified(held: HeldPayment, input: PaidRequest, seenBefore: boolean): Promise<HeldPayment> {
+  async #verified(held: HeldPayment, seenBefore: boolean): Promise<HeldPayment> {
     const { row, payload } = held;
     let reason: string | undefined;
     try {
@@ -384,10 +392,11 @@ export class PaymentGate {
     } catch (error) {
       await held.release();
       this.log.warn({ err: error }, "facilitator verify failed");
-      throw new CanonError("UPSTREAM_UNAVAILABLE", `The x402 facilitator could not verify the payment. ${RETRY}`, { cause: error });
+      throw new CanonError("UPSTREAM_UNAVAILABLE", "The x402 facilitator could not verify the payment", { cause: error });
     }
     await held.release();
-    throw await this.#demand(input, `Payment verification failed: ${reason}`);
+    // Not a request for another payment: the facilitator has seen this one, and could still submit it.
+    throw new CanonError("PAYMENT_ERROR", `The x402 facilitator did not accept the payment: ${reason}`);
   }
 
   /** The block in which an authorization was used or cancelled before CANON first saw it. Null if that is too long ago. */
@@ -400,6 +409,63 @@ export class PaymentGate {
       if (event) return event.blockNumber;
     }
     return null;
+  }
+
+  /**
+   * What became of the payment in a request, for an error about it. Relies on finalized records and on the chain, and on
+   * nothing that failed before. `isPayer` tells whether the request proves who sent it. Anyone else learns no more than
+   * the chain shows everybody. Never throws: if it cannot be found out, that is the answer.
+   */
+  async stateOf(payment: unknown, isPayer: (row: PaymentRow) => boolean, look: boolean): Promise<PaymentState> {
+    const parsed = authorizationSchema.safeParse((payment as PaymentPayload | null)?.payload);
+    const unknown = { status: "may_be_charged", transactionHash: null, retry: true, mayPayAgain: false } as const;
+    if (!parsed.success) return { ...unknown, authorizationNonce: null, validBefore: null, because: "CANON cannot read this payment and tell which one it is" };
+    const { nonce, validBefore } = parsed.data.authorization;
+    const about = { authorizationNonce: nonce, validBefore: validBefore < 10n ** 11n ? new Date(Number(validBefore) * 1000).toISOString() : null };
+    if (!look) return { ...unknown, ...about, because: "It was not checked what became of this payment" };
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error("timeout")), STATE_TIMEOUT_MS)));
+    try {
+      return { ...unknown, ...about, ...(await Promise.race([this.#findState(payment, parsed.data.authorization, isPayer), late])) };
+    } catch (err) {
+      this.log.warn({ err, authorizationNonce: nonce }, "could not find out what became of a payment");
+      return { ...unknown, ...about, because: "It could not be checked what became of this payment" };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async #findState(payment: unknown, { from: payer, nonce, validBefore }: z.infer<typeof authorizationSchema>["authorization"], isPayer: (row: PaymentRow) => boolean): Promise<Partial<PaymentState>> {
+    const { key, signatureHash } = this.#identify(payment) as { key: string; signatureHash: Hex };
+    const never = { status: "never_charged_final", retry: false, mayPayAgain: true } as const;
+    const row = await this.store.findPayment({ authorizationKey: key });
+    if (!row) {
+      await this.chain.assertChain();
+      // In this order, so that a block finalized meanwhile cannot hide a transfer.
+      const finalized = await this.#finalized();
+      if (await this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })) return { because: "This payment was already used or cancelled, and CANON has no record of what for" };
+      return finalized.timestamp >= validBefore ? never : { status: "not_submitted", mayPayAgain: true };
+    }
+    if (!same(row.signatureHash, signatureHash) || !isPayer(row)) return { because: "This request does not prove that it comes from the payer. That takes exactly the request, the payment and the retrieval nonce of the first time" };
+    if (row.status === "void" || row.status === "reversed") return never;
+    const retry = isOpen(row) || (row.status === "signed" && (row.retainUntil ?? 0) >= Date.now());
+    // A response that was lost is marked as finished without a look at the chain.
+    if (row.finalizedAt !== null && row.failureReason === null && row.transactionHash) return { status: "charged_final", transactionHash: row.transactionHash, retry };
+    const finalized = await this.#finalized();
+    const outcome = await this.#observe(row, finalized);
+    switch (outcome.status) {
+      case "paid":
+        return { status: BigInt(outcome.blockNumber) <= finalized.number ? "charged_final" : "charged_not_final", transactionHash: outcome.transactionHash, retry };
+      case "void":
+        return never;
+      case "doomed":
+        return { because: `It looks as if ${outcome.reason}, but that is not final yet` };
+      case "confirming":
+        return { because: "This payment was used, and is waiting for confirmations" };
+      case "unused":
+        // Once it was submitted, it can still arrive.
+        return row.status === "claimed" || row.status === "prepared" ? { status: "not_submitted", retry: this.enforced } : { because: "This payment was submitted and has not arrived yet" };
+    }
   }
 
   #balance(payer: Address): Promise<bigint> {
@@ -454,14 +520,14 @@ export class PaymentGate {
       }
     } catch (error) {
       if (!(error instanceof CanonError) || error.code === "PAYMENT_ERROR") throw error;
-      throw new CanonError("PAYMENT_ERROR", `Settlement could not be confirmed onchain yet. ${RETRY}.`, { cause: error });
+      throw new CanonError("PAYMENT_ERROR", "Settlement could not be confirmed onchain yet", { cause: error });
     }
     const resolved = await this.#apply(row, outcome);
     if (resolved) return resolved;
     if (outcome.status === "doomed")
-      throw new CanonError("PAYMENT_ERROR", `The payment was not taken: ${outcome.reason}. This is certain only once the chain has finalized it, which can take 20 minutes or more. A retry with the same payment then says so, or delivers the response if the payment did arrive`);
-    if (outcome.status === "confirming") throw new CanonError("PAYMENT_ERROR", `The payment is waiting for confirmations. ${RETRY}.`);
-    throw new CanonError("PAYMENT_ERROR", `The payment has not settled${reason && ` (${reason})`}. ${RETRY} before ${new Date(row.validBefore * 1000).toISOString()}.`);
+      throw new CanonError("PAYMENT_ERROR", `It looks as if ${outcome.reason}. This is certain only once the chain has finalized it, which can take 20 minutes or more. A retry with the same payment then says so, or delivers the response if the payment did arrive`);
+    if (outcome.status === "confirming") throw new CanonError("PAYMENT_ERROR", "The payment is waiting for confirmations");
+    throw new CanonError("PAYMENT_ERROR", `The payment has not settled yet${reason && ` (${reason})`}`);
   }
 
   async #apply(row: PaymentRow, outcome: Outcome): Promise<PaymentRow | null> {
@@ -488,7 +554,7 @@ export class PaymentGate {
       return await this.store.unsettle(row.id);
     } catch (error) {
       if (!(error instanceof CanonError)) throw error;
-      throw new CanonError("PAYMENT_ERROR", `The payment could not be checked onchain. ${RETRY}.`, { cause: error });
+      throw new CanonError("PAYMENT_ERROR", "The payment could not be checked onchain", { cause: error });
     }
   }
 

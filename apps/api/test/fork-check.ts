@@ -93,7 +93,7 @@ try {
     return gas;
   };
   const outcomes: string[] = [];
-  for (const [name, burn, hides, status, limit] of [["honest", 0n, false, 200, 150_000n], ["burning", 28_000_000n, false, 402, 0n], ["burning under the cap", 120_000n, false, 200, 250_000n], ["burning only outside simulations", 28_000_000n, true, 502, 150_000n]] as const) {
+  for (const [name, burn, hides, status, limit] of [["honest", 0n, false, 200, 150_000n], ["burning", 28_000_000n, false, 502, 0n], ["burning under the cap", 120_000n, false, 200, 250_000n], ["burning only outside simulations", 28_000_000n, true, 502, 150_000n]] as const) {
     const payment = await contractWallet(burn, hides);
     const before = await chain.test.getBlockNumber({ cacheTime: 0 });
     const response = await fetch(url, { headers: payment.headers });

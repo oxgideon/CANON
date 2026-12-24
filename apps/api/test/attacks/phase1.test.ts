@@ -100,9 +100,10 @@ describe("H4: a payer must not be able to drain the gas wallet", () => {
     const api = await startApi(selfHosted);
     try {
       const p = await fromContract(api, 28_000_000n);
-      let status = 0;
-      expect(await spentOnGas(async () => (status = (await send(api, p.headers)).status))).toBe(0n);
-      expect(status).toBe(402);
+      let answer: Awaited<ReturnType<typeof send>> | undefined;
+      expect(await spentOnGas(async () => (answer = await send(api, p.headers)))).toBe(0n);
+      // Not a 402. The authorization is still good, so a second one could be charged as well.
+      expect(answer).toMatchObject({ status: 502, body: { error: { code: "PAYMENT_ERROR" }, payment: { status: "not_submitted" } } });
     } finally {
       await api.close();
     }

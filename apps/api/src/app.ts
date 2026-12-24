@@ -12,9 +12,8 @@ import { type Caller, callerOf } from "./callers.js";
 import type { Config } from "./config.js";
 import type { PaymentRow, Store } from "./db/store.js";
 import { llmsTxt, openApi } from "./docs.js";
-import { publicError } from "./errors.js";
+import type { ErrorBody } from "./errors.js";
 import { handleMcp, mcpDataRequest } from "./mcp.js";
-import { PaymentRequiredError } from "./payments.js";
 import { CanonService, type DataRequest, ENDPOINTS } from "./service.js";
 
 declare module "fastify" {
@@ -158,13 +157,13 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     },
   };
 
-  app.setErrorHandler((error, request, reply) => {
-    if (error instanceof PaymentRequiredError)
-      return reply.status(402).header("PAYMENT-REQUIRED", encodePaymentRequiredHeader(error.required)).header("Cache-Control", "no-store").send(error.required);
-    const { status, body } = publicError(error);
+  app.setErrorHandler(async (error, request, reply) => {
+    const { status, body, required } = await service.failure(error, dataRequest(request));
+    if (required) return reply.status(status).header("PAYMENT-REQUIRED", encodePaymentRequiredHeader(required)).header("Cache-Control", "no-store").send(body);
     if (status >= 500) request.log[status === 500 ? "error" : "warn"]({ err: error }, "request failed");
     if (status === 429 && !reply.hasHeader("retry-after")) reply.header("Retry-After", "60");
-    if (body.error.code === "PAYMENT_IN_PROGRESS" || body.error.code === "PAYMENT_ERROR") reply.header("Retry-After", "2");
+    const { code } = (body as ErrorBody).error;
+    if (code === "PAYMENT_IN_PROGRESS" || code === "PAYMENT_ERROR") reply.header("Retry-After", "2");
     return reply.status(status).header("Cache-Control", "no-store").send({ ...body, requestId: request.id });
   });
   app.setNotFoundHandler((request, reply) => reply.status(404).send({ error: { code: "NOT_FOUND", message: `No route ${request.method} ${request.url.split("?")[0]}` }, requestId: request.id }));

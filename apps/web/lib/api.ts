@@ -27,8 +27,16 @@ export interface Info {
   sources: { quotes: string[]; equitiesWithFeeds: string[]; secEdgar: boolean };
 }
 
+/** What became of the payment in a request, as the API found it on the chain. Sent with every error about one. */
+export interface PaymentState {
+  status: "not_submitted" | "may_be_charged" | "charged_not_final" | "charged_final" | "never_charged_final";
+  authorizationNonce: string | null;
+  transactionHash: string | null;
+  validBefore: string | null;
+}
+
 export class ApiError extends Error {
-  constructor(readonly code: string, message: string, readonly status = 0) {
+  constructor(readonly code: string, message: string, readonly status = 0, readonly payment: PaymentState | null = null) {
     super(message);
   }
 }
@@ -43,7 +51,9 @@ async function send(path: string, init?: RequestInit): Promise<Response> {
 
 async function unwrap<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => null);
-  if (!response.ok) throw new ApiError(body?.error?.code ?? "HTTP_ERROR", body?.error?.message ?? `HTTP ${response.status}`, response.status);
+  if (!response.ok) throw new ApiError(body?.error?.code ?? "HTTP_ERROR", body?.error?.message ?? `HTTP ${response.status}`, response.status, body?.payment ?? null);
+  // A reply that was cut off is no reply. It must not pass for the response that somebody paid for.
+  if (typeof body !== "object" || body === null) throw new ApiError("BAD_REPLY", "The reply of the CANON API was cut off");
   return body as T;
 }
 
@@ -51,7 +61,7 @@ export const getJson = async <T,>(path: string) => unwrap<T>(await send(path));
 export const postJson = async <T,>(path: string, body: unknown) =>
   unwrap<T>(await send(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
 
-export type CallOutcome = { envelope: CanonicalEnvelope; receiptId: string | null } | { paymentRequired: PaymentRequired };
+export type CallOutcome = { envelope: CanonicalEnvelope; receiptId: string | null } | { paymentRequired: PaymentRequired; payment: PaymentState | null };
 
 /** A signed payment and the secret that fetches its response. Both are reused for every attempt. */
 export interface Payment { header: string; retrievalNonce: string }
@@ -61,7 +71,12 @@ export const canRetry = (error: ApiError) => error.status === 0 || error.status 
 
 export async function callOracle(path: string, init: RequestInit = {}, payment?: Payment): Promise<CallOutcome> {
   const response = await send(path, { ...init, headers: { ...init.headers, ...(payment && { "PAYMENT-SIGNATURE": payment.header, "X-Canon-Retrieval-Nonce": payment.retrievalNonce }) } });
-  if (response.status === 402) return { paymentRequired: (await response.json()) as PaymentRequired };
+  if (response.status === 402) {
+    const { payment: state = null, ...paymentRequired } = await response.json().catch(() => {
+      throw new ApiError("BAD_REPLY", "The reply of the CANON API was cut off");
+    });
+    return { paymentRequired, payment: state };
+  }
   return { envelope: await unwrap<CanonicalEnvelope>(response), receiptId: response.headers.get("x-canon-receipt") };
 }
 

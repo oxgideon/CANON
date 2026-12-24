@@ -359,8 +359,10 @@ describe("the retrieval nonce", () => {
       ];
       for (const o of others) {
         expect(o.status).toBe(403);
-        const { requestId: _, ...rest } = o.body;
-        answers.add(JSON.stringify(rest));
+        const { requestId: _, payment: { authorizationNonce, validBefore, ...payment }, error } = o.body;
+        // These two only repeat what the caller sent.
+        expect([authorizationNonce, Date.parse(validBefore) / 1000]).toEqual([p.nonce, Number(p.payload.payload.authorization.validBefore)]);
+        answers.add(JSON.stringify({ error, payment }));
       }
     }
     expect(answers.size).toBe(1);
@@ -401,7 +403,7 @@ describe("retention and refunds", () => {
     const [p, before] = [await authorize(), await vault()];
     expect((await send(p)).status).toBe(200);
     vi.useFakeTimers({ now: Date.now() + 301_000, toFake: ["Date"] });
-    expect(await send(p)).toMatchObject({ status: 410, body: { error: { code: "RESPONSE_EXPIRED", message: expect.stringMatching(/not charged again/) } } });
+    expect(await send(p)).toMatchObject({ status: 410, body: { error: { code: "RESPONSE_EXPIRED", message: expect.stringMatching(/was charged, in transaction 0x.*cannot be charged again/) } } });
     await api.service.maintain();
     vi.useRealTimers();
     expect(await row(p)).toMatchObject({ status: "signed", envelope: null, payload: null });

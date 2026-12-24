@@ -5,7 +5,7 @@ import {
   rpc, signAttestation, signEnvelope, optionalRead, txInput, verifyCanonicalEnvelope, walletInput, ATTESTATION_TYPES, attestationDomain, SCHEMA_VERSION, DEFAULT_HTTP,
   type HttpOptions,
 } from "@canon/core";
-import type { SettleResponse } from "@x402/core/types";
+import type { PaymentRequired, SettleResponse } from "@x402/core/types";
 import type { FastifyBaseLogger } from "fastify";
 import { type Hex, type LocalAccount, keccak256, stringToHex } from "viem";
 import { z } from "zod";
@@ -14,6 +14,8 @@ import { Checkpoints } from "./checkpoints.js";
 import type { Config } from "./config.js";
 import { registryAbi, stakingAbi, vaultAbi } from "./contracts.js";
 import type { CallRow, NewCall, PaymentRow, Receipt, Store } from "./db/store.js";
+import { type ErrorBody, publicError } from "./errors.js";
+import { type PaymentView, view, withPayment } from "./payment-state.js";
 import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, isPayer, registration } from "./payments.js";
 import { PriorityScheduler } from "./scheduler.js";
 import { type Decider, PrimaryDecider, type Standing, Witness } from "./witness.js";
@@ -87,6 +89,9 @@ export interface DataRequest {
   retrievalNonce?: string | undefined;
 }
 
+/** The body of a 402. */
+export type Refusal = PaymentRequired & { payment?: PaymentView };
+
 export interface CallResult {
   envelope: CanonicalEnvelope;
   receiptId: string;
@@ -141,6 +146,24 @@ export class CanonService {
       if (error instanceof CanonError || error instanceof z.ZodError) return false;
       throw error;
     }
+  }
+
+  /**
+   * Turns any error about a request for data into the answer to send. If the request holds a payment, the answer says
+   * what became of it, and asks for another one only if that cannot become a second charge.
+   */
+  async failure(error: unknown, data: DataRequest | null): Promise<{ status: number; body: ErrorBody | Refusal; required: PaymentRequired | null }> {
+    const plain = publicError(error);
+    // Over the limit, a request must stay cheap.
+    const state = data && data.payment !== undefined ? await this.payments.stateOf(data.payment, (row) => this.proves(row, data), plain.status !== 429) : null;
+    const payment = state && { payment: view(state) };
+    if (error instanceof PaymentRequiredError) {
+      const required = { ...error.required, error: withPayment(error.message, state) };
+      if (!state || state.mayPayAgain) return { status: 402, required, body: { ...required, ...payment } };
+      error = new CanonError("PAYMENT_ERROR", error.message);
+    }
+    const { status, body } = publicError(error);
+    return { status, required: null, body: { error: { ...body.error, message: withPayment(body.error.message, state) }, ...payment } };
   }
 
   async close(): Promise<void> {
@@ -248,7 +271,7 @@ export class CanonService {
     } catch (error) {
       if (error instanceof CanonError || error instanceof PaymentRequiredError) throw error;
       this.log.error({ err: error, payment: row.id }, "a paid call was interrupted");
-      throw new CanonError("PAYMENT_ERROR", "The response could not be completed. Retry with the same payment and retrieval nonce; it cannot be charged twice. Do not sign another payment.", { cause: error });
+      throw new CanonError("PAYMENT_ERROR", "The response could not be completed", { cause: error });
     } finally {
       await held.release();
     }
@@ -307,11 +330,12 @@ export class CanonService {
   async #deliver(gate: PaymentGate, row: PaymentRow, request: PaidRequest): Promise<CallResult> {
     if (row.status === "void") throw await gate.voided(row, request);
     const where = `Payment ${row.id}, authorization nonce ${row.authorizationNonce}, transaction ${row.transactionHash}`;
-    if (row.status === "refund_due") throw new CanonError("REFUND_DUE", `This call was paid for but no response was signed, and a refund is due. The operator sends refunds by hand. ${where}`);
-    if (row.status === "reversed") throw new CanonError("RESPONSE_EXPIRED", `This response was signed, but a chain reorganization undid its payment. It was not charged. ${where}`);
+    if (row.status === "refund_due") throw new CanonError("REFUND_DUE", `No response was signed for this payment, and a refund is due. The operator sends refunds by hand. ${where}`);
+    if (row.status === "reversed") throw new CanonError("RESPONSE_EXPIRED", `This response was signed, but a chain reorganization undid its payment. ${where}`);
     if (row.status === "refunded") throw new CanonError("REFUND_DUE", `This payment was refunded in ${row.refundTransactionHash}. ${where}`);
     if (row.status !== "signed") throw new Error(`cannot deliver a payment that is ${row.status}`);
-    if (!row.envelope || !row.transactionHash || (row.retainUntil ?? 0) < Date.now()) throw new CanonError("RESPONSE_EXPIRED", `This response was signed and has expired. It was charged once and is not charged again. ${where}`);
+    if (row.failureReason !== null) throw new CanonError("RESPONSE_EXPIRED", `A response was decided on, and its text was lost. Ask the operator. ${where}`);
+    if (!row.envelope || !row.transactionHash || (row.retainUntil ?? 0) < Date.now()) throw new CanonError("RESPONSE_EXPIRED", `This response was signed and has expired. ${where}`);
     const receipt = await this.store.findReceipt({ paymentId: row.id });
     if (!receipt) throw new Error("the signed response has no receipt");
     return {

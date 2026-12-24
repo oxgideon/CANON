@@ -19,10 +19,11 @@ const { headers } = await createCanonPayment(terms, account, { chainId: 4663, as
 let response;
 for (let tries = 0; tries < 20; tries++) {
   response = await fetch(url, { headers }).catch(() => null);
-  if (response && response.status !== 409 && response.status !== 502) break;
+  if (response && response.status !== 409 && response.status !== 429 && response.status < 500) break;
   await new Promise((resolve) => setTimeout(resolve, 2000));
 }
 if (!response) throw new Error("no answer yet: repeat the saved request later");
+// The error says in payment.status what became of the payment. Sign another only if it is never_charged_final.
 if (!response.ok) throw new Error(await response.text());
 const envelope = await response.json();
 

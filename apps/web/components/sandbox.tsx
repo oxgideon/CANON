@@ -2,32 +2,27 @@
 import type { CanonicalEnvelope } from "@canon/core/verify";
 import type { PaymentRequired } from "@x402/core/types";
 import { type FormEvent, type ReactNode, useEffect, useState } from "react";
-import { ApiError, type Info, type Payment, callOracle, canRetry, useApi } from "@/lib/api";
+import { type ApiError, type Info, type Payment, type PaymentState, callOracle, useApi } from "@/lib/api";
 import { hasWallet, signPayment } from "@/lib/pay";
+import { type Call, type Saved, UnresolvedPayments, collect, mayPayAgain } from "@/lib/payments";
 import { EnvelopeView } from "./envelope";
 import { Symbol } from "./logo";
 
-type Call = { path: string; init?: RequestInit };
-type Paid = { call: Call; payment: Payment };
-type Phase = { is: "idle" } | { is: "busy"; label: string } | { is: "done"; envelope: CanonicalEnvelope } | { is: "failed"; code: string; message: string; paid?: Paid } | { is: "unpaid"; call: Call; terms: PaymentRequired; error?: string };
+type Phase = { is: "idle" } | { is: "busy"; label: string } | { is: "done"; envelope: CanonicalEnvelope } | { is: "failed"; code: string; message: string; saved?: Saved } | { is: "unpaid"; call: Call; terms: PaymentRequired; error?: string };
 
-// A payment without its response yet. Kept for this tab, so that a reload does not lose something already paid for.
-const PENDING = "canon:pending-payment";
-const keep = (paid: Paid | null) => {
+const payments = new UnresolvedPayments(() => localStorage);
+
+/** Earlier versions of this page kept one payment, for one tab only. */
+function adopt() {
+  const OLD = "canon:pending-payment";
   try {
-    if (paid) sessionStorage.setItem(PENDING, JSON.stringify(paid));
-    else sessionStorage.removeItem(PENDING);
+    const old = JSON.parse(sessionStorage.getItem(OLD) ?? "null") as Saved | null;
+    if (old?.payment) payments.keep(old);
+    sessionStorage.removeItem(OLD);
   } catch {
-    // Storage is off or full. The payment is still held on the page.
+    // Storage is off, or the entry is damaged. It is left alone.
   }
-};
-const pending = (): Paid | null => {
-  try {
-    return JSON.parse(sessionStorage.getItem(PENDING) ?? "null");
-  } catch {
-    return null;
-  }
-};
+}
 
 const SAMPLES: Record<string, string> = {
   csv: 'Trade Date,Ticker,"Closing Price",Change %,Volume\n2026-01-02, ACME ,"$1,234.50",1.25%,"1,204,500"\n2026-01-03,ACME,"$1,229.10",-0.44%,N/A\n',
@@ -56,36 +51,48 @@ export function Sandbox() {
   const { data: info } = useApi<Info>("/v1/oracle/info");
   const busy = phase.is === "busy";
 
+  const [saved, setSaved] = useState<Saved[]>([]);
+
   useEffect(() => {
-    const paid = pending();
-    if (paid) setPhase({ is: "failed", code: "PAYMENT_PENDING", message: "An earlier payment has no response yet.", paid });
+    adopt();
+    const show = () => setSaved(payments.list());
+    show();
+    // Another tab has changed the list.
+    window.addEventListener("storage", show);
+    return () => window.removeEventListener("storage", show);
   }, []);
+  const mustStay = saved.some((s) => s.onlyHere);
+  useEffect(() => {
+    if (!mustStay) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [mustStay]);
 
   const run = async (call: Call, payment?: Payment) => {
     setPhase({ is: "busy", label: payment ? "Settling payment onchain…" : "Requesting…" });
-    const paid = payment && { call, payment };
-    if (paid) keep(paid);
+    const ask = () => callOracle(call.path, call.init, payment);
+    const mine = payment && { call, payment };
     try {
-      const attempt = () => callOracle(call.path, call.init, payment);
-      let outcome: Awaited<ReturnType<typeof attempt>> | undefined;
-      // The same payment is sent each time, so it is charged once and gets one response.
-      for (let tries = 1; !outcome; tries++) {
-        try {
-          outcome = await attempt();
-        } catch (error) {
-          if (!payment || tries === 3 || !(error instanceof ApiError) || !canRetry(error)) throw error;
-          await new Promise((resolve) => setTimeout(resolve, 2000));
-        }
+      const outcome = await (mine ? collect(mine, ask, payments) : ask());
+      if ("envelope" in outcome) {
+        setPhase({ is: "done", envelope: outcome.envelope });
+        return void window.dispatchEvent(new Event("canon:receipt"));
       }
-      if (paid) keep(null);
-      if ("paymentRequired" in outcome) return setPhase({ is: "unpaid", call, terms: outcome.paymentRequired, error: payment && outcome.paymentRequired.error });
-      setPhase({ is: "done", envelope: outcome.envelope });
-      window.dispatchEvent(new Event("canon:receipt"));
+      const earlier = payments.for(call);
+      if (earlier) return setPhase({ is: "failed", code: "PAYMENT_PENDING", message: earlier.last?.message ?? "You already signed a payment for this request, and it has no response yet.", saved: earlier });
+      setPhase({ is: "unpaid", call, terms: outcome.paymentRequired, error: payment && outcome.paymentRequired.error });
     } catch (error) {
-      const again = paid && error instanceof ApiError && canRetry(error);
-      if (paid && !again) keep(null);
-      setPhase({ is: "failed", code: (error as ApiError).code ?? "ERROR", message: (error as Error).message, ...(again && { paid }) });
+      setPhase({ is: "failed", code: (error as ApiError).code ?? "ERROR", message: (error as Error).message, saved: mine && payments.list().find((s) => s.payment.retrievalNonce === mine.payment.retrievalNonce) });
+    } finally {
+      setSaved(payments.list());
     }
+  };
+  const remove = (one: Saved) => {
+    if (!window.confirm("Remove this payment from the browser? It is the only way to get the response, and the payment itself is not cancelled: it may have been charged, or still be.")) return;
+    payments.forget(one);
+    setSaved(payments.list());
+    setPhase({ is: "idle" });
   };
   const pay = async (call: Call, terms: PaymentRequired) => {
     setPhase({ is: "busy", label: "Waiting for your wallet…" });
@@ -108,6 +115,8 @@ export function Sandbox() {
   const button = <div><button className="button primary" disabled={busy}>{busy ? "Working…" : "Run request"}</button></div>;
 
   return (
+    <>
+    {saved.length > 0 && <Unresolved saved={saved} busy={busy} onAsk={(s) => void run(s.call, s.payment)} onRemove={remove} />}
     <div className="card">
       <div className="tabs" role="tablist" aria-label="Data source">
         {TABS.map(([id, label]) => <button key={id} type="button" role="tab" id={`tab-${id}`} aria-selected={tab === id} aria-controls="sandbox-panel" onClick={() => choose(id)}>{label}</button>)}
@@ -153,20 +162,44 @@ export function Sandbox() {
         <div className="result" aria-live="polite" aria-busy={busy}>
           {phase.is === "idle" && <div className="empty"><Symbol size={36} /><span>Run a request to see the signed response.</span></div>}
           {phase.is === "busy" && <div className="empty">{phase.label}</div>}
-          {phase.is === "failed" && <Failed {...phase} onRetry={(paid) => void run(paid.call, paid.payment)} />}
+          {phase.is === "failed" && <Failed {...phase} onRetry={(s) => void run(s.call, s.payment)} />}
           {phase.is === "unpaid" && <Unpaid terms={phase.terms} error={phase.error} onPay={() => void pay(phase.call, phase.terms)} />}
           {phase.is === "done" && <EnvelopeView envelope={phase.envelope} />}
         </div>
       </div>
     </div>
+    </>
   );
 }
 
-function Failed({ code, message, paid, onRetry }: { code: string; message: string; paid?: Paid; onRetry: (paid: Paid) => void }) {
+const STATE: Record<PaymentState["status"], string> = {
+  not_submitted: "Not submitted yet. Asking again can charge it.", may_be_charged: "It may have been charged. Asking again cannot charge it twice.",
+  charged_not_final: "Charged, but not final yet.", charged_final: "Charged.", never_charged_final: "Never charged.",
+};
+
+/** Payments stay here until there is a response or they can never be charged. Only the visitor removes them otherwise. */
+function Unresolved({ saved, busy, onAsk, onRemove }: { saved: Saved[]; busy: boolean; onAsk: (saved: Saved) => void; onRemove: (saved: Saved) => void }) {
+  return (
+    <section className="notice" aria-label="Payments without a response" style={{ marginBottom: 16 }}>
+      <strong>Payments without a response</strong>
+      {saved.map((s) => (
+        <div key={s.payment.retrievalNonce} style={{ marginTop: 12 }}>
+          <span className="mono">{s.call.path}</span>
+          <p>{STATE[s.last?.payment?.status ?? "may_be_charged"]}{s.last && mayPayAgain(s) && s.last.code !== "PAYMENT_REQUIRED" ? " Its response is no longer available." : ""}</p>
+          {s.last?.payment?.authorizationNonce && <p>Authorization nonce <span className="mono">{s.last.payment.authorizationNonce}</span></p>}
+          {s.onlyHere && <p>Your browser did not store this payment. Keep this page open until you have the response.</p>}
+          <button type="button" className="button" disabled={busy} onClick={() => onAsk(s)}>Ask again</button> <button type="button" className="button" disabled={busy} onClick={() => onRemove(s)}>Remove</button>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+function Failed({ code, message, saved, onRetry }: { code: string; message: string; saved?: Saved; onRetry: (saved: Saved) => void }) {
   return (
     <div className="notice bad">
       <strong className="mono">{code}</strong><br />{message}
-      {paid && <><p>Ask again with the same payment. You cannot be charged twice.</p><button type="button" className="button primary" onClick={() => onRetry(paid)}>Get my response</button></>}
+      {saved && !mayPayAgain(saved) && <><p>Your payment is saved. Ask again with the same one, and you cannot be charged twice.</p><button type="button" className="button primary" onClick={() => onRetry(saved)}>Get my response</button></>}
     </div>
   );
 }
@@ -181,7 +214,7 @@ function Unpaid({ terms, error, onPay }: { terms: PaymentRequired; error?: strin
       {error && <p className="notice bad">{error}</p>}
       <div className="notice">
         <strong>This call costs {price} USDG.</strong>
-        <p>Your wallet signs a one-time USDG authorization for exactly this amount. You pay no gas, and you are charged only if data is returned.</p>
+        <p>Your wallet signs a one-time USDG authorization for exactly this amount. You pay no gas. CANON submits it once your response is ready. If the reply gets lost, this page keeps the payment, and you can ask again without paying twice.</p>
         {hasWallet() ? <button type="button" className="button primary" onClick={onPay}>Pay {price} USDG</button> : <p style={{ marginTop: 8 }}>Install a browser wallet to pay here, or use an x402 client.</p>}
       </div>
       <dl className="facts">

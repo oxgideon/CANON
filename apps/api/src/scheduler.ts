@@ -61,7 +61,7 @@ export class PriorityScheduler {
 
   #wait(tier: number, caller: string | undefined): Promise<void> {
     if (caller !== undefined && this.#waiting.filter((w) => w.caller === caller).length >= (this.limits.perCaller ?? Infinity) * 4)
-      return Promise.reject(new CanonError("OVERLOADED", "Too many of your requests are already waiting. It was not charged; retry shortly."));
+      return Promise.reject(new CanonError("OVERLOADED", "Too many of your requests are already waiting; retry shortly"));
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
         tier, caller, since: this.now(),
@@ -91,6 +91,6 @@ export class PriorityScheduler {
   #drop(waiter: Waiter, message: string) {
     const index = this.#waiting.indexOf(waiter);
     if (index >= 0) this.#waiting.splice(index, 1);
-    waiter.reject(new CanonError("OVERLOADED", `${message}. It was not charged; retry shortly.`));
+    waiter.reject(new CanonError("OVERLOADED", `${message}; retry shortly`));
   }
 }

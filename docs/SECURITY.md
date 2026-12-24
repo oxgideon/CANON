@@ -26,7 +26,7 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | --- | --- | --- |
 | R1. After a query timed out in a Postgres transaction, later writes could be reported as done and then lost, or every connection used up until a restart | Fixed | A connection is used again only after the database confirmed the commit. Otherwise it is closed. The server stops slow queries before the client gives up |
 | R2. Wallets without USDG could leave rows that CANON checked every 30 seconds | Fixed | A payment that is expired or not covered by the payer's balance is refused before it is stored. A payer can have more than 10 open only if it holds enough for all of them. An abandoned one is looked up once, when a finalized block can decide it |
-| R3. After a reorganization, the envelope, receipt and checkpoint could name different transactions | Fixed | The receipt shows the real transaction and the one that was signed. A checkpoint leaf always says what the envelope says, and a receipt whose envelope is no longer true is left out, as `excluded` |
+| R3. After a reorganization, the envelope, receipt and checkpoint could name different transactions | Fixed | The receipt shows the real transaction and the one that was signed. Once the payment is final, CANON signs a corrected attestation, which anyone can check with `verifyCorrection`, and the checkpoint uses it. A receipt whose payment was undone is left out, as `excluded` |
 | R4. This page understated what a settlement can cost | Corrected | See [what a settlement can cost](#what-a-settlement-can-cost) |
 
 ## Phase 2: API and payments
@@ -37,8 +37,8 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | M2. A caller can escape rate limits by changing address within an IPv6 network | Fixed. An IPv6 /64 is one caller, a /48 together gets the top tier's limit, and a payer can always collect a response already paid for |
 | M3. Looking up a receipt in a full checkpoint freezes the API | Fixed. The tree is built in small steps and kept, and only the needed columns are read. The same goes for making a checkpoint |
 | M4. Slow websites hold up onchain reads | Fixed. Documents from websites have their own queue, with a limit for each caller |
-| M10. Two deployments that share `X402_PAY_TO` can both serve one payment | Fixed. The payment nonce names the API address, the deployment and its epoch, and proves who holds the client's secret. Ordinary x402 clients no longer work |
-| M11. Restoring a backup allows a second response, or asks a payer to pay again | Open |
+| M10. Two deployments that share `X402_PAY_TO` can both serve one payment. Settled payments are public, so a stranger could also use somebody else's at the second deployment | Fixed. The payment nonce names the API address, the deployment and its epoch, and proves who holds the client's secret. Ordinary x402 clients no longer work |
+| M11. Restoring a backup allows a second response, or asks a payer to pay again. With the real rules of USDG, the restored API even sold a second response for a spent payment without noticing | Fixed within limits. [The witness](ARCHITECTURE.md#the-witness), a database at another provider, records each final decision before a response is sent. A loss in either database stops paid calls. See [the limits](#what-the-phase-2-fixes-do-not-cover) |
 | M12. Turning payments off strands responses that were paid for | Fixed. Payments on record are always recognised and finished, and nothing new is charged |
 | M13. Payments that arrive together fail at first with self-hosted settlement | Fixed. Each settlement is saved with its own nonce before it is sent, sent again after a crash, and replaced at a higher fee if it gets stuck. A payment that is cancelled on its way counts as failed |
 
@@ -52,7 +52,7 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | M14. A caller's own document passes as a checked SEC filing | Open |
 | L1. A rewritten signature is valid offchain and not onchain | Open |
 | L2. Payments that cannot be resolved hold up the others | Fixed with M8: the one checked longest ago goes first |
-| L3. An unrelated transfer can be recorded as a refund | Open |
+| L3. An unrelated transfer can be recorded as a refund | Fixed with the new refunds. Only a finalized transfer made with exactly the refund's authorization counts |
 | L4. Two processes can put the same receipts in two checkpoints | Open |
 | L5. A failed database write puts a customer's response in the log | Open |
 | L6. Production accepts plain `http` for the RPC and facilitator | Open |
@@ -100,6 +100,32 @@ The figures below the cap were measured with the real USDG contract on a private
 - CANON still stores one row for each payment by a funded wallet that it could not serve, until it is decided. An attacker with many funded wallets can add rows as fast as the rate limits allow (see M2), and each costs one later look at the chain.
 - Responses are still served about a second after payment, at `X402_CONFIRMATIONS`. If a reorganization later undoes the payment, the response has been delivered for nothing. The receipt then says `reversed`.
 - Receipts of paid calls enter a checkpoint only once their payment is finalized.
-- CANON cannot recall a signed envelope. If a reorganization moves its payment, the envelope keeps naming a transaction that no longer exists, and only the receipt and `/v1/verify` say so. No corrected envelope is issued, and that receipt can never be proven onchain.
+- CANON cannot recall a signed envelope. If a reorganization moves its payment, the envelope keeps naming a transaction that no longer exists. The correction is in the receipt, so a client that never looks there does not learn of it.
 - If the payment check fails and the payer signs a new payment, a facilitator could still submit the first. That becomes a refund that is due, which a person has to send.
 - The RPC must support the `finalized` block tag. If it does not, payments are unavailable.
+
+### What the phase 2 fixes do not cover
+
+**The witness (M11)**
+- No software can tell if the witness and the primary database both go back to before the same decision. The rules then depend on operators running `quarantine`, and on two operators not confirming wrongly. A wrong confirmation can allow a second outcome.
+- Nothing can check that the two databases are at different provider accounts. The API only refuses the same host.
+- The witness's owner login can change anything. So can its provider. The hash chain shows it only to an API that still holds its own copy.
+- Paid calls stop if the witness, its standby or the network to it fails. After every restart, payments that were charged and undecided wait for two people.
+- Only one instance takes paid calls, and each needs two round trips to the witness, one call at a time. That limits throughput, and has not been load-tested.
+- A response that was decided, and whose text was lost with the primary database, cannot be delivered again. The payer gets `RESPONSE_EXPIRED`, and no refund.
+
+The tests in `apps/api/test/witness` run the real API and real Postgres servers through kills, network faults, restores, snapshots and promotions of a standby. They shorten some of the waiting times. `model.test.ts` is different: it tries every order of events in a small model of the rules, with one payment, two instances, two copies, two restores and at most six entries of history. It shows that the design holds within those bounds, and that each rule is needed. It says nothing about the code, and leaves out `quarantine`, corrections and visible restarts.
+
+**Refunds**
+- They are switched off in production until a real multisig has been tested. Only a mock multisig has been, with the real USDG contract on a private copy of the chain.
+- The nonce protects against a second refund from one wallet. A changed `REFUND_WALLET_ADDRESS` loses that protection, so the wallet is part of what the second person approves.
+- USDG's owner can change its rules. The refund commands stop if its code changes, but payments do not (see L7).
+
+**Payments (M10, M12, M13)**
+- Ordinary x402 clients are refused, without being charged. Clients need `createCanonPayment`.
+- After a restart of the API, a client has to ask for new terms before it can pay, because the epoch changed.
+- The gas wallet must be used by nothing else. A transaction sent by hand from it can take the place of a settlement.
+
+**Limits (M2, M4)**
+- Customers of a host that splits a /64 between them share one limit, until you add its range to `SHARED_IPV6_RANGES`. A payer can still collect a response already paid for.
+- An attacker with many networks can still use many limits.

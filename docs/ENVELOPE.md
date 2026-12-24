@@ -74,7 +74,16 @@ A missing time always means stale, never fresh. A time more than five minutes af
 | The named transaction paid CANON, how much, and from whom | **Not proven by the signature.** Check the chain with `verifyEnvelopePayment` and your own RPC |
 | The response is in a committed checkpoint | Not in the envelope. Check the receipt with `CanonRegistry.verifyReceipt` |
 
-A reorganization can move a payment to another transaction after signing. The one that the envelope names is then not on the chain, and `verifyEnvelopePayment` says so. The receipt names the real one, and `paymentAuthorizationNonce` still identifies the payment on the chain. Such a receipt is not put in a checkpoint.
+A reorganization can move a payment to another transaction after signing. The one that the envelope names is then not on the chain, and `verifyEnvelopePayment` says so. `paymentAuthorizationNonce` still identifies the payment on the chain.
+
+Once the payment is final, CANON signs a **correction**: the same attestation, with only `paymentTransactionHash` and `signature` changed. It is in the receipt as `payment.correction`, and the checkpoint holds the corrected leaf. Keep the original envelope and check the two together, without asking CANON:
+
+```ts
+import { verifyCorrection } from "@canon/core/verify";
+const check = await verifyCorrection(envelope, correction, TRUSTED_SIGNER);
+```
+
+It accepts a correction only if the envelope is genuine, the same signer signed both, and nothing else differs. That the new transaction paid is still for the chain to show. The nonce is the same in both, so a `ReplayGuard` sees one response and not two.
 
 These remain CANON's assertions, which you either trust or check at the source:
 

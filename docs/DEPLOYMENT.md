@@ -63,6 +63,7 @@ PUBLIC_API_URL=https://api.example.com
 CORS_ORIGINS=https://example.com
 TRUST_PROXY_HOPS=1
 DATABASE_URL=postgres://...
+WITNESS_DATABASE_URL=postgres://...
 ORACLE_PRIVATE_KEY=0x...
 RPC_URL=https://...
 X402_ENFORCE=true
@@ -82,7 +83,31 @@ To keep ETH off the oracle key, set `CHECKPOINT_PRIVATE_KEY` to a second key tha
 
 Keep keys in your platform's secret store. Set `CHECKPOINT_INTERVAL_SECONDS` on one instance only. `/health` returns 200 while the database works, and reports `degraded` if the RPC or payments are unavailable.
 
+### The witness
+
+Paid calls need [the witness](ARCHITECTURE.md#the-witness). In production the API does not start with payments on unless `WITNESS_DATABASE_URL` is set and names another host than `DATABASE_URL`. That is all it can check. **You have to make sure** that the two are at different provider accounts, with different credentials and backups, so that no single mistake reaches both.
+
+It needs a Postgres server with a synchronous standby (`synchronous_standby_names`). Only Postgres 16 on Linux has been tested, and no managed service has been tested. To set it up:
+
+1. Create an empty database, and run `witness install` with `WITNESS_ADMIN_URL` set to its owner's login. Commands are run as `pnpm --filter @canon/api witness <command>`. `--without-standby` is for tests only.
+2. Create one login for the API with the role `canon_witness_api`, and one for **each person** with `canon_witness_operator`. The witness tells people apart by their logins, so nobody may hold two. Keep the owner's login offline: it can change anything.
+3. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` to their own login, and `DATABASE_URL`.
+4. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
+
+| What happened | What to do |
+| --- | --- |
+| The API restarted | Paid calls work at once. Payments that were charged and undecided are held. One person runs `witness confirm`, and another `witness approve <number>` |
+| The witness restarted, or its standby was promoted | Paid calls stop. Find out why, and that no write was lost. Then `confirm` and `approve` |
+| The standby is gone | Paid calls stop. Repair it. They go on by themselves |
+| The witness or the primary was restored, or `witness status` says that our copy disagrees | **Do not confirm.** Run `witness quarantine` and restart the API. Every undecided payment is held, and new payments are refused for up to 16 minutes |
+| `decided twice, differently` | The two databases contradict each other about a payment. Stop, keep both, and investigate |
+| One payment stays held | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
+
+`confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
+
 ### Running several API instances
+
+**Only one instance can take paid calls.** The witness gives one instance at a time the right to decide. A second one answers paid calls with an error until the first has stopped or lost that right, about 10 seconds after a crash. Route paid calls to one instance, and keep the other as a standby. A takeover counts as a restart, so it needs the same confirmation.
 
 **For strict tier priority, run one active API instance.** Raise `MAX_CONCURRENT_READS` as far as your RPC provider allows, and keep a second instance only as a standby.
 
@@ -95,8 +120,8 @@ What each part does when several instances run behind a load balancer:
 | `MAX_CONCURRENT_READS`, `READ_QUEUE_SIZE` | No | Multiplied by the number of instances. The RPC can receive that many more reads |
 | Rate limits | No | A caller spread over N instances can reach up to N times its limit |
 | Tier cache | No | Each instance can use a tier for up to 10 seconds after unstaking |
-| Interrupted payments | Yes, with Postgres | Any instance can finish them |
-| Self-hosted payments, scheduled checkpoints | No | Run each on one instance only |
+| Paid calls and interrupted payments | One instance at a time | The one that holds the witness's lease |
+| Scheduled checkpoints | No | Run them on one instance only |
 
 If you run several anyway:
 
@@ -136,41 +161,42 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 
 ## Refunds
 
-**This is a policy that a person carries out. CANON has no automated refunds.** No key it holds can send one: x402 payments go straight to `X402_PAY_TO`, and `CanonFeeVault` can only route USDG to its configured shares. The software detects that a refund is due, keeps the evidence, stops the response from also being delivered, and checks onchain that the refund was sent.
+**Refunds are switched off in production.** The code refuses to prepare one on anything but a local test chain, and no setting changes that. **Before launch**, they need:
 
-**When one is due.** Only if a call was paid for and no response was ever signed. That should be rare: the payload is saved and a trial signature made before CANON submits a payment, and a retry signs as soon as the fault is fixed. It can also happen if a facilitator submits a payment for a request that failed, and the payer does not retry before it expires. It is not due if a response was signed but not collected before it expired. The error then says so, and the response's hash and signature are in its receipt.
+1. a refund wallet that is a multisig contract with at least 3 owners, of whom at least 2 sign;
+2. a test of that exact kind of multisig, with its real signatures, against the real USDG contract on a private copy of the chain. So far only a mock has been tested;
+3. a reviewed code change that switches them on.
 
-**Who owes it.** The operator of the API that took the payment, from their own funds, normally the multisig behind `FEE_TREASURY`. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it to another address, whoever asks: the payer's address is the only proven identity.
+Until then a refund that is due stays due. The software keeps the evidence, and never sends money.
 
-**What happens over time**
+**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. An operator can decide earlier with `refunds close`. No refund is due for a response that was signed but not collected in time.
 
-| When | State | What the payer gets |
+**Who owes it.** The operator of the API that took the payment, from the refund wallet. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it anywhere else, whoever asks: the payer's address is the only proven identity.
+
+**What counts as paid.** Only a finalized block that holds exactly this transfer, made with exactly this refund's authorization. A transaction's success proves nothing, because USDG also reports success when it does nothing. Neither does an operator's word.
+
+| State | Meaning | Next |
 | --- | --- | --- |
-| Payment confirmed, no signature yet | `settled` | Every retry tries to sign the saved payload |
-| 30 days after confirmation, nobody collected it | `refund_due`. The payload is deleted for good, and the API logs `refund due` as an error | `REFUND_DUE` (410) with the payment id and transaction |
-| Operator closes it earlier | `refund_due`, the same way | The same |
-| Refund sent and recorded | `refunded` | `REFUND_DUE` (410) naming the refund transaction |
+| `refund_due` | Decided by the witness | One person runs `refunds request <id>`, and another `witness approve <number>` |
+| `approved` | Agreed by two people | `refunds prepare <id>` prints what the multisig's owners sign. `refunds sign <id> <signature>` checks it, and prints what to submit |
+| `signed` | It can be on the chain from now on | Anyone submits it. Submitting it again is safe |
+| `sent` | Somebody says that they submitted it | Nothing depends on this. It is a note |
+| `refunded` | A finalized block shows it | Done |
+| `investigate` | The authorization was used up, without that transfer | Find out who made the multisig sign something else. Nothing further happens by itself |
 
-The 30 days start when CANON confirms the payment. The row itself is never deleted.
+- `refunds check` compares every open refund with the chain. An authorization that expired unused, in a finalized block, can be prepared and signed again.
+- Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. Never change `REFUND_WALLET_ADDRESS` while a refund is open, and record who was paid from an old one before you change it.
+- If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `apps/api/src/refunds.ts`.
+- `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to CANON that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
+- All commands are run as `pnpm --filter @canon/api refunds <command>`. None holds a key or sends a transaction.
 
-**Evidence.** `pnpm --filter @canon/api refunds` lists each case with its payment id, amount, payer, recipient, transaction hash, transfer log index, authorization nonce, endpoint, payload hash and dates. The payment can be checked by anyone on the chain. That no response was signed is shown only by CANON's own database, so keep its backups. A payer who holds a signed envelope naming that payment was served.
-
-**Procedure**
-
-1. Alert on the log message `refund due`, and run `refunds` weekly. A `settled` row more than a few minutes old means that the payer has not come back, or that signing fails. Look for `a paid call was interrupted` in the log.
-2. If signing can be repaired, repair it. The payer's next retry then succeeds. A new signer key can sign old payloads.
-3. If it cannot, for example because the signer is lost for good, run `refunds close <payment id>`. It needs a payment that is `final`. This is final: the payload is deleted, so the payer cannot get both a response and a refund.
-4. Check the payment on the explorer: the transaction, the log index, the payer and the amount.
-5. Send the exact amount from the treasury to the payer. **This is a mainnet transaction, sent by you and not by CANON.**
-6. Run `refunds record <payment id> <transaction hash>`. It confirms onchain that the USDG arrived, and accepts each transfer for one payment only.
-
-Aim to send a refund within 7 days of it falling due, and publish the commitment you choose with your terms.
+Alert on the log message `refund due`, and run `refunds` weekly. A `settled` row more than a few minutes old means that the payer has not come back, that signing fails, or that it is held. Decide how quickly you pay refunds, and publish that with your terms.
 
 ## Retention and backups
 
 [Retention](ARCHITECTURE.md#retention) lists what is stored and for how long. Paid responses are stored unencrypted while they are kept, and the database holds payer addresses. Restrict access to it, encrypt the disk, and expire backups, because a backup outlives these limits.
 
-Do not restore an old backup over a live database. Payments made since would be forgotten, and their payers could no longer collect.
+After restoring any backup, of the primary database or of the witness, follow [The witness](#the-witness) before confirming anything. Payments made since the backup are never charged or answered a second time, but some may need an operator, and responses whose text was lost cannot be delivered again.
 
 ## Upgrading from canon/1
 
@@ -181,6 +207,10 @@ The migration runs at startup and keeps old rows. Back up the database first, be
 The migration `0002_finality` adds one column at startup. Older paid receipts are then checked once against the chain, in batches of up to 1,000 every 30 seconds. The RPC must support the `finalized` block tag.
 
 The migration `0003_moved_payments` adds one more column, which stays empty unless a reorganization moves a payment. CANON now sets `statement_timeout` and `idle_in_transaction_session_timeout` when it connects to Postgres. A connection pooler has to accept these; none has been tested.
+
+## Upgrading to phase 2
+
+The migrations `0004` to `0008` run at startup and add tables and columns. Back up first. Clients must make payments with `createCanonPayment`, because the nonce now names the deployment. Payments that were open before the upgrade are not known to the witness, so finish them first: turn payments off with `X402_ENFORCE=false`, wait until `refunds` lists nothing open, and then set `WITNESS_DATABASE_URL`. This order has not been tested on a real deployment, because there is none.
 
 ## Moving from SQLite to Postgres
 

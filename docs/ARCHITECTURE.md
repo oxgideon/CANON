@@ -5,11 +5,11 @@
 REST routes and MCP tools both call `CanonService.call` (`apps/api/src/service.ts`):
 
 1. Validate the input. Invalid requests are never asked for payment.
-2. If payment is on, check the retrieval nonce, claim the x402 authorization in the database, and have the facilitator verify it.
+2. If payment is on, check the retrieval nonce, claim the x402 authorization in the database, and have the facilitator verify it. [The witness](#the-witness) records it before anyone can charge it.
 3. Read the source and build the payload. Sign it once as a trial, and verify that as a client would. On failure, release the claim: nothing is charged.
 4. Save the exact payload and its hash.
 5. Submit the payment, then wait until the chain shows it at the required depth.
-6. Sign the saved payload, and save the signed response together with its receipt.
+6. Sign the saved payload, have the witness record that this exact response is the one outcome of the payment, and save it together with its receipt.
 7. Return the saved response.
 
 A free call does steps 1 and 3, signs, records the receipt and returns.
@@ -60,7 +60,29 @@ Event order only decides which transfer belongs to the authorization. It is neve
 4. `calls.payment_id` is unique, so a payment has at most one receipt.
 5. `(transaction_hash, transfer_log_index)` is unique, so two payments cannot share a transfer.
 
-Steps 2 to 5 are database constraints or conditional updates, so they hold across crashes, concurrent requests and API instances that share a database. They do not hold across separate databases: two CANON deployments with the same `X402_PAY_TO` could each accept the same authorization. Give each its own address.
+Steps 2 to 5 are database constraints or conditional updates, so they hold across crashes, concurrent requests and API instances that share a database. Two things need more than that:
+
+- **Another deployment** with the same `X402_PAY_TO` has another database. So the payment nonce is not random: it is a hash over the API's address, the deployment's id, its current epoch, the request, and the hash of the client's secret. A payment made for one deployment is refused by every other, before anything is charged. `paymentNonce` in `packages/core/src/chain/x402.ts` defines it, and `createCanonPayment` in `@canon/core/pay` makes such a payment. Ordinary x402 clients choose a random nonce, so they are refused without a charge.
+- **A database that goes back in time**, through a restore or a failover, forgets what it decided. [The witness](#the-witness) is for that.
+
+## The witness
+
+The witness is a second, small Postgres database at another provider account. It holds the one final decision about each payment: `response`, with the hash of the exact signed bytes, `refund`, or `void`. CANON sends a paid response only after the witness has recorded it, on its standby too. The rules are in `apps/api/witness/schema.sql`, as functions: the API's login cannot reach the tables.
+
+A paid call uses it twice. `register` records the payment before anyone can charge it, and `decide` records the outcome before the response is sent. The first decision stands, whoever asks again.
+
+| Rule | What it prevents |
+| --- | --- |
+| Every change states the hash of the whole history before it | A witness restored to an earlier state, even without a restart, refuses the running API |
+| The API keeps a copy of the history in its own database, and compares all of it at each start | One of the two databases going back unnoticed |
+| Each start of the API begins a new random epoch, and only a payment that names the current one may be new | An old payment passing for a new one after both databases lost it |
+| Whatever was undecided at a start is held, until two operators confirm that nothing was lost | A second outcome for a payment whose decision was lost |
+| One instance has the right to decide, for 10 seconds at a time. Any longer pause, or a jump of its clock, makes it start again | Two instances, or one woken from a saved copy, deciding apart from each other |
+| No change without a synchronous standby. A restart or promotion of the witness stops it until operators confirm | A decision lost in a failover |
+
+If the network to the witness fails, paid calls stop, and go on when it returns. If the histories disagree, paid calls stop until operators act. A held payment is answered with `PAYMENT_HELD` (409), and gets neither a response nor a refund by itself.
+
+**What it cannot do.** If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `quarantine` holds everything undecided, and refuses every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Decisions are made one at a time, so the distance to the witness limits paid calls: at 20 ms for each of the two round trips, to about 25 a second.
 
 ### Payment states
 
@@ -72,17 +94,17 @@ Steps 2 to 5 are database constraints or conditional updates, so they hold acros
 | `settled` | Paid and confirmed | Signs the saved payload |
 | `signed` | Response saved | Returns the saved response |
 | `void` | A finalized block shows that it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment |
-| `refund_due`, `refunded` | Paid but never signed; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
+| `refund_due`, `refunded` | Paid, and the witness decided that no response will be delivered; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
 | `reversed` | Response delivered, but a reorganization undid the payment | 410 |
 
 A payment is stored only if it could be taken: not expired, and covered by the payer's USDG. A payer can have more than 10 open only if it holds enough for all of them. One that was already taken is stored in any case.
 
-Sources are read only in `claimed`. From `prepared` on, nothing is read or rebuilt. CANON never forgets an authorization that can still be spent, even if the request failed, because the facilitator has seen it and could submit it. Every 30 seconds the API checks these against the chain, without submitting anything:
+Sources are read in `claimed`, and once more if the saved data has grown too old to be signed by the time the payment is confirmed, so nobody pays for a response that has already expired. Once the witness has decided on a response, nothing is read or signed again. CANON never forgets an authorization that can still be spent, even if the request failed, because the facilitator has seen it and could submit it. Every 30 seconds the API checks these against the chain, without submitting anything:
 
 - Interrupted payments become `settled`, or `void` once a finalized block allows it. A `claimed` payment is left to its payer until a finalized block is past its expiry. Then it is looked up once, and removed if it was not taken, or becomes `refund_due` if it was.
 - Payments that were counted are checked again when their block is finalized, which sets `finalized_at`. A receipt reports this as `payment.final`. If a payment is gone and has expired, its row becomes `void`, or `reversed` if the response was delivered.
-- If a reorganization moved a payment to another transaction before it was signed for, the response is signed for the new one. If after, the envelope cannot change: `payment.transactionHash` in the receipt is the real transaction, and `payment.signedTransactionHash` the one that the envelope names.
-- Receipts of paid calls enter a checkpoint only after `finalized_at`. A leaf always says what the envelope says, so one whose payment was moved or undone is left out for good. Its `checkpointProof.status` is `excluded`, with a reason.
+- If a reorganization moved a payment to another transaction before it was signed for, the response is signed for the new one. If after, the envelope cannot change: `payment.transactionHash` in the receipt is the real transaction, and `payment.signedTransactionHash` the one that the envelope names. `payment.correction` is the attestation signed again for the real one; see [What the signature proves](ENVELOPE.md#what-the-signature-proves).
+- Receipts of paid calls enter a checkpoint only after `finalized_at`. A leaf says what the envelope says, or its correction if there is one. A receipt whose payment was undone is left out for good. Its `checkpointProof.status` is `excluded`, with a reason.
 
 ### Retrieving a paid response
 
@@ -100,13 +122,13 @@ A client that signs a new payment for each retry, as generic x402 wrappers do, c
 | What | Kept |
 | --- | --- |
 | Signed response | Until its `expiresAt` (`ENVELOPE_TTL_SECONDS` after signing), then deleted within about 30 seconds. Retries get `RESPONSE_EXPIRED` |
-| Saved payload | Until it is signed. If nobody collects it, 30 days from confirmation, then deleted and a refund becomes due |
+| Saved payload | Until it is signed. If nobody collects it, 30 days from confirmation. Then the witness decides on a refund, and it is deleted |
 | Payment row and receipt | Indefinitely, without response content |
 
 Two facilitator modes:
 
 - **Hosted**: `X402_FACILITATOR_URL`. No hosted facilitator has been tested on this chain; see [Readiness](READINESS.md).
-- **Self-hosted**: `X402_FACILITATOR_PRIVATE_KEY`. The API runs the official facilitator code and pays gas. Run one API instance in this mode, or settlements from one wallet can collide on transaction nonces.
+- **Self-hosted**: `X402_FACILITATOR_PRIVATE_KEY`. The API runs the official facilitator code and pays gas. Each settlement is saved with its own transaction nonce before it is sent. After a crash the same transaction is sent again, and one that is stuck is replaced at a higher fee. The wallet must do nothing else.
 
 ## Data sources
 
@@ -144,7 +166,7 @@ If a source fails, the call returns an error. Nothing is substituted.
 
 - **URL retrieval** accepts only https on the default port. The address is checked when the connection is made, so DNS rebinding cannot reach internal hosts. Redirects are checked again, and size and time are limited. With `OUTBOUND_USE_ENV_PROXY=true` the proxy resolves names, so it must block internal addresses.
 - **XML** with a DTD is refused, which rules out entity attacks.
-- **Rate limits** apply twice: by IP before any work, then by staking tier.
+- **Rate limits** apply twice: by IP before any work, then by staking tier. An IPv6 /64 counts as one caller, and a /48 together gets the limit of the top tier. `SHARED_IPV6_RANGES` is for hosts that split a /64 between customers, and is empty by default.
 - **Priority**: at most `MAX_CONCURRENT_READS` reads run at once. When they are all busy, the highest tier goes next. Waiting 2 seconds counts as one tier, so nobody waits forever. A request turned away is not charged. The queue belongs to one API instance.
 - **Stake cycling**: with no lock, one balance can be moved between wallets to give each a tier for up to 10 seconds, which is how long a tier is cached.
 - **Logs** redact payment and access signatures, retrieval nonces, the RPC URL and provider keys.

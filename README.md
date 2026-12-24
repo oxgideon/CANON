@@ -47,7 +47,7 @@ This proves who signed it, not that the data is right or that a payment happened
 
 ## Pay for a response
 
-Send your own random secret in `X-Canon-Retrieval-Nonce` with every payment. If the reply is lost, repeat the same request with the same payment and secret: you get the same response and are not charged again. [Payments](docs/ARCHITECTURE.md#payments) explains the rules.
+Payments need `createCanonPayment` from `@canon/core/pay`. It ties the payment to this API and to a random secret of yours, which goes in `X-Canon-Retrieval-Nonce`. Ordinary x402 clients are refused without a charge. If the reply is lost, repeat the same request with the same payment and secret: you get the same response and are not charged again. [Payments](docs/ARCHITECTURE.md#payments) explains the rules.
 
 ## Commands
 
@@ -58,7 +58,8 @@ Send your own random secret in `X-Canon-Retrieval-Nonce` with every payment. If 
 | `pnpm check:live` | Checks each external assumption against the configured network. Read-only |
 | `pnpm check:fork` | Pays with the real USDG contract on a private local copy of the chain. Sends nothing to mainnet |
 | `pnpm demo` | Runs both agents against `CANON_API_URL` |
-| `pnpm --filter @canon/api refunds` | Lists paid calls that were never signed, and records refunds you have sent. Sends nothing |
+| `pnpm --filter @canon/api refunds` | Lists paid calls that were never answered, and prepares and checks their refunds. Sends nothing, and is switched off in production |
+| `pnpm --filter @canon/api witness` | For the operators of [the witness](docs/ARCHITECTURE.md#the-witness), which holds the final decision about each payment |
 | `pnpm --filter @canon/api checkpoint` | Commits waiting receipts to the registry. Sends a transaction |
 
 ## More

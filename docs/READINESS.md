@@ -4,7 +4,7 @@ Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no m
 
 ## Verdict
 
-**Not ready to launch.** A security review of commit `a244437` found launch blockers. Those are fixed and have regression tests, but other findings are still open, and the contracts have not been audited. [Security findings](SECURITY.md) lists each one with its status.
+**Not ready to launch.** A security review of commit `a244437` found launch blockers. Those are fixed and have regression tests, but some lower findings are still open, refunds are switched off until a real multisig has been tested, and the contracts have not been audited. [Security findings](SECURITY.md) lists each one with its status.
 
 ## Verified
 
@@ -27,7 +27,7 @@ Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no m
 
 A payment through the real USDG contract reached the fee vault, and the paid response verified. The contract's own events tied the signed transaction hash and authorization nonce to that transfer. A retry returned the same bytes with no second charge, and a wrong retrieval nonce or another request got a 403. The vault's `totalFeesCollected` matched our ledger before any routing. The oracle signer committed the checkpoint, and `verifyReceipt` proved the receipt.
 
-Attacks from the security reviews were repeated there. A contract wallet whose signature check burns 28 million gas was refused at no cost, one that burns only outside simulations cost about 108,000 gas, and one that burns below the cap was served for about 207,000. A payment from a wallet without USDG was refused and not stored. A payment that a simulated reorganization moved was reported with both transactions and kept out of the checkpoint. A payment submitted by someone else after a failed request still got its response.
+Attacks from the security reviews were repeated there. A contract wallet whose signature check burns 28 million gas was refused at no cost, one that burns only outside simulations cost about 108,000 gas, and one that burns below the cap was served for about 207,000. A payment from a wallet without USDG was refused and not stored. A payment that a simulated reorganization moved was reported with both transactions, and its corrected attestation was valid and in the checkpoint. A payment submitted by someone else after a failed request still got its response. A refund was paid once from a mock multisig, and a second submission of it reported success and moved nothing.
 
 ### Automated tests
 
@@ -48,7 +48,9 @@ What the payment tests cover:
 - A stop at each step of a paid call, then a restart on the same database with changed source data and, once paid, no facilitator
 - Lost replies, concurrent retries, expired and cancelled authorizations, a chain reorganization, and signing that fails or changes key after payment
 - The retrieval nonce: missing, malformed or wrong, over REST and MCP, and its absence from responses, receipts, database and logs
-- The 30-day path and refund records
+- The 30-day path, and refunds: two people, wrong signatures, a claimed transaction that is something else, repeated submission, expiry, a lost record, and a changed USDG
+- The witness: kills at each step, network faults, restores and snapshots of either database or both, two instances, a promoted standby, and the same attacks with a protection removed
+- One payment at two deployments
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
 
 ## Not verified
@@ -56,7 +58,9 @@ What the payment tests cover:
 - **Payments on mainnet.** Only on local chains and the private copy.
 - **Any hosted facilitator.** Hosted mode is not ready to rely on. Our HTTP client and failure handling are tested against the official facilitator code on a local server, which does not show that any hosted service supports USDG on this chain. An earlier version of this page claimed such a local test before one existed. Self-hosted settlement is tested.
 - **SEC EDGAR, Finnhub and Twelve Data live.** Their parsers are tested on sample documents.
-- **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections, a server that stops answering, and locks and stalls inside transactions. Failover, replicas and connection poolers are not tested.
+- **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections, a server that stops answering, and locks and stalls inside transactions. Failover and connection poolers of the primary database are not tested.
+- **The witness at a real provider.** Its tests use Postgres 16 servers on one machine. No managed service, no real network distance and no load has been tested.
+- **A real multisig.** Refunds have only been signed by a mock. This must be done before launch.
 - **Load.** The public RPC is rate-limited, tightly enough that `check:live` has to pause between checks, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
 - **The Chainlink feed addresses against Chainlink's own list.** They come from third-party references. Each read checks the feed's description.
 
@@ -68,6 +72,8 @@ What the payment tests cover:
 | Owner multisig, treasury, funded deployer | See [Deployment](DEPLOYMENT.md) | No registry or fee vault |
 | Facilitator: hosted, or a wallet with ETH | `X402_FACILITATOR_URL` or `X402_FACILITATOR_PRIVATE_KEY` | No paid calls |
 | Staking token | `STAKING_TOKEN_ADDRESS` | Every caller is in the public tier |
+| The witness: a second Postgres with a synchronous standby, at another provider account, and a login for each of at least two operators | `WITNESS_DATABASE_URL`, `WITNESS_OPERATOR_URL` | Production refuses to start with payments on |
+| Refund wallet: a multisig with at least 3 owners, 2 of whom sign | `REFUND_WALLET_ADDRESS` | No refunds |
 | Production RPC | `RPC_URL` | Uses the rate-limited public one |
 | SEC contact | `SEC_USER_AGENT` | EDGAR requests return an explicit error |
 | Quote provider keys | `FINNHUB_API_KEY`, `TWELVE_DATA_API_KEY` | Quotes only for AAPL, NVDA and TSLA |
@@ -79,7 +85,9 @@ What the payment tests cover:
 3. Deploy, then follow [Confirm](DEPLOYMENT.md#6-confirm), including one real payment of a small amount.
 4. Check the data providers' terms. Some restrict reselling their data.
 5. Add monitoring for `/health`, the gas wallets, checkpoint age and the log message `refund due`.
-6. Decide who sends refunds and how quickly, and publish it.
+6. Set up the witness, and rehearse a restart, a lost standby and a restore with the people who will confirm them.
+7. Test the real refund multisig on a private copy of the chain, then switch refunds on in a reviewed change. See [Refunds](DEPLOYMENT.md#refunds).
+8. Decide how quickly you pay refunds, and publish it.
 
 ## Known limits
 
@@ -92,11 +100,12 @@ What the payment tests cover:
 - **Aero and Ramses stable-curve pools** are not read. Ramses v3 spacings enabled after 2026-12-24 need a code change.
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.
-- **Refunds are manual.** CANON detects and records them but cannot send one. See [Refunds](DEPLOYMENT.md#refunds).
-- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized. It marks the receipt `reversed`, or shows the new transaction if the payment landed in another one, and puts neither in a checkpoint.
+- **Refunds are switched off in production.** CANON decides when one is due and proves whether it was paid, but never sends one. See [Refunds](DEPLOYMENT.md#refunds).
+- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized. It marks the receipt `reversed` and leaves it out of checkpoints, or signs a correction if the payment landed in another transaction.
 - **An expired or cancelled payment** is confirmed as such only by a finalized block, about 18 minutes later when measured.
 - **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
-- **x402 clients that do not know the retrieval nonce** get a 400 when they pay. They are not charged. Clients that sign a new payment on every retry can pay twice.
+- **Ordinary x402 clients** are refused when they pay, and not charged. Payments must be made with `createCanonPayment`. Clients that sign a new payment on every retry can pay twice.
+- **One instance takes paid calls**, and after it restarts, payments that were charged and undecided wait for two operators.
 - **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.
 - **Paid responses are stored unencrypted** while they are kept. See [Retention and backups](DEPLOYMENT.md#retention-and-backups).
 - **Rate limits and the priority queue** are per API instance. Run one active instance for strict tier priority. See [Running several API instances](DEPLOYMENT.md#running-several-api-instances).

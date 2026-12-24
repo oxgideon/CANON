@@ -75,11 +75,14 @@ Steps 2 to 5 are database constraints or conditional updates, so they hold acros
 | `refund_due`, `refunded` | Paid but never signed; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
 | `reversed` | Response delivered, but a reorganization undid the payment | 410 |
 
+A payment is stored only if it could be taken: not expired, and covered by the payer's USDG. A payer can have more than 10 open only if it holds enough for all of them. One that was already taken is stored in any case.
+
 Sources are read only in `claimed`. From `prepared` on, nothing is read or rebuilt. CANON never forgets an authorization that can still be spent, even if the request failed, because the facilitator has seen it and could submit it. Every 30 seconds the API checks these against the chain, without submitting anything:
 
-- Interrupted payments become `settled`, or `void` once a finalized block allows it. A `claimed` payment is left to its payer until it expires. Then it is removed if it was not taken, and becomes `refund_due` if it was.
+- Interrupted payments become `settled`, or `void` once a finalized block allows it. A `claimed` payment is left to its payer until a finalized block is past its expiry. Then it is looked up once, and removed if it was not taken, or becomes `refund_due` if it was.
 - Payments that were counted are checked again when their block is finalized, which sets `finalized_at`. A receipt reports this as `payment.final`. If a payment is gone and has expired, its row becomes `void`, or `reversed` if the response was delivered.
-- Receipts of paid calls enter a checkpoint only after `finalized_at`, because a leaf names its payment.
+- If a reorganization moved a payment to another transaction before it was signed for, the response is signed for the new one. If after, the envelope cannot change: `payment.transactionHash` in the receipt is the real transaction, and `payment.signedTransactionHash` the one that the envelope names.
+- Receipts of paid calls enter a checkpoint only after `finalized_at`. A leaf always says what the envelope says, so one whose payment was moved or undone is left out for good. Its `checkpointProof.status` is `excluded`, with a reason.
 
 ### Retrieving a paid response
 

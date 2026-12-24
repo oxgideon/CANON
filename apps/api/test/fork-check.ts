@@ -7,6 +7,7 @@ import { x402Client } from "@x402/core/client";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { type Address, createWalletClient, erc20Abi, http } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { loadConfig } from "../src/config.js";
 import { USDG, accounts, key, startApi, startChain } from "./harness.js";
 
@@ -49,7 +50,8 @@ try {
   const vaultBalance = () => chain.test.readContract({ address: USDG, abi: erc20Abi, functionName: "balanceOf", args: [chain.vault] });
   const received = await vaultBalance();
   ensure(received === BigInt(required.accepts[0]!.amount), `the fee vault received ${received}`);
-  console.log(`ok    Paid call: the real USDG contract moved ${received} units to the fee vault and the response verifies`);
+  const { gasUsed } = await chain.test.getTransactionReceipt({ hash: body.attestation.paymentTransactionHash });
+  console.log(`ok    Paid call: the real USDG contract moved ${received} units to the fee vault for ${gasUsed} gas, and the response verifies`);
 
   const proof = await verifyEnvelopePayment(body, chain.test as never, { asset: USDG, payTo: chain.vault as Address, payer: accounts.payer.address, amount: received });
   ensure(proof.status === "confirmed", `the payment named in the envelope does not check out: ${JSON.stringify(proof.status)}`);
@@ -68,9 +70,9 @@ try {
   console.log("ok    Retry: the same bytes and no second charge. A wrong retrieval nonce or another request gets HTTP 403");
 
   // Attacks from docs/SECURITY.md, which need the real contract to mean anything.
-  const pay = async (signature?: { from: Address }) => {
+  const pay = async (signature?: { from: Address }, payer = accounts.payer) => {
     const accepted = required.accepts[0]!;
-    const made: any = await new x402Client().register("eip155:4663", new ExactEvmScheme(accounts.payer)).createPaymentPayload(required);
+    const made: any = await new x402Client().register("eip155:4663", new ExactEvmScheme(payer)).createPaymentPayload(required);
     const { authorization } = made.payload;
     // A contract wallet's own code judges the signature, so any bytes will do.
     const payload = signature ? { ...made, accepted, payload: { signature: `0x${"11".repeat(70)}`, authorization: { ...authorization, from: signature.from } } } : made;
@@ -92,7 +94,7 @@ try {
     return gas;
   };
   const outcomes: string[] = [];
-  for (const [name, burn, hides, status, limit] of [["honest", 0n, false, 200, 150_000n], ["burning", 28_000_000n, false, 402, 0n], ["burning only outside simulations", 28_000_000n, true, 502, 150_000n]] as const) {
+  for (const [name, burn, hides, status, limit] of [["honest", 0n, false, 200, 150_000n], ["burning", 28_000_000n, false, 402, 0n], ["burning under the cap", 120_000n, false, 200, 250_000n], ["burning only outside simulations", 28_000_000n, true, 502, 150_000n]] as const) {
     const payment = await contractWallet(burn, hides);
     const before = await chain.test.getBlockNumber({ cacheTime: 0 });
     const response = await fetch(url, { headers: payment.headers });
@@ -116,12 +118,37 @@ try {
   ensure(recovered.status === 200 && (await vaultBalance()) === beforeRetry, `a payment taken after a failed request was not honoured: ${recovered.status}`);
   console.log("ok    Late settlement (M5): a payment submitted by someone else after a failed request still got its response, with one charge");
 
+  const recorded = async () => (await api!.store.db.select().from(api!.store.t.payments)).length;
+  const known = await recorded();
+  const empty = await pay(undefined, privateKeyToAccount(generatePrivateKey()));
+  const unfunded = await fetch(url, { headers: empty.headers });
+  ensure(unfunded.status === 402 && (await recorded()) === known, `a wallet without USDG got ${unfunded.status} and left ${(await recorded()) - known} rows`);
+  console.log("ok    Unfunded payment (R2): refused by the real contract's balance, and nothing was stored");
+
+  const restless = await pay();
+  const snapshot = await chain.test.snapshot();
+  const served = await fetch(url, { headers: restless.headers });
+  ensure(served.status === 200, `paid call failed: ${served.status}`);
+  const { attestation } = (await served.json()) as { attestation: { paymentTransactionHash: string } };
+  const usual = await chain.test.getTransactionReceipt({ hash: attestation.paymentTransactionHash as `0x${string}` });
+  console.log(`ok    Gas (R4): another payment from an ordinary wallet, to a vault that already holds USDG, took ${usual.gasUsed} gas`);
+  await chain.test.revert({ id: snapshot }); // A reorganization, after which someone else submits the same payment.
+  const a = restless.authorization;
+  const { transactionHash: landed } = await chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [a.from, a.to, BigInt(a.value), BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, restless.signature]);
+
   await new Promise((r) => setTimeout(r, 5100)); // receipts must be five seconds old
   await chain.test.mine({ blocks: 3 }); // an idle copy has no new blocks, so its clock stands still and nothing is finalized
   await api.service.payments?.reconcile();
   const checkpoint = await api.service.checkpoints.commit();
-  ensure(checkpoint?.leafCount === 3, `expected the 3 paid receipts in the checkpoint, got ${checkpoint?.leafCount}`);
+  ensure(checkpoint?.leafCount === 4, `expected the 4 paid receipts that did not move in the checkpoint, got ${checkpoint?.leafCount}`);
+  const moved = (await (await fetch(`${api.url}/v1/receipts/${served.headers.get("x-canon-receipt")}`)).json()) as { payment: Record<string, unknown>; checkpointProof: { status: string } };
+  ensure(
+    moved.payment.status === "paid" && moved.payment.transactionHash === landed && moved.payment.signedTransactionHash === attestation.paymentTransactionHash && moved.checkpointProof.status === "excluded",
+    `the receipt of a payment that moved says ${JSON.stringify(moved)}`,
+  );
+  console.log("ok    Reorganization (R3): a payment that moved after signing is reported with both transactions and kept out of the checkpoint");
   const { receipts } = (await (await fetch(`${api.url}/v1/receipts`)).json()) as { receipts: { id: string }[] };
+  receipts.splice(receipts.findIndex((r) => r.id === served.headers.get("x-canon-receipt")), 1);
   const { checkpointProof } = (await (await fetch(`${api.url}/v1/receipts/${receipts[0]!.id}`)).json()) as { checkpointProof: { status: string } };
   ensure(checkpointProof.status === "proven", `verifyReceipt says ${checkpointProof.status}`);
   console.log(`ok    Checkpoint, sent by the oracle signer and proven with verifyReceipt: root ${checkpoint?.root} committed`);

@@ -27,7 +27,7 @@ Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no m
 
 A payment through the real USDG contract reached the fee vault, and the paid response verified. The contract's own events tied the signed transaction hash and authorization nonce to that transfer. A retry returned the same bytes with no second charge, and a wrong retrieval nonce or another request got a 403. The vault's `totalFeesCollected` matched our ledger before any routing. The oracle signer committed the checkpoint, and `verifyReceipt` proved the receipt.
 
-Two attacks from the security review were repeated there. A contract wallet whose signature check burns 28 million gas was refused at no cost, and one that burns only outside simulations cost about 108,000 gas. A payment submitted by someone else after a failed request still got its response.
+Attacks from the security reviews were repeated there. A contract wallet whose signature check burns 28 million gas was refused at no cost, one that burns only outside simulations cost about 108,000 gas, and one that burns below the cap was served for about 207,000. A payment from a wallet without USDG was refused and not stored. A payment that a simulated reorganization moved was reported with both transactions and kept out of the checkpoint. A payment submitted by someone else after a failed request still got its response.
 
 ### Automated tests
 
@@ -35,8 +35,8 @@ Two attacks from the security review were repeated there. A contract wallet whos
 | --- | --- |
 | Contracts (Foundry) | 38 |
 | Core | 82 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 145 |
-| The same on SQLite | 142 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 163 |
+| The same on SQLite | 156 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
 
@@ -56,7 +56,7 @@ What the payment tests cover:
 - **Payments on mainnet.** Only on local chains and the private copy.
 - **Any hosted facilitator.** Hosted mode is not ready to rely on. Our HTTP client and failure handling are tested against the official facilitator code on a local server, which does not show that any hosted service supports USDG on this chain. An earlier version of this page claimed such a local test before one existed. Self-hosted settlement is tested.
 - **SEC EDGAR, Finnhub and Twelve Data live.** Their parsers are tested on sample documents.
-- **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections and a server that stops answering. Failover, replicas and connection poolers are not tested.
+- **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections, a server that stops answering, and locks and stalls inside transactions. Failover, replicas and connection poolers are not tested.
 - **Load.** The public RPC is rate-limited, tightly enough that `check:live` has to pause between checks, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
 - **The Chainlink feed addresses against Chainlink's own list.** They come from third-party references. Each read checks the feed's description.
 
@@ -93,7 +93,7 @@ What the payment tests cover:
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.
 - **Refunds are manual.** CANON detects and records them but cannot send one. See [Refunds](DEPLOYMENT.md#refunds).
-- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized, and marks the receipt `reversed`.
+- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized. It marks the receipt `reversed`, or shows the new transaction if the payment landed in another one, and puts neither in a checkpoint.
 - **An expired or cancelled payment** is confirmed as such only by a finalized block, about 18 minutes later when measured.
 - **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
 - **x402 clients that do not know the retrieval nonce** get a 400 when they pay. They are not charged. Clients that sign a new payment on every retry can pay twice.

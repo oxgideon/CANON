@@ -180,6 +180,8 @@ The migration runs at startup and keeps old rows. Back up the database first, be
 
 The migration `0002_finality` adds one column at startup. Older paid receipts are then checked once against the chain, in batches of up to 1,000 every 30 seconds. The RPC must support the `finalized` block tag.
 
+The migration `0003_moved_payments` adds one more column, which stays empty unless a reorganization moves a payment. CANON now sets `statement_timeout` and `idle_in_transaction_session_timeout` when it connects to Postgres. A connection pooler has to accept these; none has been tested.
+
 ## Moving from SQLite to Postgres
 
 Set `DATABASE_URL` and restart: tables are created at startup. Existing SQLite rows are not copied, so first wait until no payment is unresolved and `refunds` lists nothing open. Receipts already checkpointed remain provable only from the old database, so keep it or copy the rows across.

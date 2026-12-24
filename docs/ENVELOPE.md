@@ -74,6 +74,8 @@ A missing time always means stale, never fresh. A time more than five minutes af
 | The named transaction paid CANON, how much, and from whom | **Not proven by the signature.** Check the chain with `verifyEnvelopePayment` and your own RPC |
 | The response is in a committed checkpoint | Not in the envelope. Check the receipt with `CanonRegistry.verifyReceipt` |
 
+A reorganization can move a payment to another transaction after signing. The one that the envelope names is then not on the chain, and `verifyEnvelopePayment` says so. The receipt names the real one, and `paymentAuthorizationNonce` still identifies the payment on the chain. Such a receipt is not put in a checkpoint.
+
 These remain CANON's assertions, which you either trust or check at the source:
 
 - that the sources returned this data, at these times and with these latencies;

@@ -1,13 +1,13 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { type CanonicalEnvelope, receiptLeaf, unixSeconds } from "@canon/core";
+import { type CanonicalEnvelope, randomNonce, receiptLeaf, unixSeconds } from "@canon/core";
 import { type Hex, zeroHash } from "viem";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startFacilitator } from "../facilitator.js";
 import { leafOf } from "../../src/checkpoints.js";
 import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "../harness.js";
-import { PRICE, WALLET, authorize, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
+import { PRICE, WALLET, authorize, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
 
 // Problems that the review of phase 1 found in its fixes, with the inputs that worked then. See docs/SECURITY.md.
 let chain: Chain;
@@ -234,4 +234,39 @@ describe("R3: a reorganization must not leave the envelope, receipt and checkpoi
       await api.close();
     }
   });
+});
+
+describe("R4: what a settlement can cost the gas wallet, as docs/SECURITY.md states it", () => {
+  it("a contract wallet can use far more than a typical transfer without being refused, and never more than the cap", async () => {
+    const { X402_FACILITATOR_URL: _, X402_FACILITATOR_TOKEN: __, ...rest } = paid;
+    const api = await startApi({ ...rest, X402_FACILITATOR_PRIVATE_KEY: key(4) });
+    try {
+      const terms = await termsOf(api);
+      const { amount, payTo } = terms.accepts[0]!;
+      /** Gas used by each settlement for a contract wallet that openly burns `burn`. */
+      const settle = async (burn: bigint, times: number) => {
+        const from = await chain.deploy("Fixtures", "MockWallet", [burn, false]);
+        await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [from, BigInt(times) * PRICE]);
+        const used: bigint[] = [];
+        for (let i = 0; i < times; i++) {
+          const authorization = { from, to: payTo, value: amount, validAfter: "0", validBefore: String(now() + 100), nonce: randomNonce() };
+          const { status, body } = await send(api, present({ x402Version: 2, resource: terms.resource, accepted: terms.accepts[0], payload: { signature: `0x${"11".repeat(70)}`, authorization } }).headers);
+          expect(status).toBe(200);
+          used.push((await chain.test.getTransactionReceipt({ hash: body.attestation.paymentTransactionHash })).gasUsed);
+        }
+        return used;
+      };
+      const [typical] = (await settle(0n, 1)) as [bigint];
+      const cap = BigInt(api.config.env.X402_MAX_SETTLEMENT_GAS);
+      expect(cap).toBe(250_000n);
+      expect(typical).toBeLessThan(120_000n);
+      // Five in a row: only failed transfers count against a payer.
+      for (const gas of await settle(130_000n, 5)) {
+        expect(gas).toBeGreaterThan(2n * typical);
+        expect(gas).toBeLessThanOrEqual(cap);
+      }
+    } finally {
+      await api.close();
+    }
+  }, 40_000);
 });

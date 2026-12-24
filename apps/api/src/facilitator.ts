@@ -34,7 +34,8 @@ class Reverts {
  *
  * USDG lets a contract check a payment's signature, and that contract is written by the payer. It can use any amount of
  * gas, and can behave differently in a simulation. So the wallet signs only transfers of USDG, at a gas limit just
- * above the estimate and never above X402_MAX_SETTLEMENT_GAS, and stops paying for payers whose transfers fail.
+ * above the estimate and never above X402_MAX_SETTLEMENT_GAS, and stops paying for payers whose transfers fail. The
+ * hard limit per settlement is that cap: a payer whose transfers succeed can use all of it every time.
  */
 export function selfHostedFacilitator(config: Config, key: Hex, chain: ChainContext): FacilitatorClient {
   const wallet = createWalletClient({ account: privateKeyToAccount(key), chain: chain.client.chain, transport: http(config.chain.rpcUrl) }).extend(publicActions);

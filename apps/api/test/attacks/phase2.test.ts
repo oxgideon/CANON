@@ -224,7 +224,9 @@ it("M10: one payment must not be served by two deployments that share an address
       const stolen = { ...p.headers, "x-canon-retrieval-nonce": randomNonce() };
       // Neither the payer nor a stranger gets anything from the other deployment, before or after it is taken.
       const [own, theirs, others] = await Promise.all([send(a, p.headers), send(b, p.headers), send(b, stolen)]);
-      expect([own.status, [402, 409].includes(theirs.status), [402, 409].includes(others.status)]).toEqual([200, true, true]);
+      // 502 if it is taken just while the other one looks. Then the answer has to say that it may have been charged.
+      const isRefused = ({ status, body }: typeof own) => [402, 409].includes(status) || (status === 502 && body.payment?.status === "may_be_charged" && /Do not sign another/.test(body.error.message));
+      expect([own.status, isRefused(theirs), isRefused(others)]).toEqual([200, true, true]);
       for (const headers of [p.headers, stolen]) {
         const late = await send(b, headers);
         // Asking for another payment would make the payer pay twice.

@@ -67,7 +67,7 @@ Steps 2 to 5 are database constraints or conditional updates, so they hold acros
 
 ## The witness
 
-The witness is a second, small Postgres database at another provider account. It holds the one final decision about each payment: `response`, with the hash of the exact signed bytes, `refund`, or `void`. CANON sends a paid response only after the witness has recorded it, on its standby too. The rules are in `apps/api/witness/schema.sql`, as functions: the API's login cannot reach the tables.
+The witness is a second, small Postgres database at another provider account. It holds the one final decision about each payment: `response`, with the hash of the exact signed bytes, `refund`, or `void`. CANON sends a paid response only after the witness has recorded it, on its standby too. The rules are in `apps/api/witness`, as functions: the API's login cannot reach the tables. `schema.sql` is version 1 and never changes. Each later version is a file in `upgrades`, with its undoing in `downgrades`, so a new witness and an upgraded one are the same.
 
 A paid call uses it twice. `register` records the payment before anyone can charge it, and `decide` records the outcome before the response is sent. The first decision stands, whoever asks again.
 
@@ -78,6 +78,8 @@ A paid call uses it twice. `register` records the payment before anyone can char
 | Each start of the API begins a new random epoch, and only a payment that names the current one may be new | An old payment passing for a new one after both databases lost it |
 | Whatever was undecided at a start is held, until two operators confirm that nothing was lost | A second outcome for a payment whose decision was lost |
 | One instance has the right to decide, for 10 seconds at a time. Any longer pause, or a jump of its clock, makes it start again | Two instances, or one woken from a saved copy, deciding apart from each other |
+| An epoch is started only for an API that names the witness's version. An upgrade ends the current epoch, and counts as a restart | Software of another version recording something that this one does not understand |
+| The primary database remembers which witness it was used with | Another witness, which would give refunds other nonces |
 | No change without a synchronous standby. A restart or promotion of the witness stops it until operators confirm | A decision lost in a failover |
 
 If the network to the witness fails, paid calls stop, and go on when it returns. If the histories disagree, paid calls stop until operators act. A held payment is answered with `PAYMENT_HELD` (409), and gets neither a response nor a refund by itself.

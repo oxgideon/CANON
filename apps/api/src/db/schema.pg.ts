@@ -98,6 +98,7 @@ export const deployment = pgTable("deployment", {
   epoch: text("epoch").notNull(),
   only: integer("only").notNull().unique(),
   createdAt: integer("created_at").notNull(),
+  witness: text("witness"),
 });
 
 export const witnessLog = pgTable("witness_log", {

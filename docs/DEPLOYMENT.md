@@ -89,7 +89,7 @@ Paid calls need [the witness](ARCHITECTURE.md#the-witness). In production the AP
 
 It needs a Postgres server with a synchronous standby (`synchronous_standby_names`). Only Postgres 16 on Linux has been tested, and no managed service has been tested. To set it up:
 
-1. Create an empty database, and run `witness install` with `WITNESS_ADMIN_URL` set to its owner's login. Commands are run as `pnpm --filter @canon/api witness <command>`. `--without-standby` is for tests only.
+1. Create an empty database, and run `witness install` with `WITNESS_ADMIN_URL` set to its owner's login, and `DATABASE_URL` to the primary database. It refuses if that database was used with a witness before. Commands are run as `pnpm --filter @canon/api witness <command>`. `--without-standby` is for tests only.
 2. Create one login for the API with the role `canon_witness_api`, and one for **each person** with `canon_witness_operator`. The witness tells people apart by their logins, so nobody may hold two. Keep the owner's login offline: it can change anything.
 3. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` to their own login, and `DATABASE_URL`.
 4. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
@@ -101,9 +101,48 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | The standby is gone | Paid calls stop. Repair it. They go on by themselves |
 | The witness or the primary was restored, or `witness status` says that our copy disagrees | **Do not confirm.** Run `witness quarantine` and restart the API. Every undecided payment is held, and new payments are refused for up to 16 minutes |
 | `decided twice, differently` | The two databases contradict each other about a payment. Stop, keep both, and investigate |
+| The log says `it has version …` | The witness and the API are of different releases. Nothing is decided. See [Upgrading the witness](#upgrading-the-witness) |
+| The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then `witness quarantine`. This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
 | One payment stays held | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
 
 `confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
+
+### Upgrading the witness
+
+The witness has a version, and an API works only with the version that it was made for. Any other one can start no epoch, so it can record and decide nothing. A release that needs a new version says so here.
+
+| Version | File | What it adds |
+| --- | --- | --- |
+| 1 | `witness/schema.sql` | The witness as first released |
+| 2 | `witness/upgrades/0002_version.sql` | The version itself, and the check of it |
+
+**Never reinstall a witness to upgrade it.** That loses every decision, and its identity.
+
+> This procedure has been tested on Postgres 16 with made-up records, and with payments that the release before it made on a local chain. **It has never been used on a real witness or at a managed database provider.** That it worked in these tests does not show that it is safe there. Rehearse it on a copy of yours.
+
+`WITNESS_ADMIN_URL` is the owner's login, and `DATABASE_URL` the primary database. Every command opens the primary database, which applies its migrations. These only add to it, and the release before still works with them.
+
+1. **Stop the API**, and wait 10 seconds.
+2. **Back up both databases**, and restore both somewhere else. Keep the backups after the upgrade.
+3. **Rehearse on the copies.** Run `witness digest`. It checks every record against the history, and prints the `digest` of all of them. Then run `witness upgrade --rehearsal --digest <digest>`, and `witness downgrade --rehearsal`. `witness digest --until <seq>`, with the `seq` that the first digest showed, gives the same digest again. `--rehearsal` works without a standby, and is refused on the server that operators confirmed last.
+4. **On the real one, run `witness upgrade --check`.** It does everything and undoes it.
+5. **Run `witness upgrade --digest <digest>`**, with the digest from step 3. It is refused if the records are not exactly the ones that you rehearsed with.
+6. **Confirm.** One operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
+7. **Start the new API.** What is undecided is held, as after every restart, and needs a second `confirm`.
+
+The upgrade is one transaction, with all tables locked. It checks the whole history and every record before and after, and undoes itself unless each earlier value is still the same. If the connection is lost, look at `version` in `witness status`: it is either the old version or the new one, never something between. Then run it again.
+
+**If a record contradicts the history, every command only reports it.** None repairs it. Find out why first, because the record may be the evidence of a lost decision or of someone's change.
+
+To go back:
+
+| When | How |
+| --- | --- |
+| Before the new API was started | `witness downgrade`. It keeps every record. Then `confirm` and `approve` with the commands of the earlier release |
+| After it recorded anything | **Not at all.** The command refuses. Fix the problem in a new release |
+| By restoring a backup | **Never as a way to undo an upgrade.** It loses every decision made since. If it happened, use `quarantine` |
+
+Whoever has the owner's login can bypass all of this. The digest proves that the upgrade changed nothing. It does not prove that nobody changed the records before.
 
 ### Running several API instances
 
@@ -211,7 +250,11 @@ The migration `0003_moved_payments` adds one more column, which stays empty unle
 
 ## Upgrading to phase 2
 
-The migrations `0004` to `0008` run at startup and add tables and columns. Back up first. Clients must make payments with `createCanonPayment`, because the nonce now names the deployment. Payments that were open before the upgrade are not known to the witness, so finish them first: turn payments off with `X402_ENFORCE=false`, wait until `refunds` lists nothing open, and then set `WITNESS_DATABASE_URL`. This order has not been tested on a real deployment, because there is none.
+The migrations `0004` to `0008` run at startup and add tables and columns. Back up first. Clients must make payments with `createCanonPayment`, because the nonce now names the deployment. Payments that were open before the upgrade are not known to the witness, so finish them first: turn payments off with `X402_ENFORCE=false`, wait until `refunds` lists nothing open, and then set `WITNESS_DATABASE_URL`. This order has not been tested on a real deployment, because none is known.
+
+## Upgrading to phase 2.2
+
+The migration `0009_witness_identity` adds one column at startup, in which the primary database remembers its witness. If there is a witness already, follow [Upgrading the witness](#upgrading-the-witness).
 
 ## Moving from SQLite to Postgres
 

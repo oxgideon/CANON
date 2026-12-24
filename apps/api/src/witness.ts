@@ -76,6 +76,8 @@ export const PAYMENT_TIMEOUT_SECONDS = 120;
 /** The API, the witness and the chain may differ by this much. The 960 seconds in quarantine() allow for it twice. */
 export const MAX_SKEW_MS = 30_000;
 const PAGE = 5_000;
+/** The version of the witness's database that this software was made for: see witness-schema.ts. */
+export const WITNESS_VERSION = 2;
 export const GENESIS = "0".repeat(64);
 
 export const nextHead = (head: string, { seq, kind, key, data }: Pick<WitnessEntry, "seq" | "kind" | "key" | "data">) =>
@@ -104,6 +106,14 @@ export async function compareHistories(store: Store, read: ReadEntries, extend: 
     if (extend) await store.copyWitness(theirs.filter(({ seq }) => !known.has(seq)));
     if (theirs.length < PAGE) return { ...at, problem: null };
   }
+}
+
+/** What this witness is. One from before versions existed cannot say, and counts as version 1. */
+export async function aboutWitness(query: (text: string) => Promise<{ rows: unknown[] }>): Promise<{ version: number; deployment: string | null }> {
+  const [{ known }] = (await query("SELECT to_regprocedure('canon_witness.about()') IS NOT NULL AS known")).rows as [{ known: boolean }];
+  if (!known) return { version: 1, deployment: null };
+  const [about] = (await query("SELECT * FROM canon_witness.about()")).rows as [{ version: number; deployment: string }];
+  return about;
 }
 
 /** `CW…` is a definite no from the witness. Anything else that goes wrong leaves open whether the change was made. */
@@ -301,6 +311,7 @@ export class Witness implements Decider {
     if (code === "CW002") this.#wait("another instance decides payments");
     if (code === "CW004") this.#halt("its history changed");
     if (code === "CW007") this.#block("it has no synchronous standby");
+    if (code === "CW011") this.#wait("it was upgraded or downgraded, and this software was made for another version");
   }
 
   /** Compares the clocks. False if one of them jumped, so that this process may be a copy brought back from the past. */
@@ -380,10 +391,14 @@ export class Witness implements Decider {
     this.#open = null;
     this.#clocks = null;
     this.#uncopied = [];
+    const about = await aboutWitness(async (text) => ({ rows: await this.#query(text) }));
+    if (about.version !== WITNESS_VERSION) return this.#wait(`it has version ${about.version}, and this software needs version ${WITNESS_VERSION}: see Upgrading the witness in docs/DEPLOYMENT.md`);
+    // One with another identity gives refunds other nonces, so that one could be paid twice.
+    if ((await this.store.witnessDeployment(about.deployment as string)) !== about.deployment) return this.#halt("it is another witness than the one that this database was used with");
     const { problem, ...at } = await compareHistories(this.store, (after) => this.#entries(after), true);
     if (problem) return this.#halt(problem);
     const epoch = randomUUID();
-    const [row] = (await this.#query("SELECT * FROM canon_witness.open($1, $2)", [this.#holder, epoch])) as [Row];
+    const [row] = (await this.#query("SELECT * FROM canon_witness.open($1, $2, $3)", [this.#holder, epoch, WITNESS_VERSION])) as [Row];
     const entry = { seq: Number(row.seq), kind: "open", key: epoch, data: String(row.held), actor: "api" };
     // Someone else may have been first between the comparison and the start.
     if (entry.seq !== at.seq + 1 || row.head !== nextHead(at.head, entry)) return this.#wait("its history grew while this instance was starting");

@@ -187,6 +187,16 @@ export class Store {
     return row;
   }
 
+  /** The identity of the witness that this database was first used with. Remembers `found` if there was none yet. */
+  async witnessDeployment(found?: string): Promise<string | null> {
+    const { deployment } = this.t;
+    if (found !== undefined) {
+      await this.deployment();
+      await this.db.update(deployment).set({ witness: found }).where(isNull(deployment.witness));
+    }
+    return (await this.db.select({ witness: deployment.witness }).from(deployment))[0]?.witness ?? null;
+  }
+
   /** Returns false if the nonce was ever used. */
   async claimNonce(nonce: string): Promise<boolean> {
     const rows = await this.db.insert(this.t.nonces).values({ nonce, createdAt: Date.now() }).onConflictDoNothing().returning();

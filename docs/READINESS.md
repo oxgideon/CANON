@@ -35,9 +35,9 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | --- | --- |
 | Contracts (Foundry) | 38 |
 | Core | 90 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 192 |
-| The same on SQLite, without 7 that need a Postgres server | 185 |
-| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 33 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 221 |
+| The same on SQLite, without 7 that need a Postgres server | 214 |
+| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 73 |
 | Model of the witness's rules, which checks the design and not the code | 6 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
@@ -52,11 +52,13 @@ What the payment tests cover:
 - The retrieval nonce: missing, malformed or wrong, over REST and MCP, and its absence from responses, receipts, database and logs
 - The 30-day path, and refunds: two people, wrong signatures, a claimed transaction that is something else, repeated submission, expiry, a lost record, and a changed USDG
 - The witness: kills at each step, network faults, restores and snapshots of either database or both, two instances, a promoted standby, and the same attacks with a protection removed
+- Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
 - One payment at two deployments
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
 
 ## Not verified
 
+- **An upgrade of a real witness, or of one at a managed database provider.** Only test records on local Postgres 16 servers have been upgraded.
 - **Payments on mainnet.** Only on local chains and the private copy.
 - **Any hosted facilitator.** Hosted mode is not ready to rely on. Our HTTP client and failure handling are tested against the official facilitator code on a local server, which does not show that any hosted service supports USDG on this chain. An earlier version of this page claimed such a local test before one existed. Self-hosted settlement is tested.
 - **SEC EDGAR, Finnhub and Twelve Data live.** Their parsers are tested on sample documents.

@@ -137,6 +137,8 @@ export const deployment = sqliteTable("deployment", {
   epoch: text("epoch").notNull(),
   only: integer("only").notNull().unique(),
   createdAt: integer("created_at").notNull(),
+  /** The deployment id of the witness it was first used with. Another one could pay a refund twice. */
+  witness: text("witness"),
 });
 
 /**

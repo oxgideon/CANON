@@ -48,7 +48,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
         await expect(server.sql(attempt, [], login), `${login}: ${attempt}`).rejects.toThrow(/permission denied/);
     await expect(server.sql("SELECT canon_witness.approve(1)", [], "api")).rejects.toThrow(/permission denied/);
     await expect(server.sql("SELECT * FROM canon_witness.quarantine('[]')", [], "api")).rejects.toThrow(/permission denied/);
-    await expect(server.sql("SELECT * FROM canon_witness.open('a', 'b')", [], "alice")).rejects.toThrow(/permission denied/);
+    await expect(server.sql("SELECT * FROM canon_witness.open('a', 'b', 2)", [], "alice")).rejects.toThrow(/permission denied/);
   });
 
   it("keeps the first decision, refuses what breaks its rules, and copies every entry", async () => {
@@ -103,7 +103,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const { epoch } = await a.witness.identity();
     // Another instance took over meanwhile, and this one has not noticed.
     await server.sql("UPDATE canon_witness.state SET lease_until = now() - interval '1 second'");
-    await server.sql("SELECT * FROM canon_witness.open('other', 'other epoch')", [], "api");
+    await server.sql("SELECT * FROM canon_witness.open('other', 'other epoch', 2)", [], "api");
     await expect(a.witness.decide(p, "response", "late")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(await server.sql("SELECT decision, held FROM canon_witness.payments")).toEqual([{ decision: null, held: "cold start" }]);
     expect(epoch).not.toBe("other epoch");

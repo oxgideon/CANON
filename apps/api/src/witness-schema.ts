@@ -1,0 +1,269 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { ClientBase } from "pg";
+import type { Store } from "./db/store.js";
+import { GENESIS, WITNESS_VERSION, compareHistories, nextHead, readEntries } from "./witness.js";
+
+export { WITNESS_VERSION };
+
+/**
+ * The versions of the witness's database. Version 1 is witness/schema.sql, and never changes. Each later one is a file
+ * in witness/upgrades, with its undoing in witness/downgrades, so that a new witness and an upgraded one are the same.
+ * `schema` is the fingerprint of all that is in it except the records.
+ */
+const VERSIONS: Record<number, { file: string; schema: string }> = {
+  1: { file: "schema.sql", schema: "964a9e795f3482c96d3ded112df0ad152289324f9447c29fe613569d13006f27" },
+  2: { file: "0002_version.sql", schema: "e20af19042e1db81a5be1b51cda2aef45639363b7b1b486858e86250e8c06ee3" },
+};
+const read = (path: string) => readFileSync(new URL(`../witness/${path}`, import.meta.url), "utf8");
+const upgradeTo = (version: number) => read(`upgrades/${VERSIONS[version]!.file}`);
+const downgradeFrom = (version: number) => read(`downgrades/${VERSIONS[version]!.file}`);
+
+type Row = Record<string, string | null>;
+const one = async (client: ClientBase, sql: string, values: unknown[] = []): Promise<Row> => (await client.query(sql, values)).rows[0] as Row;
+
+/** Everything that rules what the records mean and who can change them. */
+export async function fingerprint(client: ClientBase): Promise<string> {
+  const { rows } = await client.query(`
+    SELECT line FROM (
+      SELECT concat_ws(' ', 'function', p.proname, pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), l.lanname, p.prosecdef, p.provolatile, p.proconfig::text, md5(p.prosrc),
+        has_function_privilege('canon_witness_api', p.oid, 'EXECUTE'), has_function_privilege('canon_witness_operator', p.oid, 'EXECUTE'),
+        EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a WHERE a.grantee = 0), p.proowner = n.nspowner) AS line
+        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang WHERE n.nspname = 'canon_witness'
+      UNION ALL SELECT concat_ws(' ', 'table', c.relname, c.relkind, r.name, has_table_privilege(r.name, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE'))
+        FROM pg_class c, (VALUES ('canon_witness_api'), ('canon_witness_operator')) r (name) WHERE c.relnamespace = 'canon_witness'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
+      UNION ALL SELECT concat_ws(' ', 'column', c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity)
+        FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relnamespace = 'canon_witness'::regnamespace AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped
+      UNION ALL SELECT concat_ws(' ', 'constraint', conrelid::regclass, conname, contype) FROM pg_constraint WHERE connamespace = 'canon_witness'::regnamespace AND contype IN ('p', 'u', 'c', 'f')
+      UNION ALL SELECT concat_ws(' ', 'index', c.relname, i.indisunique, i.indisvalid, i.indpred IS NOT NULL) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relnamespace = 'canon_witness'::regnamespace
+      UNION ALL SELECT concat_ws(' ', 'trigger', tgrelid::regclass, tgname) FROM pg_trigger JOIN pg_class c ON c.oid = tgrelid WHERE c.relnamespace = 'canon_witness'::regnamespace AND NOT tgisinternal
+    ) lines ORDER BY line COLLATE "C"`);
+  return createHash("sha256").update(rows.map(({ line }) => line).join("\n")).digest("hex");
+}
+
+/** Reads any number of rows, a page at a time. Needs a transaction. Name the table in ORDER BY: a bare name is the text that was selected. */
+async function* rowsOf(client: ClientBase, sql: string, values: unknown[] = []): AsyncGenerator<Row> {
+  await client.query(`DECLARE canon_rows NO SCROLL CURSOR FOR ${sql}`, values);
+  for (;;) {
+    const { rows } = await client.query("FETCH 5000 FROM canon_rows");
+    yield* rows as Row[];
+    if (rows.length < 5000) break;
+  }
+  await client.query("CLOSE canon_rows");
+}
+
+/** Which columns the records of a version have. An upgrade may add some, and has to leave the others as they are. */
+const PAYMENT_COLUMNS = ["key", "epoch", "valid_before", "terms", "held", "decision", "content_hash", "corrected_transaction", "correction_hash"];
+
+export interface Examination {
+  version: number;
+  /** Of every record up to an entry, by its value. The same records have the same digest in any copy and any version. */
+  digest: string;
+  /** Where the records contradict each other. Nothing here is ever repaired by a command: people have to find out why. */
+  problems: string[];
+  schema: string;
+  seq: number;
+  head: string;
+  records: { history: number; payments: number; undecided: number; held: number; approvals: number };
+}
+
+/**
+ * Follows the whole history, and compares what it says with every record. The hashes have no key, so this finds loss,
+ * damage and careless edits. Someone who owns the database could write a history that adds up.
+ */
+async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } = {}): Promise<Examination> {
+  await client.query("SET LOCAL TimeZone = 'UTC'; SET LOCAL DateStyle = 'ISO'");
+  const { has } = (await one(client, "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'canon_witness.state'::regclass AND attname = 'version' AND NOT attisdropped) AS has")) as unknown as { has: boolean };
+  const version = has ? Number((await one(client, "SELECT version FROM canon_witness.state")).version) : 1;
+  const schema = (await fingerprint(client)) === VERSIONS[version]?.schema ? "as released" : `not that of version ${version} as it was released`;
+  const problems: string[] = [];
+  const problem = (text: string) => void (problems.length < 100 && problems.push(text));
+  const hash = createHash("sha256");
+  const add = (...values: unknown[]) => hash.update(`${JSON.stringify(values)}\n`);
+
+  const state = await one(client, "SELECT deployment, require_standby::text, min_valid_before::text, seq::text, head, epoch FROM canon_witness.state");
+  add("state", state.deployment, state.require_standby, state.min_valid_before);
+
+  const approvals: Row[] = [];
+  for await (const a of rowsOf(client, "SELECT id::text, action, target, detail, requested_by, requested_at::text, approved_by, approved_at::text FROM canon_witness.approvals a ORDER BY a.id")) {
+    add("approval", ...Object.values(a));
+    approvals.push(a);
+  }
+  const unused = new Map<string, Row[]>();
+  for (const a of approvals) if (a.approved_by) unused.set(`${a.action} ${a.target}`, [...(unused.get(`${a.action} ${a.target}`) ?? []), a]);
+
+  const expected = new Map<string, Row>();
+  const undecided = new Map<string, Row>();
+  const free = (reason: string) => {
+    let n = 0;
+    for (const p of undecided.values()) if (p.held === reason) (p.held = null), n++;
+    return n;
+  };
+  let epoch: string | null = null;
+  const at = { seq: 0, head: GENESIS };
+  let broken = false;
+  for await (const row of rowsOf(client, "SELECT seq::text, head, kind, key, data, actor, at::text FROM canon_witness.history h ORDER BY h.seq")) {
+    const { kind, key, data, actor } = row as Record<string, string>;
+    const [seq, where] = [Number(row.seq), `history entry ${row.seq}`];
+    if (seq <= until) add("entry", ...Object.values(row));
+    if (!broken && (seq !== at.seq + 1 || row.head !== nextHead(at.head, { seq, kind: kind!, key: key!, data: data! }))) problem(`${where}: the history does not add up from here on`), (broken = true);
+    [at.seq, at.head] = [seq, row.head as string];
+    const p = expected.get(key!);
+    const [first = "", second = ""] = data!.split(" ");
+    const isApi = actor === "api";
+    if (["open", "correct", "fence"].includes(kind!) && !isApi) problem(`${where}: ${kind === "open" ? "an epoch was opened by" : `${kind} by`} ${actor}, and only the API can do that`);
+    if (kind === "open") {
+      let n = 0;
+      for (const u of undecided.values()) if (u.held === null) (u.held = "cold start"), n++;
+      if (String(n) !== data) problem(`${where}: it held ${data} payments, and should have held ${n}`);
+      epoch = key!;
+    } else if (kind === "register") {
+      if (p) problem(`${where}: payment ${key} was registered before`);
+      if (isApi && second !== epoch) problem(`${where}: payment ${key} names another epoch`);
+      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null };
+      expected.set(key!, made);
+      undecided.set(key!, made);
+    } else if (kind === "decide") {
+      if (!p || p.decision) problem(`${where}: payment ${key} was ${p ? "decided before" : "never registered"}`);
+      else {
+        if (isApi && p.held && first !== "void") problem(`${where}: payment ${key} was decided while it was held`);
+        Object.assign(p, { decision: first, content_hash: second || null, held: null });
+        undecided.delete(key!);
+      }
+    } else if (kind === "correct") {
+      if (p?.decision !== "response" || p.correction_hash) problem(`${where}: payment ${key} could not be corrected`);
+      else Object.assign(p, { corrected_transaction: first, correction_hash: second });
+    } else if (kind === "confirm" || kind === "release" || kind === "refund") {
+      const queue = unused.get(`${kind} ${key}`) ?? [];
+      const i = queue.findIndex((a) => a.approved_by === actor && data!.startsWith(`${a.requested_by} `) && a.requested_by !== actor);
+      if (i < 0) problem(`${where}: there is no approval for this ${kind}`);
+      const n = Number(i < 0 ? NaN : data!.slice(queue[i]!.requested_by!.length + 1).split(" ")[0]);
+      if (i >= 0) queue.splice(i, 1);
+      let freed = 0;
+      if (kind === "confirm" && n !== 0) freed = free("cold start");
+      if (kind === "release" && p && !p.decision) (p.held = null), (freed = 1);
+      if (kind === "refund" && p?.decision !== "refund") problem(`${where}: no refund was decided for payment ${key}`);
+      if (i >= 0 && n !== freed) problem(`${where}: it freed ${n} payments, and should have freed ${freed}`);
+    } else if (kind === "quarantine") {
+      for (const u of undecided.values()) u.held = "quarantine";
+      if (second !== String(undecided.size)) problem(`${where}: it held ${second} payments, and should have held ${undecided.size}`);
+      epoch = null;
+    } else if (kind === "upgrade" || kind === "downgrade") epoch = null;
+    else if (kind !== "fence") problem(`${where}: nothing is known about the kind ${kind}`);
+  }
+  if (String(at.seq) !== state.seq || at.head !== state.head) problem(`the history ends at entry ${at.seq}, and the witness says ${state.seq}`);
+  if (state.epoch !== epoch) problem("the current epoch is not the one that the history opened last");
+  for (const left of unused.values()) for (const a of left) problem(`approval ${a.id} (${a.action} ${a.target}) is not in the history`);
+
+  const counts = { history: at.seq, payments: 0, undecided: 0, held: 0, approvals: approvals.length };
+  for await (const row of rowsOf(client, `SELECT ${PAYMENT_COLUMNS.map((c) => `${c}::text`)} FROM canon_witness.payments p ORDER BY p.key COLLATE "C"`)) {
+    add("payment", ...Object.values(row));
+    counts.payments++;
+    if (!row.decision) counts.undecided++, row.held && counts.held++;
+    const says = expected.get(row.key!);
+    expected.delete(row.key!);
+    const differs = says ? PAYMENT_COLUMNS.filter((c) => says[c] !== row[c]) : [];
+    if (!says) problem(`payment ${row.key}: the history does not know it`);
+    else if (differs.length) problem(`payment ${row.key}: ${differs.map((c) => `${c} is ${row[c]}, and the history says ${says[c]}`).join("; ")}`);
+  }
+  for (const key of expected.keys()) problem(`payment ${key}: the history has it, and its record is gone`);
+  return { version, digest: hash.digest("hex"), problems, schema, ...at, records: counts };
+}
+
+/** Reads everything at one moment, and changes nothing. */
+export async function examine(client: ClientBase, options: { until?: number } = {}): Promise<Examination> {
+  await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  try {
+    return await inspect(client, options);
+  } finally {
+    await client.query("ROLLBACK").catch(() => {});
+  }
+}
+
+export interface Migration {
+  /** What `examine` gave for the copy that this was rehearsed with. Refuses if the records are not exactly those. */
+  digest?: string | undefined;
+  /** Does everything, and then undoes it. */
+  check?: boolean;
+  /** For a copy: needs no standby. */
+  rehearsal?: boolean;
+  /** The primary database, whose copy of the history has to agree. */
+  store?: Store;
+}
+
+const refuse = (why: string): never => {
+  throw new Error(`Refused, and nothing was changed: ${why}`);
+};
+
+/**
+ * Moves the witness to the newest version, or back over the last upgrade. All of it is one transaction, which ends in
+ * a rollback unless every earlier record is found again afterwards, value by value.
+ */
+export async function migrate(client: ClientBase, direction: "upgrade" | "downgrade", { digest, check = false, rehearsal = false, store }: Migration): Promise<{ from: number; to: number; digest: string }> {
+  await client.query("BEGIN");
+  try {
+    const { owner } = (await one(client, "SELECT nspowner = (SELECT oid FROM pg_roles WHERE rolname = current_user) AS owner FROM pg_namespace WHERE nspname = 'canon_witness'")) as unknown as { owner?: boolean } ?? {};
+    if (owner === undefined) refuse("there is no witness here");
+    if (!owner) refuse("only the owner of the witness can do this. Functions made by anyone else would run with other rights");
+    await client.query("SET LOCAL lock_timeout = '20s'; SET LOCAL synchronous_commit = on; LOCK TABLE canon_witness.state, canon_witness.payments, canon_witness.history, canon_witness.approvals IN ACCESS EXCLUSIVE MODE");
+    const before = await inspect(client);
+    const from = before.version;
+    let to = WITNESS_VERSION;
+    if (direction === "downgrade") {
+      const last = await one(client, "SELECT seq::text, kind, data FROM canon_witness.history h WHERE kind IN ('upgrade', 'downgrade') ORDER BY h.seq DESC LIMIT 1");
+      if (last?.kind !== "upgrade") refuse("there is no upgrade to undo");
+      to = Number(last.data!.split(" ")[0]);
+      const since = await one(client, "SELECT count(*)::text AS n FROM canon_witness.history WHERE seq > $1 AND kind NOT IN ('confirm', 'release', 'refund')", [last.seq]);
+      if (since.n !== "0") refuse(`version ${from} has recorded ${since.n} entries since the upgrade, which version ${to} may not understand. From here you can only go forward`);
+    } else if (from === to) refuse(`the witness already has version ${to}`);
+    else if (from > to) refuse(`the witness has version ${from}, which is newer than this software`);
+
+    if (before.schema !== "as released") refuse(`its schema is ${before.schema}`);
+    if (before.problems.length) refuse(`its records contradict each other, and people have to find out why:\n${before.problems.join("\n")}`);
+    if (digest !== undefined && digest !== before.digest) refuse(`these are not the records that were rehearsed with. Their digest is ${before.digest}`);
+    const now = (await one(client, `SELECT server IS NOT DISTINCT FROM canon_witness._server() AS original, lease_until > clock_timestamp() AS leased,
+      require_standby AND (current_setting('synchronous_standby_names') = '' OR NOT EXISTS (SELECT 1 FROM pg_stat_replication WHERE sync_state IN ('sync', 'quorum'))) AS alone FROM canon_witness.state`)) as unknown as Record<string, boolean>;
+    if (now.leased) refuse("an API still decides payments. Stop it first");
+    if (rehearsal && now.original) refuse("this is not a copy: it is the server that the operators confirmed last");
+    if (now.alone && !rehearsal && !check) refuse("the witness has no synchronous standby, so the change could be lost");
+    if (store) {
+      const { problem } = await compareHistories(store, readEntries((text, values) => client.query(text, values)), false);
+      if (problem) refuse(problem);
+    }
+
+    // Whoever held the lease was made for the version before, so its epoch ends. This also holds whatever it had open.
+    await client.query("UPDATE canon_witness.state SET holder = NULL, epoch = NULL, lease_until = '-infinity'");
+    if (direction === "upgrade") for (let v = from + 1; v <= to; v++) await client.query(upgradeTo(v));
+    else {
+      for (let v = from; v > to; v--) await client.query(downgradeFrom(v));
+      await client.query("UPDATE canon_witness.state SET server = 'downgraded' WHERE server IS NOT NULL");
+    }
+    await client.query("SELECT canon_witness._append($1, '', $2, session_user)", [direction, `${from} ${to} ${before.digest}`]);
+
+    const after = await inspect(client, { until: before.seq });
+    if (after.version !== to || after.schema !== "as released") refuse(`the result is not version ${to} as it was released`);
+    if (after.digest !== before.digest || after.problems.length || after.seq !== before.seq + 1) refuse(`the records are not the same afterwards:\n${after.problems.join("\n")}`);
+    await client.query(check ? "ROLLBACK" : "COMMIT");
+    return { from, to, digest: before.digest };
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  }
+}
+
+/** Sets up a new witness: version 1 and then every upgrade, exactly as one that has been there from the beginning. */
+export async function install(client: ClientBase, { requireStandby, replaces }: { requireStandby: boolean; replaces: string | null }): Promise<void> {
+  await client.query("BEGIN");
+  try {
+    await client.query(read(VERSIONS[1]!.file));
+    await client.query("INSERT INTO canon_witness.state (deployment, require_standby) VALUES ($1, $2)", [replaces ?? randomUUID(), requireStandby]);
+    for (let v = 2; v <= WITNESS_VERSION; v++) await client.query(upgradeTo(v));
+    // Takes nothing before a quarantine: its history is gone, and payments from before could pass for new ones.
+    if (replaces) await client.query("UPDATE canon_witness.state SET server = 'replaced', min_valid_before = ceil(extract(epoch FROM clock_timestamp()))::bigint + 960");
+    if ((await fingerprint(client)) !== VERSIONS[WITNESS_VERSION]!.schema) refuse("the result is not the schema that was released. Only Postgres 16 was tested");
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw error;
+  }
+}

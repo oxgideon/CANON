@@ -64,6 +64,13 @@
       "when": 1798141918091,
       "tag": "0008_refunds",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798153295548,
+      "tag": "0009_witness_identity",
+      "breakpoints": true
     }
   ]
 }

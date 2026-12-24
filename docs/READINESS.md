@@ -83,7 +83,7 @@ What the payment tests cover:
 - **Quotes are marked stale after 24 hours.** Stock feeds follow market hours, so weekend and holiday quotes will be stale. The sequencer uptime feed is not checked.
 - **EIP-7702 wallets.** Payments are refused if the payer's wallet has delegated code that does not accept the signature.
 - **Empty pools** are listed with a null price.
-- **Small pools** are listed at their own price, which can be far from the market. Use `reference`, which is the deepest pool whose balance is known.
+- **Small pools** are listed at their own price, which can be far from the market. Use `reference`: the deepest pool whose balance is known, given only if at least one other pool holds 1% as much and all such pools are within 3%. Otherwise it is null and a signed warning says why.
 - **Aero and Ramses stable-curve pools** are not read. Ramses v3 spacings enabled after 2026-12-24 need a code change.
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.

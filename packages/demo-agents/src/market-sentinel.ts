@@ -37,7 +37,7 @@ await main(`Market sentinel (MCP): ${symbol}`, async () => {
 
     const dex = await call("canon_dex_liquidity", "/v1/dex/liquidity", { token });
     const reference = dex.data.reference as { venue: string; pool: string; price: Amount } | null;
-    if (!reference) return log("decision", "HOLD: no DEX pool with a usable price");
+    if (!reference) return log("decision", "HOLD: the DEX pools give no price that others confirm");
     log("dex", `${reference.price.decimal} USDG on ${reference.venue}`);
 
     // Integer arithmetic at a common scale, so the decision does not depend on floating point.

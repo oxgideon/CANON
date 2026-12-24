@@ -1,7 +1,7 @@
 import { type Address, encodeAbiParameters, erc20Abi, getAddress, isAddressEqual, keccak256, parseAbi, zeroAddress } from "viem";
 import { z } from "zod";
 import { type Amount, amountFromUnits, ratio } from "../decimal.js";
-import type { HandlerResult } from "../envelope.js";
+import type { HandlerResult, Warning } from "../envelope.js";
 import { CanonError } from "../errors.js";
 import { type ChainConfig, type ChainContext, chainSource, optionalRead, rpc, takeSnapshot } from "./config.js";
 import { type TokenInfo, requireToken } from "./tokens.js";
@@ -242,6 +242,33 @@ const DEX_COVERAGE =
   "Uniswap v2 pairs, v3 pools at 4 standard fee tiers, and v4 pools at 4 standard keys without hooks. " +
   "Aero Slipstream and volatile pools. Ramses v3, volatile classic and DLMM pools. Stable-curve pools are not read.";
 
+/** Pools holding less than this share of the largest pair balance do not count. Many are abandoned, at any price. */
+const MIN_BALANCE_SHARE = 100n; // 1/100
+/** How far the counted pools may be apart. Two pools can differ by the sum of their fees with nothing to gain from it. */
+const MAX_SPREAD_BPS = 300n;
+
+/**
+ * One price to use for the pair, or null. Anyone can create a pool at any price and leave tokens in it, so a pool is
+ * believed only if every other pool of some size agrees with it. A stranger can take the reference away like this, but
+ * cannot move it further than the spread, unless they park a hundred times the balance of every honest pool.
+ */
+export function referencePrice(pools: Pool[]): { reference: { venue: string; pool: string; price: Amount; basis: "deepest_pair_balance" } | null; warnings: Warning[] } {
+  const none = (code: string, message: string) => ({ reference: null, warnings: [{ code, message, field: "reference" }] });
+  // Uniswap v4 pools share one vault, so their balances are unknown.
+  const held = pools.flatMap(({ venue, pool, price, reserves }) => (price && reserves ? [{ venue, pool, price, balance: BigInt(reserves.pair.units) }] : []));
+  held.sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : 0));
+  const [deepest] = held;
+  if (!deepest?.balance) return pools.length ? none("reference_unavailable", "No pool with a known balance has a price, so there is no reference") : { reference: null, warnings: [] };
+  const counted = held.filter((p) => p.balance * MIN_BALANCE_SHARE >= deepest.balance);
+  if (counted.length < 2) return none("reference_not_corroborated", "Only one pool of any size has a price, and nothing confirms it, so there is no reference");
+  const prices = counted.map((p) => BigInt(p.price.units));
+  const [low, high] = [prices.reduce((a, b) => (a < b ? a : b)), prices.reduce((a, b) => (a > b ? a : b))];
+  if (low === 0n || high * 10_000n > low * (10_000n + MAX_SPREAD_BPS))
+    return none("reference_pools_disagree", `The ${counted.length} pools of any size are more than ${MAX_SPREAD_BPS / 100n}% apart, so there is no reference`);
+  const { venue, pool, price } = deepest;
+  return { reference: { venue, pool, price, basis: "deepest_pair_balance" }, warnings: [] };
+}
+
 export async function readDex(chain: ChainContext, input: DexInput): Promise<HandlerResult> {
   const { config } = chain;
   const quoteAddress = getAddress(input.pair ?? config.usdg);
@@ -272,10 +299,7 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
     }),
   );
   const pools = venues.flatMap((v) => v.pools);
-  // Depth is only comparable where the pool's own balance of the pair token is known, and v4 cannot report that.
-  const deepest = pools
-    .filter((p) => p.price && p.reserves)
-    .sort((a, b) => (BigInt(b.reserves?.pair.units ?? 0) > BigInt(a.reserves?.pair.units ?? 0) ? 1 : -1))[0];
+  const { reference, warnings } = referencePrice(pools);
   return {
     request: { ...input, pair: quoteAddress },
     data: {
@@ -283,12 +307,12 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
       pair: quote,
       venues: venues.map(({ venue, status, pools: found }) => ({ venue, status, poolCount: found.length })),
       pools,
-      reference: deepest ? { venue: deepest.venue, pool: deepest.pool, price: deepest.price, basis: "deepest_pair_balance" } : null,
+      reference,
       coverage: DEX_COVERAGE,
       blockNumber: snapshot.blockNumber.toString(),
     },
     sources: [chainSource(snapshot, `${config.explorerUrl}/token/${input.token}`)],
-    checks: ["chain_id", "tokens_are_erc20", "pools_at_one_block"],
-    warnings: [],
+    checks: ["chain_id", "tokens_are_erc20", "pools_at_one_block", ...(reference ? ["reference_pools_agree"] : [])],
+    warnings,
   };
 }

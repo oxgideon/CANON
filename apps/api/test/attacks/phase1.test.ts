@@ -138,7 +138,7 @@ describe("H4: a payer must not be able to drain the gas wallet", () => {
 });
 
 describe("H5: a pool anyone can create must not set the signed reference price", () => {
-  openFinding("a pool at 100 times the price, with dust to trade and the largest balance", /reference price is 25600/, async () => {
+  it("a pool at 100 times the price, with dust to trade and the largest balance", async () => {
     const chain = await startChain(); // Its own, because this moves the clock.
     const market = await deployMarket(chain);
     await chain.test.mine({ blocks: 50 });
@@ -151,8 +151,8 @@ describe("H5: a pool anyone can create must not set the signed reference price",
       await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [evil, 701_000_000n]);
       const { body } = await send(api, {}, `/v1/dex/liquidity?token=${market.stock}`);
       expect(body.data.pools.map((p: any) => p.pool)).toContain(evil);
-      const price = Number(body.data.reference?.price.decimal ?? 256);
-      if (Math.abs(price - 256) > 1) throw new Error(`the signed reference price is ${Math.round(price)}`);
+      expect(body.data.reference).toBeNull();
+      expect(body.validation).toMatchObject({ status: "passed_with_warnings", warnings: [{ code: "reference_pools_disagree", field: "reference" }] });
     } finally {
       await api.close();
       chain.stop();

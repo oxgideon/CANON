@@ -18,7 +18,8 @@ const ensure = (condition: unknown, message: string) => {
 
 // Borrow test funds, in the copy only, from whichever Uniswap pool holds the most USDG against AAPL.
 const { data } = await readDex(createChain(settings), { token: DEFAULT_EQUITIES.AAPL!.token, venue: "uniswap-v3" });
-const holder = (data.reference as { pool: Address } | null)?.pool;
+const pools = data.pools as { pool: Address; reserves: { pair: { units: string } } }[];
+const holder = pools.sort((a, b) => Number(b.reserves.pair.units) - Number(a.reserves.pair.units))[0]?.pool;
 if (!holder) throw new Error("Found no pool to borrow test USDG from");
 
 const chain = await startChain(settings.rpcUrl);

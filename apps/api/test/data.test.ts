@@ -64,6 +64,7 @@ describe("dex", () => {
     expect(body.data.venues).toEqual([{ venue: "uniswap-v2", status: "ok", poolCount: 1 }, { venue: "uniswap-v3", status: "ok", poolCount: 2 }, { venue: "uniswap-v4", status: "no_pool", poolCount: 0 }, { venue: "aero", status: "ok", poolCount: 2 }, { venue: "ramses", status: "ok", poolCount: 5 }]);
     expect(empty).toMatchObject({ venue: "uniswap-v3", feePips: 10_000, activeLiquidity: "0", price: null });
     expect(body.data.reference.venue).toBe("uniswap-v3");
+    expect(body.validation).toMatchObject({ status: "passed", checks: expect.arrayContaining(["reference_pools_agree"]) });
   });
   it("prices Aero Slipstream and volatile pools", async () => {
     const { body } = await get(`/v1/dex/liquidity?token=${stock}&venue=aero`);

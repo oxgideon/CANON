@@ -10,7 +10,6 @@ import { eq } from "drizzle-orm";
 import { type Address, type Hex, encodeFunctionData, erc20Abi, parseAbi, parseSignature } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PaymentRow, Store } from "../src/db/store.js";
-import { recordRefund } from "../src/refunds.js";
 import { startFacilitator } from "./facilitator.js";
 import { type Api, type Chain, USDG, accounts, key, signPayment, startApi, startChain } from "./harness.js";
 
@@ -409,9 +408,7 @@ describe("retention and refunds", () => {
     expect((await send(p)).status).toBe(410);
     expect(await vault()).toBe(before + PRICE);
   });
-  it("turns an uncollected payment into a refund that a person sends and that is recorded once", async () => {
-    const chainContext = api.service.chain;
-    const record = (id: string, hash: Hex) => recordRefund(api.store, chainContext, 1, id, hash);
+  it("turns an uncollected payment into a refund that is due, and sends none", async () => {
     const pay = async () => {
       const p = await unanswered(await authorize());
       await batch(genuine(p));
@@ -423,9 +420,6 @@ describe("retention and refunds", () => {
     await finalize();
     await api.service.maintain();
     const held = async () => (await chain.read("MockUSDG", "MockUSDG", USDG, "balanceOf", [payer.address])) as bigint;
-    await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [stranger.address, 100_000n]);
-    const refund = (value: bigint, to = payer.address) => chain.send("MockUSDG", "MockUSDG", USDG, "transfer", [to, value], stranger);
-    await expect(record(a.id, (await refund(PRICE)).transactionHash)).rejects.toThrow(/Close it before/);
 
     // Thirty days pass for one of them. The operator closes the other early.
     const funds = await held();
@@ -440,13 +434,5 @@ describe("retention and refunds", () => {
     // No code path sends one.
     await api.service.maintain();
     expect(await held()).toBe(funds);
-
-    await expect(record(a.id, (await refund(PRICE - 1n)).transactionHash)).rejects.toThrow(/no unrecorded transfer/);
-    await expect(record(a.id, (await refund(PRICE, chain.vault as Address)).transactionHash)).rejects.toThrow(/no unrecorded transfer/);
-    const { transactionHash } = await refund(PRICE);
-    expect(await record(a.id, transactionHash)).toMatchObject({ status: "refunded", refundTransactionHash: transactionHash });
-    await expect(record(a.id, transactionHash)).rejects.toThrow(/No refund is due/);
-    await expect(record(b.id, transactionHash)).rejects.toThrow(/no unrecorded transfer/);
-    expect(await send(a.p)).toMatchObject({ status: 410, body: { error: { message: expect.stringContaining(transactionHash) } } });
   });
 });

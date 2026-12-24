@@ -238,3 +238,31 @@ contract MockWallet {
         return this.isValidSignature.selector;
     }
 }
+
+/// The parts of a multisig wallet that CANON's refund tool relies on. Signatures are 65 bytes each, in the order of their owners' addresses.
+contract MockMultisig {
+    address[] private _owners;
+    uint256 public getThreshold;
+
+    constructor(address[] memory owners, uint256 threshold) {
+        (_owners, getThreshold) = (owners, threshold);
+    }
+
+    function getOwners() external view returns (address[] memory) {
+        return _owners;
+    }
+
+    function isValidSignature(bytes32 digest, bytes calldata signatures) external view returns (bytes4) {
+        address last;
+        uint256 count = signatures.length / 65;
+        for (uint256 i = 0; i < count; i++) {
+            bytes calldata one = signatures[i * 65:(i + 1) * 65];
+            address signer = ecrecover(digest, uint8(one[64]), bytes32(one[0:32]), bytes32(one[32:64]));
+            bool known;
+            for (uint256 j = 0; j < _owners.length; j++) known = known || _owners[j] == signer;
+            if (!known || signer <= last) return 0xffffffff;
+            last = signer;
+        }
+        return count >= getThreshold ? this.isValidSignature.selector : bytes4(0xffffffff);
+    }
+}

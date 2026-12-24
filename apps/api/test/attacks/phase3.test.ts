@@ -4,10 +4,9 @@ import { eq, sql } from "drizzle-orm";
 import { type Hex, zeroHash } from "viem";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
-import { recordRefund } from "../../src/refunds.js";
 import { startFacilitator } from "../facilitator.js";
 import { type Chain, POSTGRES, USDG, accounts, artifact, key, startApi, startChain } from "../harness.js";
-import { PRICE, authorize, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
+import { authorize, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
 import { openFinding } from "./finding.js";
 import { FORGED_FILING, document } from "./inputs.js";
 
@@ -124,26 +123,6 @@ it("L2: payments that cannot be resolved must not hold up the others", async () 
     await api.close();
   }
 }, 60_000);
-
-openFinding("L3: an unrelated transfer must not be recorded as the refund", /accepted a stranger/, async () => {
-  const api = await startApi(paid);
-  try {
-    const p = await authorize(api);
-    vi.spyOn(api.store, "saveCandidate").mockRejectedValueOnce(new Error("signer lost"));
-    await send(api, p.headers);
-    const { id } = (await api.store.findPayment({ authorizationKey: p.key }))!;
-    await chain.test.mine({ blocks: 3 });
-    await api.service.payments?.reconcile();
-    await api.store.giveUp(id, "signer lost");
-    await api.service.maintain();
-    await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [accounts.stranger.address, PRICE]);
-    const { transactionHash } = await chain.send("MockUSDG", "MockUSDG", USDG, "transfer", [accounts.payer.address, PRICE], accounts.stranger);
-    const outcome = await recordRefund(api.store, api.service.chain, 1, id, transactionHash).then((row) => row.status, () => "refused");
-    if (outcome === "refunded") throw new Error("accepted a stranger's payment to the payer as the refund");
-  } finally {
-    await api.close();
-  }
-});
 
 if (POSTGRES) it.skip("L5: customer data in logs (fails the write with an SQLite trigger)");
 else

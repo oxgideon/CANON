@@ -72,6 +72,8 @@ const schema = z.object({
 
   WITNESS_DATABASE_URL: optional(z.string().regex(/^postgres(ql)?:\/\//, "must start with postgres://")),
 
+  REFUND_WALLET_ADDRESS: optional(address),
+
   X402_ENFORCE: withDefault(flag, "false"),
   X402_PAY_TO: optional(address),
   X402_FACILITATOR_URL: optional(httpUrl),

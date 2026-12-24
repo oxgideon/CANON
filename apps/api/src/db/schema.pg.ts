@@ -119,3 +119,18 @@ export const candidates = pgTable("candidates", {
   expiresAt: integer("expires_at").notNull(),
   createdAt: integer("created_at").notNull(),
 }, (t) => [index("candidates_payment_idx").on(t.paymentId)]);
+
+export const refunds = pgTable("refunds", {
+  paymentId: text("payment_id").primaryKey().references(() => payments.id),
+  status: text("status", { enum: ["approved", "signed", "sent", "refunded", "investigate"] }).notNull(),
+  wallet: text("wallet").notNull(),
+  nonce: text("nonce").notNull().unique(),
+  requestedBy: text("requested_by").notNull(),
+  approvedBy: text("approved_by").notNull(),
+  validBefore: integer("valid_before").notNull(),
+  signature: text("signature"),
+  reportedHash: text("reported_hash"),
+  note: text("note"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});

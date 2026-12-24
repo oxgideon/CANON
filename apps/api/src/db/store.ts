@@ -20,6 +20,7 @@ export type PaymentRow = Schema["payments"]["$inferSelect"];
 export type CallRow = Schema["calls"]["$inferSelect"];
 export type WitnessEntry = Omit<Schema["witnessLog"]["$inferSelect"], "id" | "generation">;
 export type CandidateRow = Schema["candidates"]["$inferSelect"];
+export type RefundRow = Schema["refunds"]["$inferSelect"];
 export type GasRow = Schema["gasTransactions"]["$inferSelect"];
 export type CheckpointRow = Schema["checkpoints"]["$inferSelect"];
 export interface Receipt {
@@ -460,13 +461,44 @@ export class Store {
     return this.#current(id, await this.#move(this.db, id, OPEN, { status: "refund_due", payload: null, failureReason: reason as never }));
   }
 
-  async recordRefund(id: string, refund: { refundTransactionHash: string; refundLogIndex: number }): Promise<PaymentRow | null> {
-    return this.#move(this.db, id, ["refund_due"], { ...refund, status: "refunded" });
+  async findRefund(paymentId: string): Promise<RefundRow | null> {
+    const { refunds } = this.t;
+    return (await this.db.select().from(refunds).where(eq(refunds.paymentId, paymentId)))[0] ?? null;
   }
 
-  async refundTransferUsed(transactionHash: string, logIndex: number): Promise<boolean> {
+  async openRefunds(): Promise<RefundRow[]> {
+    const { refunds } = this.t;
+    return this.db.select().from(refunds).where(inArray(refunds.status, ["signed", "sent"])).orderBy(asc(refunds.createdAt));
+  }
+
+  /** Null if the payment has a refund already. */
+  async startRefund(row: Pick<RefundRow, "paymentId" | "wallet" | "nonce" | "requestedBy" | "approvedBy" | "validBefore">): Promise<RefundRow | null> {
+    const now = Date.now();
+    return (await this.db.insert(this.t.refunds).values({ ...row, status: "approved", createdAt: now, updatedAt: now }).onConflictDoNothing().returning())[0] ?? null;
+  }
+
+  /** Null if the refund is no longer in the state that the caller looked at. */
+  async moveRefund(seen: RefundRow, change: Partial<Omit<RefundRow, "paymentId" | "nonce">>): Promise<RefundRow | null> {
+    const { refunds } = this.t;
+    const [row] = await this.db.update(refunds).set({ ...change, updatedAt: Math.max(Date.now(), seen.updatedAt + 1) })
+      .where(and(eq(refunds.paymentId, seen.paymentId), eq(refunds.status, seen.status), eq(refunds.updatedAt, seen.updatedAt))).returning();
+    return row ?? null;
+  }
+
+  /** A finalized block shows the refund. */
+  async finishRefund(seen: RefundRow, at: { refundTransactionHash: string; refundLogIndex: number }): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const { refunds } = this.t;
+      await tx.update(refunds).set({ status: "refunded", updatedAt: Date.now() }).where(and(eq(refunds.paymentId, seen.paymentId), ne(refunds.status, "refunded")));
+      await this.#move(tx, seen.paymentId, ["refund_due"], { ...at, status: "refunded" });
+    });
+  }
+
+  /** Which of these transfers to CANON belong to a payment on record. */
+  async knownTransfers(transactionHashes: string[]): Promise<Set<string>> {
     const { payments } = this.t;
-    return (await this.db.select({ id: payments.id }).from(payments).where(and(eq(payments.refundTransactionHash, transactionHash), eq(payments.refundLogIndex, logIndex)))).length > 0;
+    const rows = transactionHashes.length ? await this.db.select({ hash: payments.transactionHash, index: payments.transferLogIndex }).from(payments).where(inArray(payments.transactionHash, transactionHashes)) : [];
+    return new Set(rows.map(({ hash, index }) => `${hash}:${index}`));
   }
 
   async stats() {

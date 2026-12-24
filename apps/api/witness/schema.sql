@@ -264,15 +264,17 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 $$;
 
 -- `confirm`: nothing was lost up to this entry. `release`: one payment was investigated, and may be decided as usual.
-CREATE FUNCTION canon_witness.request(p_action text, p_target text, p_seq bigint, p_head text) RETURNS bigint
+-- `refund`: one payment that was decided for a refund may be paid back.
+CREATE FUNCTION canon_witness.request(p_action text, p_target text, p_seq bigint, p_head text, p_note text DEFAULT '') RETURNS bigint
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE n bigint;
 BEGIN
   PERFORM canon_witness._lock();
-  IF p_action NOT IN ('confirm', 'release') THEN RAISE EXCEPTION 'unknown action %', p_action; END IF;
+  IF p_action NOT IN ('confirm', 'release', 'refund') THEN RAISE EXCEPTION 'unknown action %', p_action; END IF;
   IF NOT EXISTS (SELECT 1 FROM canon_witness.history h WHERE h.seq = p_seq AND h.head = p_head) AND p_seq <> 0 THEN RAISE EXCEPTION 'the witness does not have this history' USING ERRCODE = 'CW004'; END IF;
   IF p_action = 'release' AND NOT EXISTS (SELECT 1 FROM canon_witness.payments WHERE key = p_target AND held IS NOT NULL AND decision IS NULL) THEN RAISE EXCEPTION 'this payment is not held'; END IF;
-  INSERT INTO canon_witness.approvals (action, target, detail, requested_by) VALUES (p_action, p_target, p_seq || ' ' || p_head || ' ' || canon_witness._server(), session_user) RETURNING id INTO n;
+  IF p_action = 'refund' AND NOT EXISTS (SELECT 1 FROM canon_witness.payments WHERE key = p_target AND decision = 'refund') THEN RAISE EXCEPTION 'no refund was decided for this payment'; END IF;
+  INSERT INTO canon_witness.approvals (action, target, detail, requested_by) VALUES (p_action, p_target, p_seq || ' ' || p_head || ' ' || canon_witness._server() || ' ' || p_note, session_user) RETURNING id INTO n;
   RETURN n;
 END $$;
 
@@ -295,13 +297,21 @@ BEGIN
     -- Only what was held when the request was made: the API may have started again since.
     UPDATE canon_witness.payments p SET held = NULL WHERE p.held = 'cold start' AND p.decision IS NULL
       AND NOT EXISTS (SELECT 1 FROM canon_witness.history h WHERE h.kind = 'open' AND h.seq > split_part(a.detail, ' ', 1)::bigint);
-  ELSE
+    GET DIAGNOSTICS n = ROW_COUNT;
+  ELSIF a.action = 'release' THEN
     UPDATE canon_witness.payments p SET held = NULL WHERE p.key = a.target AND p.decision IS NULL;
+    GET DIAGNOSTICS n = ROW_COUNT;
   END IF;
-  GET DIAGNOSTICS n = ROW_COUNT;
-  PERFORM canon_witness._append(a.action, a.target, a.requested_by || ' ' || n, session_user);
-  RETURN a.action || ': ' || n || ' payments are no longer held';
+  PERFORM canon_witness._append(a.action, a.target, a.requested_by || ' ' || n || ' ' || split_part(a.detail, ' ', 4), session_user);
+  RETURN CASE a.action WHEN 'refund' THEN 'refund approved for ' || a.target ELSE a.action || ': ' || n || ' payments are no longer held' END;
 END $$;
+
+-- Who agreed to the refund of a payment, and from which wallet. The first agreement stands: the refund's nonce protects
+-- against paying twice from one wallet, and not from two.
+CREATE FUNCTION canon_witness.refund_approval(p_key text) RETURNS TABLE (requested_by text, approved_by text, wallet text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+  SELECT a.requested_by, a.approved_by, split_part(a.detail, ' ', 4) FROM canon_witness.approvals a WHERE a.action = 'refund' AND a.target = p_key AND a.approved_by IS NOT NULL ORDER BY a.id LIMIT 1
+$$;
 
 -- Records may have been lost. Everything undecided is held for good, what the primary database still knows is put back,
 -- and no authorization that could have been seen before is accepted again: each lasts at most 900 seconds, and the
@@ -338,4 +348,4 @@ REVOKE ALL ON ALL TABLES IN SCHEMA canon_witness FROM PUBLIC;
 REVOKE ALL ON ALL FUNCTIONS IN SCHEMA canon_witness FROM PUBLIC;
 GRANT USAGE ON SCHEMA canon_witness TO canon_witness_api, canon_witness_operator;
 GRANT EXECUTE ON FUNCTION canon_witness.open, canon_witness.beat, canon_witness.leave, canon_witness.fence, canon_witness.register, canon_witness.decide, canon_witness.correct, canon_witness.entries TO canon_witness_api;
-GRANT EXECUTE ON FUNCTION canon_witness.status, canon_witness.entries, canon_witness.payment, canon_witness.held_payments, canon_witness.pending_approvals, canon_witness.request, canon_witness.approve, canon_witness.quarantine TO canon_witness_operator;
+GRANT EXECUTE ON FUNCTION canon_witness.status, canon_witness.entries, canon_witness.payment, canon_witness.held_payments, canon_witness.pending_approvals, canon_witness.request, canon_witness.approve, canon_witness.refund_approval, canon_witness.quarantine TO canon_witness_operator;

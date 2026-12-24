@@ -242,22 +242,32 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     expect(chosen.sort()).toEqual([waiting, still].sort());
     await store.close();
   });
-  it("records a refund once, and only after delivery was ruled out", async () => {
+  it("keeps one refund for each payment, and lets only the chain end it", async () => {
     const store = await open();
     const [a, b] = [await settled(store, "1"), await settled(store, "2")];
-    const refund = { refundTransactionHash: "0xr", refundLogIndex: 4 };
     expect(await store.giveUp(a, "x")).toBeNull();
     for (const id of [a, b]) await store.finalizePayment(id, transfer(id));
-    expect(await store.recordRefund(a, refund)).toBeNull();
     expect(await store.giveUp(a, "x")).toMatchObject({ status: "settled" });
     expect((await store.overduePayments(10)).map((p) => p.id)).toEqual([a]);
     expect(await store.markRefundDue(a)).toMatchObject({ status: "refund_due", payload: null, failureReason: "x" });
     expect(await store.giveUp(a, "x")).toBeNull();
     await store.markRefundDue(b);
-    expect(await store.recordRefund(a, refund)).toMatchObject({ status: "refunded" });
-    expect(await store.recordRefund(a, { ...refund, refundLogIndex: 5 })).toBeNull();
-    expect(await store.refundTransferUsed("0xr", 4)).toBe(true);
-    await expect(store.recordRefund(b, refund)).rejects.toThrow();
+    const start = (paymentId: string, nonce: string) => store.startRefund({ paymentId, wallet: "0xw", nonce, requestedBy: "alice", approvedBy: "bob", validBefore: 1 });
+    const row = (await start(a, "n1"))!;
+    expect(row).toMatchObject({ status: "approved" });
+    expect(await start(a, "n2")).toBeNull();
+    expect(await start(b, "n1")).toBeNull();
+    // Two people working on it at once: one of them is told to look again.
+    const moves = await Promise.all([store.moveRefund(row, { status: "signed", signature: "0x1" }), store.moveRefund(row, { status: "signed", signature: "0x2" })]);
+    expect(moves.filter(Boolean)).toHaveLength(1);
+    expect((await store.openRefunds()).map((r) => r.paymentId)).toEqual([a]);
+    const at = { refundTransactionHash: "0xr", refundLogIndex: 4 };
+    await store.finishRefund(row, at);
+    expect(await store.findPayment({ id: a })).toMatchObject({ status: "refunded", ...at });
+    expect(await store.findRefund(a)).toMatchObject({ status: "refunded" });
+    // One transfer cannot stand for two refunds.
+    await expect(store.finishRefund((await start(b, "n3"))!, at)).rejects.toThrow();
+    expect(await store.findPayment({ id: b })).toMatchObject({ status: "refund_due" });
     await store.close();
   });
   it("pages receipts and assigns each call to one checkpoint", async () => {

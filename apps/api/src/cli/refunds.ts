@@ -1,42 +1,78 @@
 /**
- * Lists paid calls that were never signed, and records refunds that the operator has sent. It never sends money.
+ * Refunds for payments that will never get a response. See Refunds in docs/DEPLOYMENT.md. It holds no key and never
+ * sends anything: the refund wallet's owners sign, and anyone can submit what they signed.
  *
- *   refunds                      list them, with the evidence for each
- *   refunds close <payment id>   give up on a response, so it can no longer be delivered, and mark a refund as due
- *   refunds record <payment id> <transaction hash>   check a refund on the chain and record it
+ *   refunds                          list paid calls that were never answered
+ *   refunds close <payment id>       give up on a response, so that a refund can be decided
+ *   refunds request <payment id>     ask for a refund. Another person approves it with `witness approve`
+ *   refunds prepare <payment id>     print what the multisig has to sign
+ *   refunds sign <payment id> <signature>   check and save the multisig's signature, and print what to submit
+ *   refunds sent <payment id> <transaction hash>   note where it was submitted. This proves nothing
+ *   refunds check [payment id]       see what the finalized chain says about one refund, or all open ones
+ *   refunds reconcile <pay-to address> <first block>   list transfers to CANON that no payment on record explains
  */
 import { amountFromUnits, createChain, useEnvironmentProxy } from "@canon/core";
-import type { Hex } from "viem";
+import pg from "pg";
+import { type Hex, getAddress, isAddress, isHex } from "viem";
 import { loadConfig } from "../config.js";
 import { openStore } from "../db/store.js";
-import { recordRefund } from "../refunds.js";
+import { Refunds } from "../refunds.js";
 
-const { env, chain } = loadConfig({ ...process.env, X402_ENFORCE: "false" });
+const config = loadConfig({ ...process.env, X402_ENFORCE: "false", WITNESS_DATABASE_URL: undefined });
+const { env } = config;
 if (env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
+const [command = "list", id = "", value = ""] = process.argv.slice(2).filter((arg) => arg !== "--");
+const print = (data: unknown) => console.log(JSON.stringify(data, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
+const isHash = (hash: string): hash is Hex => /^0x[0-9a-fA-F]{64}$/.test(hash);
+
 const store = await openStore(env.DATABASE_URL);
-const [command = "list", id = "", hash = ""] = process.argv.slice(2).filter((arg) => arg !== "--");
+let witness: pg.Client | null = null;
+/** Connects only for the commands that need it. */
+const query = async <T,>(text: string, values: unknown[] = []): Promise<T[]> => {
+  if (!witness) {
+    if (!process.env.WITNESS_OPERATOR_URL) throw new Error("Set WITNESS_OPERATOR_URL to your own login to the witness");
+    witness = new pg.Client({ connectionString: process.env.WITNESS_OPERATOR_URL, connectionTimeoutMillis: 10_000 });
+    await witness.connect();
+  }
+  return (await witness.query(text, values)).rows as T[];
+};
+// The stand-in for USDG on a local test chain has other code. Outside one, refunds are refused before this is looked at.
+const refunds = new Refunds(config, createChain(config.chain), store, query, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
 try {
   if (command === "list") {
     const rows = await store.unsignedPayments();
     if (!rows.length) console.log("Every settled payment was signed.");
-    for (const p of rows)
-      console.log(JSON.stringify({
+    for (const p of rows) {
+      const refund = await store.findRefund(p.id);
+      print({
         id: p.id, status: p.status, final: p.finalizedAt !== null, reason: p.failureReason, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
-        transactionHash: p.transactionHash, transferLogIndex: p.transferLogIndex, blockNumber: p.blockNumber, authorizationNonce: p.authorizationNonce,
+        transactionHash: p.transactionHash, transferLogIndex: p.transferLogIndex, blockNumber: p.blockNumber, authorizationNonce: p.authorizationNonce, witnessKey: p.authorizationKey,
         endpoint: p.endpoint, payloadHash: p.payloadHash, paidAt: new Date(p.createdAt).toISOString(), keptUntil: p.retainUntil && new Date(p.retainUntil).toISOString(),
+        refund: refund && { status: refund.status, wallet: refund.wallet, nonce: refund.nonce, requestedBy: refund.requestedBy, approvedBy: refund.approvedBy, validBefore: refund.validBefore, reportedHash: refund.reportedHash, note: refund.note },
         refundTransactionHash: p.refundTransactionHash,
-      }, null, 2));
+      });
+    }
   } else if (command === "close") {
     const row = await store.giveUp(id, "closed by the operator");
     if (!row) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
-    console.log(`Payment ${row.id} is given up. The running API decides this within a minute, unless the response was signed first. Once the list shows refund_due, send ${amountFromUnits(BigInt(row.amountUnits), 6).decimal} USDG to ${row.payer}, then record the transaction.`);
-  } else if (command === "record" && /^0x[0-9a-fA-F]{64}$/.test(hash)) {
-    const row = await recordRefund(store, createChain(chain), env.X402_CONFIRMATIONS, id, hash as Hex);
-    console.log(`Recorded the refund of payment ${row.id} in ${row.refundTransactionHash}`);
-  } else throw new Error("Usage: refunds [list | close <payment id> | record <payment id> <transaction hash>]");
+    console.log(`Payment ${row.id} is given up. The running API decides this within a minute, unless the response was signed first. Once the list shows refund_due, request the refund.`);
+  } else if (command === "request") console.log(`Another person now has to look at the payment and run: witness approve ${await refunds.request(id)}`);
+  else if (command === "prepare") print((await refunds.prepare(id)).typed);
+  else if (command === "sign" && isHex(value)) print({ to: config.chain.usdg, value: "0", data: await refunds.sign(id, value) });
+  else if (command === "sent" && isHash(value)) {
+    await refunds.sent(id, value);
+    console.log("Noted. Run `refunds check` once the block is final.");
+  } else if (command === "check") {
+    for (const paymentId of id ? [id] : (await store.openRefunds()).map((r) => r.paymentId)) {
+      const { status, note, validBefore } = await refunds.check(paymentId);
+      print({ id: paymentId, status, note, ...(["signed", "sent"].includes(status) && { validBefore: new Date(validBefore * 1000).toISOString(), advice: "not seen in a finalized block yet. Submitting the same bytes again is safe" }) });
+    }
+  } else if (command === "reconcile" && isAddress(id) && /^\d+$/.test(value)) print(await refunds.unexplained(getAddress(id), BigInt(value)));
+  else throw new Error("Usage: refunds [list | close <id> | request <id> | prepare <id> | sign <id> <signature> | sent <id> <transaction hash> | check [id] | reconcile <address> <first block>]");
 } catch (error) {
   console.error((error as Error).message);
   process.exitCode = 1;
 } finally {
   await store.close();
+  await (witness as pg.Client | null)?.end();
 }

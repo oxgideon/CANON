@@ -168,3 +168,24 @@ export const candidates = sqliteTable("candidates", {
   expiresAt: integer("expires_at").notNull(),
   createdAt: integer("created_at").notNull(),
 }, (t) => [index("candidates_payment_idx").on(t.paymentId)]);
+
+/**
+ * The refund of a payment, once two people have agreed to it. One row for each payment, and one authorization nonce for
+ * ever, so that USDG itself refuses a second one. Only finalized events of USDG end it.
+ */
+export const refunds = sqliteTable("refunds", {
+  paymentId: text("payment_id").primaryKey().references(() => payments.id),
+  status: text("status", { enum: ["approved", "signed", "sent", "refunded", "investigate"] }).notNull(),
+  /** The multisig that pays. */
+  wallet: text("wallet").notNull(),
+  nonce: text("nonce").notNull().unique(),
+  requestedBy: text("requested_by").notNull(),
+  approvedBy: text("approved_by").notNull(),
+  validBefore: integer("valid_before").notNull(),
+  signature: text("signature"),
+  /** What an operator says it was sent in. A hint, and never proof. */
+  reportedHash: text("reported_hash"),
+  note: text("note"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});

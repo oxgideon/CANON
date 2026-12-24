@@ -1,9 +1,10 @@
+import { type AddressInfo, connect, createServer } from "node:net";
 import { merkleRoot, randomNonce } from "@canon/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leafOf } from "../../src/checkpoints.js";
 import { type Receipt, openStore } from "../../src/db/store.js";
 import { type Chain, POSTGRES, accounts, onPostgres, postgresFor, startChain } from "../harness.js";
-import { WALLET } from "./client.js";
+import { WALLET, sleep } from "./client.js";
 import { openFinding } from "./finding.js";
 import { boot } from "./process.js";
 
@@ -19,7 +20,7 @@ describe.skipIf(!POSTGRES)("on a real Postgres server", () => {
   const killConnections = (name: string, state = "") =>
     onPostgres((client) => client.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 ${state}`, [name]));
 
-  openFinding("H3: a database restart must not kill the API", /dead/, async () => {
+  it("H3: a database restart must not kill the API", async () => {
     const database = await postgresFor(":memory:");
     const api = await boot({ RPC_URL: chain.rpcUrl, DATABASE_URL: database.url }, 1024);
     try {
@@ -30,6 +31,43 @@ describe.skipIf(!POSTGRES)("on a real Postgres server", () => {
     } finally {
       api.kill();
     }
+  });
+
+  it("H3: a connection lost in the middle of a transaction must not kill the API either", async () => {
+    const { url, name } = await postgresFor(":memory:");
+    const store = await openStore(url);
+    const broken = store.db.transaction(async (tx) => {
+      await tx.select().from(store.t.checkpoints);
+      await killConnections(name);
+      await sleep(200);
+      await tx.select().from(store.t.checkpoints);
+    });
+    await expect(broken).rejects.toThrow();
+    await store.ping();
+    await store.close();
+  });
+  it("H3: a database that stops answering makes requests fail, not hang", async () => {
+    const { url } = await postgresFor(":memory:");
+    const [server, target] = [new URL(url), new URL(url)];
+    let frozen = false;
+    const proxy = createServer((socket) => {
+      const upstream = connect(Number(server.port), server.hostname);
+      socket.on("data", (data) => frozen || upstream.write(data)).on("error", () => {}).on("close", () => upstream.destroy());
+      upstream.on("data", (data) => frozen || socket.write(data)).on("error", () => {}).on("close", () => socket.destroy());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    target.port = String((proxy.address() as AddressInfo).port);
+    target.hostname = "127.0.0.1";
+    const store = await openStore(target.href, { timeoutMs: 500 });
+    await store.ping();
+    frozen = true;
+    const started = Date.now();
+    await expect(store.ping()).rejects.toThrow();
+    expect(Date.now() - started).toBeLessThan(2000);
+    frozen = false;
+    await store.ping();
+    await store.close();
+    proxy.close();
   });
 
   openFinding("L4: two processes must not put the same receipts in two checkpoints", /cannot be reproduced/, async () => {

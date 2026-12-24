@@ -71,14 +71,31 @@ function queued(client: Client): Client {
   });
 }
 
-export async function openStore(url: string): Promise<Store> {
+export interface StoreOptions {
+  /** Told about connections that the database or the network dropped. They are replaced when next needed. */
+  onConnectionLost?: (error: Error) => void;
+  /** After this long without an answer, a query fails and its connection is given up. */
+  timeoutMs?: number;
+}
+
+export async function openStore(url: string, { onConnectionLost = () => {}, timeoutMs = 10_000 }: StoreOptions = {}): Promise<Store> {
   if (url.startsWith("postgres")) {
     const { default: pg } = await import("pg");
     const { drizzle } = await import("drizzle-orm/node-postgres");
     const { migrate } = await import("drizzle-orm/node-postgres/migrator");
-    const pool = new pg.Pool({ connectionString: url, max: 10 });
+    // A migration may rightly take longer than a query.
+    const migrator = new pg.Client({ connectionString: url, connectionTimeoutMillis: timeoutMs });
+    migrator.on("error", onConnectionLost);
+    await migrator.connect();
+    await migrate(drizzle(migrator), { migrationsFolder: folder("pg") }).finally(() => migrator.end());
+    const pool = new pg.Pool({
+      connectionString: url, max: 10, keepAlive: true, connectionTimeoutMillis: timeoutMs, query_timeout: timeoutMs, idle_in_transaction_session_timeout: timeoutMs,
+    });
+    // Node ends the process on an "error" event that nobody handles. An idle connection reports to the pool, and one
+    // that is in use, for example between the queries of a transaction, only to itself.
+    pool.on("error", onConnectionLost);
+    pool.on("connect", (client) => client.on("error", () => {}));
     const db = drizzle(pool, { schema: pgSchema });
-    await migrate(db, { migrationsFolder: folder("pg") });
     return new Store(db as unknown as Database, pgSchema as unknown as Schema, () => pool.end());
   }
   const { createClient } = await import("@libsql/client");

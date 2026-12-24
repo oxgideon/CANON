@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
 import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
@@ -15,6 +17,11 @@ describe("configuration", () => {
     const config = loadConfig({ PORT: "", X402_PAY_TO: "" });
     expect(config.env).toMatchObject({ PORT: 4000, X402_ENFORCE: false, CHAIN_ID: 4663 });
     expect(config.prices["stock.quote"]).toBe(5000n);
+  });
+  it("documents every setting in .env.example, and the example loads", () => {
+    const example = parseEnv(readFileSync(new URL("../../../.env.example", import.meta.url), "utf8"));
+    const config = loadConfig(example as Record<string, string>);
+    for (const name of Object.keys(loadConfig({ ...example, ...Object.fromEntries(Object.keys(config.env).map((k) => [k, ""])) }).env)) expect(example, name).toHaveProperty(name);
   });
   it.each([
     [{ X402_ENFORCE: "true" }, /X402_PAY_TO/],

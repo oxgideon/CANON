@@ -12,6 +12,7 @@
     "typecheck": "pnpm --filter @canon/core build && pnpm -r typecheck",
     "test": "pnpm --filter @canon/core build && pnpm --filter @canon/contracts build && pnpm -r test",
     "test:contracts": "pnpm --filter @canon/contracts test",
+    "stack:local": "pnpm --filter @canon/core build && pnpm --filter @canon/contracts build && pnpm --filter @canon/api stack:local",
     "check:live": "pnpm --filter @canon/api check:live",
     "demo": "pnpm --filter @canon/demo-agents demo"
   },

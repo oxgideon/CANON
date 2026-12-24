@@ -1,1 +1,60 @@
 # CANON
+
+CANON is a data oracle for Robinhood Chain agents. It turns web documents, stock quotes and onchain state into typed JSON, signs every response, and can charge for each call in USDG over x402. The same operations are available over REST and MCP.
+
+## Quick start
+
+Requires Node 22.21 or later and pnpm 10. The Solidity toolchain installs from npm with everything else.
+
+```bash
+pnpm install
+cp .env.example .env
+pnpm dev            # API on :4000, dashboard on :3000
+```
+
+With an empty `.env`, the API reads Robinhood Chain mainnet, charges nothing, and signs with a temporary key.
+
+To try payments, staking and checkpoints without real funds, run a throwaway local chain. It uses the real contracts with test prices:
+
+```bash
+pnpm stack:local    # API on :4000, and prints the command to run the demo agents
+```
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `packages/core` | Envelope format, signing and verification, document normalizers, chain readers, quote adapters |
+| `apps/api` | Fastify REST API, MCP server at `/mcp`, x402 payments, receipts, checkpoints |
+| `apps/web` | Next.js dashboard, sandbox and documentation |
+| `packages/contracts` | `CanonRegistry`, `CanonFeeVault`, `CanonStaking`, tests and deployment script |
+| `packages/demo-agents` | Market sentinel (MCP) and treasury auditor (REST) |
+
+Brand files are in `apps/web/public/brand`.
+
+## Verify a response
+
+```ts
+import { verifyCanonicalEnvelope } from "@canon/core/verify";
+
+const check = await verifyCanonicalEnvelope(envelope, TRUSTED_SIGNER, { expectedChainId: 4663 });
+if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
+```
+
+`TRUSTED_SIGNER` must come from your own configuration or from `CanonRegistry.isSigner`, never from the response.
+
+## Commands
+
+| Command | Does |
+| --- | --- |
+| `pnpm typecheck`, `pnpm build`, `pnpm test` | Checks, builds and tests every package |
+| `pnpm test:contracts` | Foundry tests only |
+| `pnpm check:live` | Checks each external assumption against the configured network. Read-only |
+| `pnpm demo` | Runs both agents against `CANON_API_URL` |
+| `pnpm --filter @canon/api checkpoint` | Commits waiting receipts to the registry. Sends a transaction |
+
+## More
+
+- [Architecture](docs/ARCHITECTURE.md): envelope, payment flow, trust model and design decisions
+- [Deployment](docs/DEPLOYMENT.md): contracts, API, web app and Postgres
+- [Readiness](docs/READINESS.md): what has been verified, what has not, and what needs credentials

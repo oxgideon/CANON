@@ -129,5 +129,5 @@ export function normalizeTable(
   const records = rows.map((_, row) =>
     Object.fromEntries(fields.map((field, column) => [field.name, converted[column]?.[row] ?? null])),
   );
-  return { fields, records, warnings };
+  return { records, fields, warnings };
 }

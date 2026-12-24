@@ -87,9 +87,6 @@ importers:
       '@x402/evm':
         specifier: ^2.35.0
         version: 2.35.0(typescript@7.1.2)
-      '@x402/fetch':
-        specifier: ^2.35.0
-        version: 2.35.0
       geist:
         specifier: ^1.10.0
         version: 1.10.0(next@16.5.3(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
@@ -160,9 +157,6 @@ importers:
       '@x402/evm':
         specifier: ^2.35.0
         version: 2.35.0(typescript@7.1.2)
-      '@x402/fetch':
-        specifier: ^2.35.0
-        version: 2.35.0
       viem:
         specifier: ^2.58.15
         version: 2.58.15(typescript@7.1.2)(zod@4.6.7)
@@ -1405,9 +1399,6 @@ packages:
 
   '@x402/evm@2.35.0':
     resolution: {integrity: sha512-ryfPRDbi2BnfaCrLJkT6wU2BoHfm49JbTZGFwumFUMQGwUSJ8zG4lfh7IZmybP+DQShyWqnKBPzSWXbE7H/p7w==}
-
-  '@x402/fetch@2.35.0':
-    resolution: {integrity: sha512-VUWLdyNaSL6ZUIV3hrcoG70tb+V56EfGAeFkqPCkneqkd+trzL+hFPkKfxKP9gJrZrMX4zGCm2aQ53to9rUg+Q==}
 
   abitype@1.2.3:
     resolution: {integrity: sha512-Ofer5QUnuUdTFsBRwARMoWKOH1ND5ehwYhJ3OJ/BQO+StkwQjHw0XyVh4vDttzHB7QOFhPHa/o413PJ82gU/Tg==}
@@ -3385,10 +3376,6 @@ snapshots:
       - mppx
       - typescript
       - utf-8-validate
-
-  '@x402/fetch@2.35.0':
-    dependencies:
-      '@x402/core': 2.35.0
 
   abitype@1.2.3(typescript@7.1.2)(zod@4.6.7):
     optionalDependencies:

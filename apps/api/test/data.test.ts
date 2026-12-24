@@ -1,38 +1,19 @@
-import { v4PoolId, verifyCanonicalEnvelope } from "@canon/core";
-import { type Address, encodeFunctionData, erc20Abi, maxUint256, zeroAddress } from "viem";
+import { verifyCanonicalEnvelope } from "@canon/core";
+import { type Address, encodeFunctionData, erc20Abi, maxUint256 } from "viem";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type Api, type Chain, USDG, accounts, startApi, startChain } from "./harness.js";
+import { type Api, type Chain, USDG, accounts, deployMarket, startApi, startChain } from "./harness.js";
 
 // Exercises every reader through REST, against real EVM execution on a local chain. The prices are test inputs.
 let chain: Chain;
 let api: Api;
 let stock: Address;
 let weth: Address;
-const Q96 = 2n ** 96n;
 
 beforeAll(async () => {
   chain = await startChain();
-  const now = BigInt(Math.floor(Date.now() / 1000));
-  [stock, weth] = [await chain.deploy("Fixtures", "MockToken", ["AAPL", 18]), await chain.deploy("Fixtures", "MockToken", ["WETH", 18])];
-  const venues = await chain.deploy("Fixtures", "MockVenues", []);
-  const feed = await chain.deploy("Fixtures", "MockFeed", ["AAPL / USD", 25_012_345_678n, now - 10n]);
-  const staleFeed = await chain.deploy("Fixtures", "MockFeed", ["OLD / USD", 1n, now - 200_000n]);
-  const old = await chain.deploy("Fixtures", "MockToken", ["OLD", 18]);
-  // USDG sorts either side of the stock token depending on its address, so work out reserves by order.
-  const stockIs0 = stock.toLowerCase() < USDG.toLowerCase();
-  const pair = await chain.deploy("Fixtures", "MockV2Pair", stockIs0 ? [2n * 10n ** 18n, 500_000_000n] : [500_000_000n, 2n * 10n ** 18n]);
-  await chain.send("Fixtures", "MockVenues", venues, "setPair", [stock, USDG, pair]);
-  // sqrt(1e-12 * 256) = 1.6e-5, so one 18-decimal token is worth 256 units of a 6-decimal one.
-  const sqrt = stockIs0 ? (Q96 * 16n) / 1_000_000n : (Q96 * 1_000_000n) / 16n;
-  const pool = await chain.deploy("Fixtures", "MockV3Pool", [sqrt, 999n]);
-  await chain.send("Fixtures", "MockToken", stock, "mint", [pool, 10n ** 18n]);
-  await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [pool, 700_000_000n]);
-  await chain.send("Fixtures", "MockVenues", venues, "setPool", [stock, USDG, 3000, pool]);
-  await chain.send("Fixtures", "MockVenues", venues, "setV4Price", [v4PoolId(zeroAddress, USDG, 500, 10), (Q96 * 50n) / 1_000_000n]);
-  api = await startApi({
-    RPC_URL: chain.rpcUrl, WETH_ADDRESS: weth, UNISWAP_V2_FACTORY: venues, UNISWAP_V3_FACTORY: venues, UNISWAP_V4_STATE_VIEW: venues,
-    EQUITY_LISTINGS: JSON.stringify({ AAPL: { token: stock, feed }, OLD: { token: old, feed: staleFeed }, WRONG: { token: stock, feed }, EMPTY: { token: stock, feed: accounts.payer.address } }),
-  });
+  const market = await deployMarket(chain);
+  ({ stock, weth } = market);
+  api = await startApi({ RPC_URL: chain.rpcUrl, ...market.env });
 }, 60_000);
 afterAll(async () => {
   await api?.close();

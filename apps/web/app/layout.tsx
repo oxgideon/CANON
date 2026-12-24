@@ -1,0 +1,30 @@
+import { GeistMono } from "geist/font/mono";
+import { GeistSans } from "geist/font/sans";
+import type { Metadata, Viewport } from "next";
+import type { ReactNode } from "react";
+import { Nav } from "@/components/nav";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: { default: "CANON: signed data for AI agents", template: "%s | CANON" },
+  description: "Web and Robinhood Chain data, normalized and cryptographically signed, over REST and MCP.",
+};
+export const viewport: Viewport = { themeColor: "#faf9f6" };
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`}>
+      <body>
+        <Nav />
+        <main>{children}</main>
+        <footer className="footer">
+          <div className="wrap">
+            <span>CANON is an independent project. It is not affiliated with Robinhood.</span>
+            <a href="/docs#verify">Verify a response</a>
+            <a href="/receipts">Receipts</a>
+          </div>
+        </footer>
+      </body>
+    </html>
+  );
+}

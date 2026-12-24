@@ -2,7 +2,8 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
-import { type Abi, type Address, type Hex, createTestClient, createWalletClient, getAddress, http, publicActions, toHex } from "viem";
+import { v4PoolId } from "@canon/core";
+import { type Abi, type Address, type Hex, createTestClient, createWalletClient, getAddress, http, publicActions, toHex, zeroAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
@@ -77,11 +78,40 @@ export async function startChain() {
 }
 export type Chain = Awaited<ReturnType<typeof startChain>>;
 
+/** Test feeds and pools. Every price here is invented, so this must only ever run on a local chain. */
+export async function deployMarket(chain: Chain) {
+  const Q96 = 2n ** 96n;
+  const now = BigInt(Math.floor(Date.now() / 1000));
+  const token = (symbol: string) => chain.deploy("Fixtures", "MockToken", [symbol, 18]);
+  const [stock, weth, old] = [await token("AAPL"), await token("WETH"), await token("OLD")];
+  const venues = await chain.deploy("Fixtures", "MockVenues", []);
+  const feed = await chain.deploy("Fixtures", "MockFeed", ["AAPL / USD", 25_012_345_678n, now - 10n]);
+  const staleFeed = await chain.deploy("Fixtures", "MockFeed", ["OLD / USD", 1n, now - 200_000n]);
+  // USDG sorts either side of the stock token depending on its address, so work out reserves by order.
+  const stockIs0 = stock.toLowerCase() < USDG.toLowerCase();
+  const pair = await chain.deploy("Fixtures", "MockV2Pair", stockIs0 ? [2n * 10n ** 18n, 500_000_000n] : [500_000_000n, 2n * 10n ** 18n]);
+  await chain.send("Fixtures", "MockVenues", venues, "setPair", [stock, USDG, pair]);
+  // sqrt(256e-12) = 1.6e-5, so one 18-decimal token is worth 256 units of a 6-decimal one.
+  const sqrt = stockIs0 ? (Q96 * 16n) / 1_000_000n : (Q96 * 1_000_000n) / 16n;
+  const pool = await chain.deploy("Fixtures", "MockV3Pool", [sqrt, 999n]);
+  await chain.send("Fixtures", "MockToken", stock, "mint", [pool, 10n ** 18n]);
+  await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [pool, 700_000_000n]);
+  await chain.send("Fixtures", "MockVenues", venues, "setPool", [stock, USDG, 3000, pool]);
+  await chain.send("Fixtures", "MockVenues", venues, "setV4Price", [v4PoolId(zeroAddress, USDG, 500, 10), (Q96 * 50n) / 1_000_000n]);
+  return {
+    stock, weth,
+    env: {
+      WETH_ADDRESS: weth, UNISWAP_V2_FACTORY: venues, UNISWAP_V3_FACTORY: venues, UNISWAP_V4_STATE_VIEW: venues,
+      EQUITY_LISTINGS: JSON.stringify({ AAPL: { token: stock, feed }, OLD: { token: old, feed: staleFeed }, WRONG: { token: stock, feed }, EMPTY: { token: stock, feed: accounts.payer.address } }),
+    },
+  };
+}
+
 export async function startApi(env: Record<string, string>) {
   const config = loadConfig({ NODE_ENV: "test", LOG_LEVEL: "silent", DATABASE_URL: ":memory:", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "http://canon.test", ...env });
   const store = await openStore(config.env.DATABASE_URL);
   const { app, service } = await buildApp(config, store);
-  const url = await app.listen({ host: "127.0.0.1", port: 0 });
+  const url = await app.listen({ host: "127.0.0.1", port: Number(env.PORT ?? 0) });
   return { app, service, store, url, close: () => app.close() };
 }
 export type Api = Awaited<ReturnType<typeof startApi>>;

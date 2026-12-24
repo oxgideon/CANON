@@ -1,0 +1,85 @@
+import type { Metadata } from "next";
+import { ApiReference } from "@/components/api-reference";
+import { Code } from "@/components/code";
+
+export const metadata: Metadata = { title: "API Docs" };
+
+const ENVELOPE = `{
+  "version": "canon/1",
+  "kind": "stock.quote",
+  "chainId": 4663,
+  "request": { … },       // the request this answers
+  "data": { … },          // the normalized result
+  "sources": [ … ],       // where, when, latency, block or content hash
+  "freshness": { "status": "fresh | stale | unknown", … },
+  "issuedAt": "…", "expiresAt": "…",
+  "nonce": "0x…", "signer": "0x…",
+  "payloadHash": "0x…",   // keccak256 of the RFC 8785 form of everything above
+  "signature": { "scheme": "eip712", "value": "0x…" }
+}`;
+const VERIFY = `import { ReplayGuard, verifyCanonicalEnvelope } from "@canon/core/verify";
+
+const check = await verifyCanonicalEnvelope(envelope, TRUSTED_SIGNER, { expectedChainId: 4663 });
+if (!check.valid) throw new Error(check.reason);        // forged or altered
+if (check.expired) throw new Error("too old to act on"); // authentic, but past expiresAt
+if (!replayGuard.accept(envelope)) throw new Error("already used");`;
+const ACCESS = `const timestamp = Math.floor(Date.now() / 1000);
+const signature = await account.signTypedData({
+  domain: { name: "CANON Access", version: "1", chainId: 4663 },
+  types: { AccessRequest: [
+    { name: "wallet", type: "address" },
+    { name: "audience", type: "string" },   // this API's public URL
+    { name: "timestamp", type: "uint64" },
+  ] },
+  primaryType: "AccessRequest",
+  message: { wallet: account.address, audience: API_URL, timestamp: BigInt(timestamp) },
+});
+// Headers: x-canon-wallet, x-canon-timestamp, x-canon-signature`;
+
+export default function Page() {
+  return (
+    <div className="wrap page">
+      <div className="head"><div><h1>API documentation</h1><p>Five data endpoints return signed envelopes. Everything else is free and unsigned.</p></div></div>
+      <div className="doc">
+        <nav className="toc" aria-label="On this page"><a href="#endpoints">Endpoints</a><a href="#envelope">Envelope</a><a href="#verify">Verification</a><a href="#payment">Payment</a><a href="#access">Access tiers</a><a href="#errors">Errors</a></nav>
+        <div className="stack wide">
+          <section id="endpoints" className="stack"><h2>Endpoints</h2><ApiReference part="endpoints" /></section>
+          <section id="envelope" className="stack">
+            <h2>Envelope</h2>
+            <p>Prices, balances and other quantities are exact decimal strings. Token amounts also give integer <code>units</code> and <code>decimals</code>. JSON numbers are used only for small integers.</p>
+            <Code text={ENVELOPE} label="envelope outline" />
+          </section>
+          <section id="verify" className="stack">
+            <h2>Verification</h2>
+            <p>Verification runs offline. Get the signer address from your own configuration or from the CanonRegistry contract, never from the response you are checking.</p>
+            <Code text={VERIFY} label="verification example" />
+            <p>Three separate things can be proven, and none stands in for another:</p>
+            <ol className="steps">
+              <li><strong>Signature.</strong> CANON produced this exact response. It does not prove that the source was right.</li>
+              <li><strong>Payment receipt.</strong> A USDG transfer paid for the call.</li>
+              <li><strong>Checkpoint proof.</strong> The receipt was included in a Merkle root committed to the registry.</li>
+            </ol>
+          </section>
+          <section id="payment" className="stack">
+            <h2>Payment</h2>
+            <p>Paid calls use x402 version 2 with the <code>exact</code> scheme and USDG. An unpaid request gets a 402 response with terms in the <code>PAYMENT-REQUIRED</code> header. Sign them and retry with <code>PAYMENT-SIGNATURE</code>. The response then includes <code>PAYMENT-RESPONSE</code> with the transaction hash.</p>
+            <p>You are charged only after a signed response is ready. Each authorization works once. If settlement cannot be confirmed, retry with the same payment: it cannot be charged twice.</p>
+          </section>
+          <section id="access" className="stack">
+            <h2>Access tiers</h2>
+            <p>Staking raises your rate limit and lowers prices. Prove control of the staking wallet by signing a request that is valid for five minutes.</p>
+            <ApiReference part="tiers" />
+            <Code text={ACCESS} label="access example" />
+          </section>
+          <section id="errors" className="stack">
+            <h2>Errors</h2>
+            <p>Errors look like <code>{`{"error": {"code": "…", "message": "…"}}`}</code>. If a source is down or not configured, you get an error and never a substitute value.</p>
+            <div className="card scroll"><table><thead><tr><th>Code</th><th>HTTP</th><th>Meaning</th></tr></thead><tbody>
+              {[["INVALID_REQUEST", 400, "The input is wrong. Not charged."], ["UNAUTHORIZED", 401, "The access signature or origin was rejected."], ["NOT_FOUND", 404, "The source has no such item."], ["NONCE_REUSED", 409, "The nonce was used before, or the payment is still being processed."], ["PARSE_FAILED", 422, "The document does not match its format."], ["RATE_LIMITED", 429, "Wait, or stake for a higher limit."], ["SOURCE_NOT_CONFIGURED", 501, "The operator has not set up this source."], ["UPSTREAM_INVALID", 502, "A source answered with something that failed CANON's checks."], ["PAYMENT_ERROR", 502, "Settlement could not be confirmed yet. Retry with the same payment."], ["UPSTREAM_UNAVAILABLE", 503, "A source could not be reached."]].map(([code, http, meaning]) => <tr key={code}><td className="mono">{code}</td><td>{http}</td><td className="wraps">{meaning}</td></tr>)}
+            </tbody></table></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  );
+}

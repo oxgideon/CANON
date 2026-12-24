@@ -95,14 +95,14 @@ openFinding("M3: looking up a receipt in a full checkpoint must not freeze the A
   }
 }, 90_000);
 
-openFinding("M4: slow documents must not hold up onchain reads", /waited \d+ ms/, async () => {
+it("M4: slow documents must not hold up onchain reads", async () => {
   // Stands in for 32 slow websites: a proxy that accepts connections and never answers.
   const sockets = new Set<import("node:net").Socket>();
   const tarpit: Server = createServer((socket) => void sockets.add(socket.on("error", () => {})));
   await new Promise<void>((resolve) => tarpit.listen(0, "127.0.0.1", resolve));
   for (const name of ["HTTPS_PROXY", "https_proxy"]) vi.stubEnv(name, `http://127.0.0.1:${(tarpit.address() as AddressInfo).port}`);
   for (const name of ["NO_PROXY", "no_proxy"]) vi.stubEnv(name, "127.0.0.1");
-  const api = await startApi({ RPC_URL: chain.rpcUrl, OUTBOUND_USE_ENV_PROXY: "true", HTTP_TIMEOUT_MS: "4000", TIER_RATE_LIMITS: "9000,9000,9000,9000" });
+  const api = await startApi({ RPC_URL: chain.rpcUrl, OUTBOUND_USE_ENV_PROXY: "true", HTTP_TIMEOUT_MS: "2000", TIER_RATE_LIMITS: "9000,9000,9000,9000" });
   try {
     const slow = Array.from({ length: 32 }, (_, i) => fetch(`${api.url}/v1/normalize`, post(JSON.stringify({ format: "json", url: `https://slow${i}.example.com/` }))));
     await sleep(300);
@@ -110,14 +110,26 @@ openFinding("M4: slow documents must not hold up onchain reads", /waited \d+ ms/
     expect((await send(api)).status).toBe(200);
     const waited = Date.now() - started;
     await Promise.all(slow);
-    if (waited > 1000) throw new Error(`an honest read waited ${waited} ms`);
+    expect(waited).toBeLessThan(1000);
+    // Nor may a caller with many slow documents hold up the documents of another one.
+    const flood = Array.from({ length: 20 }, () => api.app.inject({ method: "POST", url: "/v1/normalize", remoteAddress: "9.9.9.9", payload: { format: "json", url: "https://slow.example.com/" } }));
+    await sleep(100);
+    const before = sockets.size;
+    const other = api.app.inject({ method: "POST", url: "/v1/normalize", remoteAddress: "8.8.8.8", payload: { format: "json", url: "https://other.example.com/" } });
+    await sleep(300);
+    expect(sockets.size).toBeGreaterThan(before);
+    // A document sent inline needs no website, so it does not wait for one either.
+    const inline = Date.now();
+    expect((await fetch(`${api.url}/v1/normalize`, post(document("json", "[1]")))).status).toBe(200);
+    expect(Date.now() - inline).toBeLessThan(1000);
+    await Promise.all([...flood, other]);
   } finally {
     await api.close();
     for (const socket of sockets) socket.destroy();
     tarpit.close();
     vi.unstubAllEnvs();
   }
-});
+}, 30_000);
 
 openFinding("M10: one payment must not be served by two deployments that share an address", /served by both/, async () => {
   const [a, b] = [await startApi(paid), await startApi(paid)];

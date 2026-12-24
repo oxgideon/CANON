@@ -155,7 +155,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
         if (payment === null) throw new CanonError("INVALID_REQUEST", "PAYMENT-SIGNATURE is not a valid x402 payment payload");
         const input = endpoint.method === "GET" ? request.query : request.body;
         const { envelope, receiptId, settlement } = await service.call(endpoint, input, {
-          access: request.access, onlyRecorded: request.onlyRecorded, transport: "rest", payment, nonce: header(request, "x-canon-nonce"), retrievalNonce,
+          access: request.access, caller: request.caller.unit, onlyRecorded: request.onlyRecorded, transport: "rest", payment, nonce: header(request, "x-canon-nonce"), retrievalNonce,
         });
         if (settlement) reply.header("PAYMENT-RESPONSE", encodePaymentResponseHeader(settlement));
         return reply.header("X-Canon-Receipt", receiptId).header("Cache-Control", "no-store").send(envelope);

@@ -62,6 +62,8 @@ export const verifyInput = z.strictObject({
 
 export interface CallContext {
   access: Access;
+  /** Who counts as one caller: see callers.ts. */
+  caller?: string;
   /** The caller is over the rate limit, so only a payment already on record is served. */
   onlyRecorded?: boolean;
   transport: "rest" | "mcp";
@@ -87,6 +89,7 @@ export class CanonService {
   readonly checkpoints: Checkpoints;
   readonly payments: PaymentGate | null;
   readonly #scheduler: PriorityScheduler;
+  readonly #documents: PriorityScheduler;
   readonly #quotes: ReturnType<typeof createQuoteReader>;
   readonly #http: HttpOptions;
   readonly #parser = createParser();
@@ -103,6 +106,7 @@ export class CanonService {
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
     this.payments = env.X402_ENFORCE ? new PaymentGate(config, this.chain, store, log) : null;
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
+    this.#documents = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_DOCUMENTS, perCaller: env.MAX_DOCUMENTS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#http = { ...DEFAULT_HTTP, timeoutMs: env.HTTP_TIMEOUT_MS, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
     this.#quotes = createQuoteReader(this.chain, {
       finnhubApiKey: env.FINNHUB_API_KEY ?? null, twelveDataApiKey: env.TWELVE_DATA_API_KEY ?? null, http: this.#http, maxAgeSeconds: env.QUOTE_MAX_AGE_SECONDS,
@@ -144,8 +148,11 @@ export class CanonService {
     return keccak256(stringToHex(canonicalJson({ endpoint: endpoint.path, input, nonce: nonce ?? null })));
   }
 
-  async #read(endpoint: Endpoint, rawInput: unknown, tier: number): Promise<CanonicalPayload> {
-    return buildPayload(endpoint.path, await this.#scheduler.run(tier, () => this.#handle(endpoint.path, rawInput)));
+  async #read(endpoint: Endpoint, rawInput: unknown, { access: { tier, wallet }, caller = "unknown" }: CallContext): Promise<CanonicalPayload> {
+    // Other people's websites can be as slow as they like, so waiting for them must not use up the slots for the chain.
+    const remote = endpoint.path === "/v1/normalize" && (rawInput as { url?: unknown }).url !== undefined;
+    const work = () => this.#handle(endpoint.path, rawInput);
+    return buildPayload(endpoint.path, await (remote ? this.#documents.run(tier, work, tier > 0 ? (wallet as string) : caller) : this.#scheduler.run(tier, work)));
   }
 
   /** Never deliver, count as verified or charge for anything a client's own check would reject. */
@@ -174,12 +181,12 @@ export class CanonService {
         units: this.access.price(this.config.prices[endpoint.path], context.access.tier), requestHash, payment: context.payment, retrievalNonce, onlyRecorded: context.onlyRecorded ?? false,
       };
       const held = await this.payments.open(request);
-      if (held) return this.#paid(this.payments, held, request, () => this.#read(endpoint, rawInput, context.access.tier), context, started);
+      if (held) return this.#paid(this.payments, held, request, () => this.#read(endpoint, rawInput, context), context, started);
     }
 
     if (nonce !== undefined && !(await this.store.claimNonce(nonce))) throw new CanonError("NONCE_REUSED", "This nonce was already used");
     try {
-      const envelope = await this.#signed(await this.#read(endpoint, rawInput, context.access.tier), nonce ?? randomNonce(), null);
+      const envelope = await this.#signed(await this.#read(endpoint, rawInput, context), nonce ?? randomNonce(), null);
       return { envelope, receiptId: await this.store.recordCall(this.#callRecord(envelope, context.transport, started)), settlement: null };
     } catch (error) {
       if (nonce !== undefined) await this.store.releaseNonce(nonce);
@@ -373,7 +380,7 @@ export class CanonService {
         minimumStake: tier === 0 ? "0" : (thresholds?.[tier - 1]?.toString() ?? null),
       })),
       // Rate limits and queue order are kept in memory, so they hold within one instance and not across several.
-      capacity: { scope: "instance", maxConcurrentReads: env.MAX_CONCURRENT_READS, queueSize: env.READ_QUEUE_SIZE, queueTimeoutMs: env.READ_QUEUE_TIMEOUT_MS },
+      capacity: { scope: "instance", maxConcurrentReads: env.MAX_CONCURRENT_READS, maxConcurrentDocuments: env.MAX_CONCURRENT_DOCUMENTS, maxDocumentsPerCaller: env.MAX_DOCUMENTS_PER_CALLER, queueSize: env.READ_QUEUE_SIZE, queueTimeoutMs: env.READ_QUEUE_TIMEOUT_MS },
       contracts: { registry: env.REGISTRY_ADDRESS ?? null, staking: env.STAKING_ADDRESS ?? null },
       sources: {
         quotes: this.#quotes.configured, equitiesWithFeeds: Object.keys(chain.equities), secEdgar: Boolean(env.SEC_USER_AGENT),

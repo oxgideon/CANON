@@ -351,6 +351,22 @@ describe("priority scheduler", () => {
     busy.open();
     await Promise.all([busy.blocker, high]);
   });
+  it("holds one caller to its share, and lets others past it", async () => {
+    const scheduler = new PriorityScheduler({ concurrency: 4, perCaller: 2, queue: 100, timeoutMs: 1000 });
+    const running: string[] = [];
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const add = (caller: string) => scheduler.run(0, async () => (running.push(caller), gate), caller);
+    const greedy = Array.from({ length: 10 }, () => add("greedy"));
+    await expect(add("greedy")).rejects.toMatchObject({ code: "OVERLOADED" });
+    const others = [add("a"), add("b"), add("c")];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(running).toEqual(["greedy", "greedy", "a", "b"]);
+    release();
+    await Promise.all([...greedy, ...others]);
+    expect(running.filter((name) => name === "greedy")).toHaveLength(10);
+    expect(await scheduler.run(0, async () => "free", "greedy")).toBe("free");
+  });
   it("frees its slot when the work fails", async () => {
     const scheduler = new PriorityScheduler({ concurrency: 1, queue: 0, timeoutMs: 50 });
     await expect(scheduler.run(0, () => Promise.reject(new Error("x")))).rejects.toThrow("x");

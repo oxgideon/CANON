@@ -92,6 +92,8 @@ const schema = z.object({
   TIER_RATE_LIMITS: withDefault(fourInts, "60,300,1200,6000"),
   TIER_DISCOUNT_BPS: withDefault(fourInts, "0,500,1500,3000"),
   MAX_CONCURRENT_READS: withDefault(int(1, 10_000), 32),
+  MAX_CONCURRENT_DOCUMENTS: withDefault(int(1, 1_000), 16),
+  MAX_DOCUMENTS_PER_CALLER: withDefault(int(1, 1_000), 4),
   READ_QUEUE_SIZE: withDefault(int(0, 100_000), 500),
   READ_QUEUE_TIMEOUT_MS: withDefault(int(100, 30_000), 10_000),
 });

@@ -2,6 +2,7 @@ import { CanonError } from "@canon/core";
 
 interface Waiter {
   tier: number;
+  caller: string | undefined;
   since: number;
   start: () => void;
   reject: (error: CanonError) => void;
@@ -14,35 +15,56 @@ const AGING_MS = 2000;
  * Caps how many reads run at once. While there is spare capacity everyone starts immediately. When there is
  * none, the highest staking tier goes next, and a full queue turns away the lowest tier first.
  *
+ * With `perCaller`, one caller can use only so many slots, and at most four times as many places in the queue. The rest
+ * of its requests are turned away, so it cannot fill the queue that others wait in.
+ *
  * The queue is in this process's memory. Several API instances each order only their own requests; see
  * "Running several API instances" in docs/DEPLOYMENT.md for what shared ordering would take.
  */
 export class PriorityScheduler {
   #running = 0;
   readonly #waiting: Waiter[] = [];
+  readonly #runningOf = new Map<string, number>();
 
   constructor(
-    readonly limits: { concurrency: number; queue: number; timeoutMs: number },
+    readonly limits: { concurrency: number; queue: number; timeoutMs: number; perCaller?: number },
     readonly now: () => number = Date.now,
   ) {}
 
-  async run<T>(tier: number, work: () => Promise<T>): Promise<T> {
-    if (this.#running < this.limits.concurrency) this.#running++;
-    else await this.#wait(tier);
+  async run<T>(tier: number, work: () => Promise<T>, caller?: string): Promise<T> {
+    if (this.#running < this.limits.concurrency && this.#mayRun(caller)) this.#take(caller);
+    else await this.#wait(tier, caller);
     try {
       return await work();
     } finally {
-      // Hand this slot straight to the next waiter, so a new arrival cannot slip in between.
+      this.#running--;
+      if (caller !== undefined) {
+        const left = (this.#runningOf.get(caller) ?? 1) - 1;
+        if (left) this.#runningOf.set(caller, left);
+        else this.#runningOf.delete(caller);
+      }
+      // Hand the slot straight to the next waiter, so a new arrival cannot slip in between.
       const next = this.#next();
-      if (next) next.start();
-      else this.#running--;
+      if (next) {
+        this.#take(next.caller);
+        next.start();
+      }
     }
   }
 
-  #wait(tier: number): Promise<void> {
+  #mayRun = (caller: string | undefined) => caller === undefined || (this.#runningOf.get(caller) ?? 0) < (this.limits.perCaller ?? Infinity);
+
+  #take(caller: string | undefined): void {
+    this.#running++;
+    if (caller !== undefined) this.#runningOf.set(caller, (this.#runningOf.get(caller) ?? 0) + 1);
+  }
+
+  #wait(tier: number, caller: string | undefined): Promise<void> {
+    if (caller !== undefined && this.#waiting.filter((w) => w.caller === caller).length >= (this.limits.perCaller ?? Infinity) * 4)
+      return Promise.reject(new CanonError("OVERLOADED", "Too many of your requests are already waiting. It was not charged; retry shortly."));
     return new Promise((resolve, reject) => {
       const waiter: Waiter = {
-        tier, since: this.now(),
+        tier, caller, since: this.now(),
         start: () => (clearTimeout(timer), resolve()),
         reject: (error) => (clearTimeout(timer), reject(error)),
       };
@@ -56,7 +78,7 @@ export class PriorityScheduler {
 
   #next(): Waiter | undefined {
     let best: Waiter | undefined;
-    for (const w of this.#waiting) if (!best || this.#rank(w) > this.#rank(best)) best = w;
+    for (const w of this.#waiting) if (this.#mayRun(w.caller) && (!best || this.#rank(w) > this.#rank(best))) best = w;
     if (best) this.#waiting.splice(this.#waiting.indexOf(best), 1);
     return best;
   }

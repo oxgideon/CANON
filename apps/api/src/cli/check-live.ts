@@ -1,0 +1,68 @@
+/** Read-only checks of every external assumption CANON makes, against the configured network. Sends no transactions. */
+import {
+  DEX_VENUES, createChain, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo,
+} from "@canon/core";
+import { domainSeparator, toFunctionSelector, zeroHash } from "viem";
+import { loadConfig } from "../config.js";
+import { registryAbi, usdgAbi } from "../contracts.js";
+
+const { env, chain: settings } = loadConfig({ ...process.env, X402_ENFORCE: "false" });
+const chain = createChain(settings);
+const http = { ...DEFAULT_HTTP, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
+let failed = 0;
+async function check(name: string, run: () => Promise<string>) {
+  try {
+    console.log(`ok    ${name}: ${await run()}`);
+  } catch (error) {
+    failed++;
+    console.log(`FAIL  ${name}: ${(error as Error).message}`);
+  }
+}
+const ensure = (condition: unknown, message: string) => {
+  if (!condition) throw new Error(message);
+};
+
+await check("RPC chain id", async () => {
+  await chain.assertChain();
+  return `${settings.chainId} at block ${await chain.client.getBlockNumber()}`;
+});
+await check("USDG metadata", async () => {
+  const token = await tokenInfo(chain, settings.usdg);
+  ensure(token?.symbol === "USDG" && token.decimals === 6, `unexpected token ${JSON.stringify(token)}`);
+  return `${token?.name}, 6 decimals`;
+});
+await check("USDG EIP-3009", async () => {
+  const read = chain.client.readContract;
+  const actual = await rpc(read({ address: settings.usdg, abi: usdgAbi, functionName: "DOMAIN_SEPARATOR" }));
+  const domain = { name: env.X402_ASSET_NAME, version: env.X402_ASSET_VERSION, chainId: settings.chainId, verifyingContract: settings.usdg };
+  ensure(actual === domainSeparator({ domain }), "signing domain does not match");
+  const state = await optionalRead(read({ address: settings.usdg, abi: usdgAbi, functionName: "authorizationState", args: [settings.usdg, zeroHash] }));
+  ensure(state !== null, `authorizationState (${toFunctionSelector("authorizationState(address,bytes32)")}) is not supported`);
+  return "domain and authorizationState confirmed";
+});
+for (const symbol of Object.keys(settings.equities))
+  await check(`Chainlink ${symbol}`, async () => {
+    const quotes = createQuoteReader(chain, { finnhubApiKey: null, twelveDataApiKey: null, http, maxAgeSeconds: env.QUOTE_MAX_AGE_SECONDS });
+    const { data, freshness } = await quotes.read({ symbol, source: "chainlink" });
+    return `${(data.price as { decimal: string }).decimal} USD per token, ${freshness.status} (${freshness.ageSeconds}s old)`;
+  });
+for (const venue of DEX_VENUES)
+  await check(`WETH/USDG on ${venue}`, async () => {
+    const { data } = await readDex(chain, { token: settings.weth, venue });
+    const pools = data.pools as { price: { decimal: string } | null }[];
+    return pools.length ? `${pools.length} pools, first price ${pools[0]?.price?.decimal}` : "reachable, no pool";
+  });
+await check("Wallet read", async () => {
+  const { data } = await readWallet(chain, { address: settings.usdg, tokens: [] });
+  return `${data.accountType} at block ${data.blockNumber}`;
+});
+if (env.REGISTRY_ADDRESS)
+  await check("Registry", async () => `${await rpc(chain.client.readContract({ address: env.REGISTRY_ADDRESS as `0x${string}`, abi: registryAbi, functionName: "checkpointCount" }))} checkpoints`);
+if (env.SEC_USER_AGENT)
+  await check("SEC EDGAR", async () => {
+    const { data } = await normalize(normalizeInput.parse({ format: "sec-edgar", ticker: "AAPL", form: "10-K", limit: 1 }), { http, secUserAgent: env.SEC_USER_AGENT ?? null });
+    return `${(data.company as { name: string }).name}, latest 10-K ${(data.filings as { filingDate: string }[])[0]?.filingDate}`;
+  });
+else console.log("skip  SEC EDGAR: SEC_USER_AGENT is not set");
+console.log(failed ? `\n${failed} check(s) failed` : "\nAll checks passed");
+process.exit(failed ? 1 : 0);

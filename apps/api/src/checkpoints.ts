@@ -1,0 +1,125 @@
+import { type ChainContext, CanonError, merkleProof, merkleRoot, optionalRead, receiptLeaf, rpc, unixSeconds } from "@canon/core";
+import type { FastifyBaseLogger } from "fastify";
+import { type Hex, createWalletClient, http, zeroHash } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import type { Config } from "./config.js";
+import { registryAbi } from "./contracts.js";
+import type { CheckpointRow, Receipt, Store } from "./db/store.js";
+
+const MAX_LEAVES = 5000;
+
+export const leafOf = ({ call, payment }: Pick<Receipt, "call" | "payment">): Hex =>
+  receiptLeaf({
+    payloadHash: call.payloadHash as Hex,
+    nonce: call.nonce as Hex,
+    signer: call.signer as Hex,
+    issuedAt: unixSeconds(new Date(call.issuedAt).toISOString()),
+    paymentTransaction: (payment?.status === "paid" ? (payment.transactionHash as Hex | null) : null) ?? zeroHash,
+  });
+
+export interface OnchainCheckpoint {
+  id: string;
+  root: string;
+  leafCount: number;
+  periodStart: string;
+  periodEnd: string;
+  committedAt: string;
+}
+
+const iso = (seconds: bigint) => new Date(Number(seconds) * 1000).toISOString();
+
+export class Checkpoints {
+  #running: Promise<CheckpointRow | null> | null = null;
+  #latest: { value: OnchainCheckpoint | null; until: number } | null = null;
+
+  constructor(
+    readonly config: Config,
+    readonly chain: ChainContext,
+    readonly store: Store,
+    readonly log: FastifyBaseLogger,
+  ) {}
+
+  /** Commits a Merkle root of all receipts not yet anchored. Returns null if there are none. */
+  commit(): Promise<CheckpointRow | null> {
+    this.#running ??= this.#commit().finally(() => (this.#running = null));
+    return this.#running;
+  }
+
+  async #commit(): Promise<CheckpointRow | null> {
+    const { REGISTRY_ADDRESS: address, CHECKPOINT_PRIVATE_KEY: key } = this.config.env;
+    if (!address || !key) throw new CanonError("SOURCE_NOT_CONFIGURED", "Checkpoints need REGISTRY_ADDRESS and CHECKPOINT_PRIVATE_KEY");
+    await this.chain.assertChain();
+    const { client } = this.chain;
+    // Finish an interrupted checkpoint before starting another. The wait lets the chain clock catch up with ours.
+    const checkpoint =
+      (await this.store.pendingCheckpoint()) ??
+      (await this.store.createCheckpoint(Date.now() - 5000, MAX_LEAVES, (receipts) => merkleRoot(receipts.map(leafOf))));
+    if (!checkpoint) return null;
+    const root = checkpoint.root as Hex;
+
+    // An earlier attempt may have reached the chain after we stopped waiting for it.
+    let onchainId = await rpc(client.readContract({ address, abi: registryAbi, functionName: "checkpointIdOfRoot", args: [root] }));
+    let transactionHash = checkpoint.transactionHash;
+    if (onchainId === 0n) {
+      const account = privateKeyToAccount(key);
+      const args = [root, BigInt(checkpoint.leafCount), BigInt(checkpoint.periodStart), BigInt(checkpoint.periodEnd)] as const;
+      const { request } = await rpc(client.simulateContract({ account, address, abi: registryAbi, functionName: "commitCheckpoint", args }));
+      const wallet = createWalletClient({ account, chain: client.chain, transport: http(this.config.chain.rpcUrl) });
+      transactionHash = await rpc(wallet.writeContract(request));
+      await this.store.markCheckpoint(checkpoint.id, { transactionHash });
+      const receipt = await rpc(client.waitForTransactionReceipt({ hash: transactionHash as Hex, timeout: 60_000 }));
+      if (receipt.status !== "success") throw new CanonError("UPSTREAM_INVALID", "The checkpoint transaction reverted");
+      onchainId = await rpc(client.readContract({ address, abi: registryAbi, functionName: "checkpointIdOfRoot", args: [root] }));
+      if (onchainId === 0n) throw new CanonError("UPSTREAM_INVALID", "The registry did not record the checkpoint");
+    } else if (!transactionHash) {
+      const blockNumber = await rpc(client.getBlockNumber());
+      const events = await client
+        .getContractEvents({ address, abi: registryAbi, eventName: "CheckpointCommitted", args: { root }, fromBlock: blockNumber > 9_000n ? blockNumber - 9_000n : 0n })
+        .catch(() => []);
+      transactionHash = events[0]?.transactionHash ?? null;
+    }
+    const change = { status: "committed" as const, onchainId: onchainId.toString(), transactionHash };
+    await this.store.markCheckpoint(checkpoint.id, change);
+    this.#latest = null;
+    this.log.info({ onchainId: change.onchainId, leafCount: checkpoint.leafCount, transactionHash }, "checkpoint committed");
+    return { ...checkpoint, ...change };
+  }
+
+  /** The registry's newest checkpoint, read from the chain. Null if there is no registry or no checkpoint. */
+  async latest(): Promise<OnchainCheckpoint | null> {
+    const address = this.config.env.REGISTRY_ADDRESS;
+    if (!address) return null;
+    if (this.#latest && this.#latest.until > Date.now()) return this.#latest.value;
+    await this.chain.assertChain();
+    const read = this.chain.client.readContract;
+    const id = await rpc(read({ address, abi: registryAbi, functionName: "checkpointCount" }));
+    let value: OnchainCheckpoint | null = null;
+    if (id > 0n) {
+      const c = await rpc(read({ address, abi: registryAbi, functionName: "getCheckpoint", args: [id] }));
+      value = { id: id.toString(), root: c.root, leafCount: Number(c.leafCount), periodStart: iso(c.periodStart), periodEnd: iso(c.periodEnd), committedAt: iso(c.committedAt) };
+    }
+    this.#latest = { value, until: Date.now() + 15_000 };
+    return value;
+  }
+
+  /** Builds a receipt's inclusion proof and has the registry contract check it. */
+  async prove(receipt: Receipt) {
+    const { checkpoint } = receipt;
+    if (!checkpoint || checkpoint.status !== "committed" || !checkpoint.onchainId) return { status: "not_checkpointed" as const };
+    const siblings = await this.store.checkpointCalls(checkpoint.id);
+    const index = siblings.findIndex(({ call }) => call.id === receipt.call.id);
+    const [leaf, proof] = [leafOf(receipt), merkleProof(siblings.map(leafOf), index)];
+    const base = { checkpointId: checkpoint.onchainId, registry: this.config.env.REGISTRY_ADDRESS ?? null, root: checkpoint.root, leaf, proof, transactionHash: checkpoint.transactionHash };
+    if (!base.registry) return { status: "unavailable" as const, ...base };
+    try {
+      await this.chain.assertChain();
+      const included = await optionalRead(
+        this.chain.client.readContract({ address: base.registry, abi: registryAbi, functionName: "verifyInclusion", args: [BigInt(checkpoint.onchainId), leaf, proof] }),
+      );
+      return { status: included ? ("proven" as const) : ("mismatch" as const), ...base };
+    } catch (error) {
+      this.log.warn({ err: error }, "could not check inclusion onchain");
+      return { status: "unavailable" as const, ...base };
+    }
+  }
+}

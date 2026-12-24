@@ -1,0 +1,24 @@
+{
+  "name": "@canon/demo-agents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "agent:market": "tsx --env-file-if-exists=../../.env src/market-sentinel.ts",
+    "agent:treasury": "tsx --env-file-if-exists=../../.env src/treasury-auditor.ts",
+    "demo": "pnpm agent:market && pnpm agent:treasury"
+  },
+  "dependencies": {
+    "@canon/core": "workspace:*",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@x402/core": "^2.35.0",
+    "@x402/evm": "^2.35.0",
+    "@x402/fetch": "^2.35.0",
+    "viem": "^2.58.15"
+  },
+  "devDependencies": {
+    "tsx": "^4.23.16"
+  }
+}

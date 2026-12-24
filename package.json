@@ -1,0 +1,23 @@
+{
+  "name": "canon",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.28.0",
+  "engines": {
+    "node": ">=22.21"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @canon/core build && pnpm --parallel --filter @canon/api --filter @canon/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm --filter @canon/core build && pnpm -r typecheck",
+    "test": "pnpm --filter @canon/core build && pnpm --filter @canon/contracts build && pnpm -r test",
+    "test:contracts": "pnpm --filter @canon/contracts test",
+    "check:live": "pnpm --filter @canon/api check:live",
+    "demo": "pnpm --filter @canon/demo-agents demo"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  }
+}

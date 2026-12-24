@@ -1,0 +1,139 @@
+import { type ChainConfig, DEFAULT_EQUITIES, type EnvelopeKind, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS } from "@canon/core";
+import { type Address, type Hex, getAddress, isAddress } from "viem";
+import { z } from "zod";
+
+// An empty value in a .env file means "not set".
+const unset = (value: unknown) => (value === "" ? undefined : value);
+const optional = <T extends z.ZodType>(schema: T) => z.preprocess(unset, schema.optional());
+const withDefault = <T extends z.ZodType>(schema: T, value: z.input<T>) => z.preprocess((v) => unset(v) ?? value, schema);
+
+const address = z.string().refine((v) => isAddress(v), "must be a valid address").transform((v): Address => getAddress(v));
+const venueAddress = z.union([z.literal("off").transform(() => null), address]);
+const privateKey = z.string().regex(/^0x[0-9a-fA-F]{64}$/, "must be a 0x-prefixed 32-byte hex key").transform((v) => v as Hex);
+const flag = z.enum(["true", "false"]).transform((v) => v === "true");
+const int = (min: number, max: number) => z.coerce.number().int().min(min).max(max);
+const usdg = z.string().regex(/^\d{1,9}(\.\d{1,6})?$/, "must be a USDG amount with at most 6 decimals");
+const httpUrl = z.url({ protocol: /^https?$/ }).transform((v) => v.replace(/\/$/, ""));
+const fourInts = z.string().regex(/^\d+(,\d+){3}$/, "must be four comma-separated integers").transform((v) => v.split(",").map(Number) as [number, number, number, number]);
+
+const schema = z.object({
+  NODE_ENV: withDefault(z.enum(["development", "test", "production"]), "development"),
+  HOST: withDefault(z.string(), "127.0.0.1"),
+  PORT: withDefault(int(0, 65_535), 4000),
+  LOG_LEVEL: withDefault(z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]), "info"),
+  PUBLIC_API_URL: optional(httpUrl),
+  CORS_ORIGINS: withDefault(z.string(), "http://localhost:3000"),
+  TRUST_PROXY_HOPS: withDefault(int(0, 10), 0),
+  DATABASE_URL: withDefault(z.string().regex(/^(file:|postgres(ql)?:\/\/|:memory:$)/, "must start with file: or postgres://"), "file:./canon.db"),
+
+  CHAIN_ID: withDefault(int(1, Number.MAX_SAFE_INTEGER), ROBINHOOD_CHAIN_ID),
+  RPC_URL: withDefault(httpUrl, ROBINHOOD_DEFAULTS.rpcUrl),
+  EXPLORER_URL: withDefault(httpUrl, ROBINHOOD_DEFAULTS.explorerUrl),
+  USDG_ADDRESS: withDefault(address, ROBINHOOD_DEFAULTS.usdg),
+  WETH_ADDRESS: withDefault(address, ROBINHOOD_DEFAULTS.weth),
+  UNISWAP_V2_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.uniswapV2Factory),
+  UNISWAP_V3_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.uniswapV3Factory),
+  UNISWAP_V4_STATE_VIEW: withDefault(venueAddress, ROBINHOOD_DEFAULTS.uniswapV4StateView),
+  EQUITY_LISTINGS: withDefault(
+    z.string().transform((text, ctx) => {
+      try {
+        return z.record(z.string().regex(/^[A-Z][A-Z0-9.-]{0,9}$/), z.strictObject({ token: address, feed: address })).parse(JSON.parse(text));
+      } catch {
+        ctx.addIssue({ code: "custom", message: 'must be JSON like {"AAPL":{"token":"0x…","feed":"0x…"}}' });
+        return z.NEVER;
+      }
+    }),
+    JSON.stringify(DEFAULT_EQUITIES),
+  ),
+
+  ORACLE_PRIVATE_KEY: optional(privateKey),
+  ENVELOPE_TTL_SECONDS: withDefault(int(5, 86_400), 300),
+
+  FINNHUB_API_KEY: optional(z.string()),
+  TWELVE_DATA_API_KEY: optional(z.string()),
+  QUOTE_MAX_AGE_SECONDS: withDefault(int(1, 604_800), 86_400),
+  SEC_USER_AGENT: optional(z.string().regex(/@/, "must include a contact email, as the SEC requires")),
+  OUTBOUND_USE_ENV_PROXY: withDefault(flag, "false"),
+  HTTP_TIMEOUT_MS: withDefault(int(500, 60_000), 10_000),
+
+  X402_ENFORCE: withDefault(flag, "false"),
+  X402_PAY_TO: optional(address),
+  X402_FACILITATOR_URL: optional(httpUrl),
+  X402_FACILITATOR_TOKEN: optional(z.string()),
+  X402_FACILITATOR_PRIVATE_KEY: optional(privateKey),
+  X402_ASSET_NAME: withDefault(z.string(), "Global Dollar"),
+  X402_ASSET_VERSION: withDefault(z.string(), "1"),
+  PRICE_NORMALIZE: withDefault(usdg, "0.01"),
+  PRICE_QUOTE: withDefault(usdg, "0.005"),
+  PRICE_DEX: withDefault(usdg, "0.005"),
+  PRICE_WALLET: withDefault(usdg, "0.002"),
+  PRICE_TX: withDefault(usdg, "0.002"),
+
+  REGISTRY_ADDRESS: optional(address),
+  STAKING_ADDRESS: optional(address),
+  CHECKPOINT_PRIVATE_KEY: optional(privateKey),
+  CHECKPOINT_INTERVAL_SECONDS: withDefault(int(0, 604_800), 0),
+  TIER_RATE_LIMITS: withDefault(fourInts, "60,300,1200,6000"),
+  TIER_DISCOUNT_BPS: withDefault(fourInts, "0,500,1500,3000"),
+});
+
+export type Env = z.infer<typeof schema>;
+
+export interface Config {
+  env: Env;
+  chain: ChainConfig;
+  /** Base price of each paid kind, in USDG units. */
+  prices: Record<EnvelopeKind, bigint>;
+  corsOrigins: string[];
+  publicUrl: string;
+}
+
+const USDG_DECIMALS = 6;
+const toUnits = (decimal: string): bigint => {
+  const [whole = "0", fraction = ""] = decimal.split(".");
+  return BigInt(whole + fraction.padEnd(USDG_DECIMALS, "0"));
+};
+
+/** Reads and checks the environment. Error messages name variables but never print their values. */
+export function loadConfig(source: Record<string, string | undefined>): Config {
+  const parsed = schema.safeParse(source);
+  if (!parsed.success)
+    throw new Error(`Invalid configuration:\n${parsed.error.issues.map((i) => `  ${i.path.join(".")}: ${i.code === "custom" || i.code === "invalid_format" ? i.message : "has an invalid value"}`).join("\n")}`);
+  const env = parsed.data;
+  const problems: string[] = [];
+  const corsOrigins = env.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean);
+  for (const origin of corsOrigins)
+    if (!URL.canParse(origin) || new URL(origin).origin !== origin) problems.push("CORS_ORIGINS: each entry must be a bare origin such as https://example.com");
+  if (env.X402_ENFORCE) {
+    if (!env.X402_PAY_TO) problems.push("X402_PAY_TO: required when X402_ENFORCE=true");
+    if (!env.X402_FACILITATOR_URL === !env.X402_FACILITATOR_PRIVATE_KEY)
+      problems.push("X402_FACILITATOR_URL or X402_FACILITATOR_PRIVATE_KEY: set exactly one when X402_ENFORCE=true");
+  }
+  if (env.CHECKPOINT_INTERVAL_SECONDS > 0 && !(env.REGISTRY_ADDRESS && env.CHECKPOINT_PRIVATE_KEY))
+    problems.push("CHECKPOINT_INTERVAL_SECONDS: needs REGISTRY_ADDRESS and CHECKPOINT_PRIVATE_KEY");
+  if (env.TIER_DISCOUNT_BPS.some((bps) => bps > 10_000)) problems.push("TIER_DISCOUNT_BPS: values cannot exceed 10000");
+  if (env.TIER_RATE_LIMITS.some((n) => n < 1)) problems.push("TIER_RATE_LIMITS: values must be positive");
+  if (env.NODE_ENV === "production") {
+    if (!env.ORACLE_PRIVATE_KEY) problems.push("ORACLE_PRIVATE_KEY: required in production");
+    if (!env.PUBLIC_API_URL?.startsWith("https://")) problems.push("PUBLIC_API_URL: an https URL is required in production");
+  }
+  if (problems.length) throw new Error(`Invalid configuration:\n${problems.map((p) => `  ${p}`).join("\n")}`);
+
+  return {
+    env,
+    corsOrigins,
+    publicUrl: env.PUBLIC_API_URL ?? `http://localhost:${env.PORT}`,
+    prices: {
+      normalize: toUnits(env.PRICE_NORMALIZE),
+      "stock.quote": toUnits(env.PRICE_QUOTE),
+      "dex.liquidity": toUnits(env.PRICE_DEX),
+      "wallet.state": toUnits(env.PRICE_WALLET),
+      "tx.decode": toUnits(env.PRICE_TX),
+    },
+    chain: {
+      chainId: env.CHAIN_ID, rpcUrl: env.RPC_URL, explorerUrl: env.EXPLORER_URL, usdg: env.USDG_ADDRESS, weth: env.WETH_ADDRESS,
+      uniswapV2Factory: env.UNISWAP_V2_FACTORY, uniswapV3Factory: env.UNISWAP_V3_FACTORY, uniswapV4StateView: env.UNISWAP_V4_STATE_VIEW,
+      equities: env.EQUITY_LISTINGS, timeoutMs: env.HTTP_TIMEOUT_MS,
+    },
+  };
+}

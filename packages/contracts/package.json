@@ -1,0 +1,16 @@
+{
+  "name": "@canon/contracts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node tools/forge.mjs build",
+    "test": "node tools/forge.mjs test",
+    "typecheck": "node tools/forge.mjs build"
+  },
+  "devDependencies": {
+    "@foundry-rs/forge": "^1.7.1",
+    "@openzeppelin/contracts": "^5.6.1",
+    "solc": "0.8.30"
+  }
+}

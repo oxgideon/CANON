@@ -1,0 +1,15 @@
+node_modules
+dist
+.next
+out
+cache
+broadcast
+*.db
+*.db-*
+.env
+.env.*
+!.env.example
+*.log
+next-env.d.ts
+*.tsbuildinfo
+test-results

@@ -1,0 +1,29 @@
+{
+  "name": "@canon/core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./verify": {
+      "types": "./dist/verify.d.ts",
+      "default": "./dist/verify.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "canonicalize": "^5.1.0",
+    "csv-parse": "^7.0.3",
+    "fast-xml-parser": "^5.12.2",
+    "undici": "^8.14.1",
+    "viem": "^2.58.15",
+    "zod": "^4.6.7"
+  }
+}

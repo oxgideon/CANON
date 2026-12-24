@@ -1,0 +1,158 @@
+import { CanonError, ENVELOPE_KINDS } from "@canon/core";
+import cors from "@fastify/cors";
+import helmet from "@fastify/helmet";
+import rateLimit from "@fastify/rate-limit";
+import { decodePaymentSignatureHeader, encodePaymentRequiredHeader, encodePaymentResponseHeader } from "@x402/core/http";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
+import { type LocalAccount } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { z } from "zod";
+import type { Access } from "./access.js";
+import type { Config } from "./config.js";
+import type { Store } from "./db/store.js";
+import { llmsTxt, openApi } from "./docs.js";
+import { publicError } from "./errors.js";
+import { handleMcp } from "./mcp.js";
+import { PaymentRequiredError } from "./payments.js";
+import { CanonService, ENDPOINTS } from "./service.js";
+
+declare module "fastify" {
+  interface FastifyRequest {
+    access: Access;
+  }
+}
+
+const receiptsQuery = z.strictObject({
+  limit: z.coerce.number().int().min(1).max(100).default(25),
+  cursor: z.string().max(64).optional(),
+  kind: z.enum(ENVELOPE_KINDS).optional(),
+  paid: z.enum(["true", "false"]).transform((v) => v === "true").optional(),
+});
+
+export async function buildApp(config: Config, store: Store): Promise<{ app: FastifyInstance; service: CanonService }> {
+  const { env } = config;
+  const app = Fastify({
+    // Trusts only our own proxies' X-Forwarded-For entries, so callers cannot choose the IP they are limited by.
+    trustProxy: env.TRUST_PROXY_HOPS > 0 ? (_address: string, hop: number) => hop < env.TRUST_PROXY_HOPS : false,
+    bodyLimit: 4_000_000,
+    logger: {
+      level: env.LOG_LEVEL,
+      redact: {
+        paths: ["authorization", "cookie", '["payment-signature"]', '["x-canon-signature"]'].map((k) => `req.headers${k.startsWith("[") ? k : `.${k}`}`),
+        censor: "[redacted]",
+      },
+      serializers: {
+        // Viem errors quote the RPC URL, which often has an API key in its path.
+        err(error: Error & { code?: string; shortMessage?: string }) {
+          const secrets = [env.RPC_URL, env.X402_FACILITATOR_TOKEN, env.FINNHUB_API_KEY, env.TWELVE_DATA_API_KEY].filter((s) => s !== undefined);
+          const scrub = (t: string) => secrets.reduce((out, secret) => out.replaceAll(secret, "[redacted]"), t);
+          const causes: string[] = [];
+          for (let e = error.cause; e instanceof Error && causes.length < 4; e = e.cause) causes.push(scrub(`${e.name}: ${(e as typeof error).shortMessage ?? e.message}`));
+          return { type: error.name, code: error.code, message: scrub(error.shortMessage ?? error.message), stack: scrub(error.stack ?? ""), causes };
+        },
+      },
+    },
+  });
+
+  let signer: LocalAccount;
+  if (env.ORACLE_PRIVATE_KEY) signer = privateKeyToAccount(env.ORACLE_PRIVATE_KEY);
+  else {
+    signer = privateKeyToAccount(generatePrivateKey());
+    app.log.warn({ signer: signer.address }, "ORACLE_PRIVATE_KEY is not set: signing with a temporary key that changes on restart");
+  }
+  if (!env.X402_ENFORCE) app.log.warn("X402_ENFORCE is false: data endpoints are free");
+  const service = new CanonService(config, store, signer, app.log);
+
+  await app.register(helmet, { contentSecurityPolicy: { directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] } }, crossOriginResourcePolicy: { policy: "cross-origin" } });
+  await app.register(cors, {
+    origin: config.corsOrigins,
+    methods: ["GET", "POST", "DELETE"],
+    exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE", "X-Canon-Receipt", "Retry-After", "Mcp-Session-Id", "Mcp-Protocol-Version"],
+  });
+  // First limit: by IP and before any signature or chain work, at the highest tier's allowance.
+  await app.register(rateLimit, { max: env.TIER_RATE_LIMITS[3], timeWindow: 60_000, hook: "onRequest" });
+  const tierLimit = app.createRateLimit({
+    timeWindow: 60_000,
+    max: (request: FastifyRequest) => service.access.rateLimit(request.access.tier),
+    keyGenerator: (request: FastifyRequest) => (request.access.tier > 0 ? `wallet:${request.access.wallet}` : `ip:${request.ip}`),
+  });
+  app.decorateRequest("access");
+  // Second limit: by staking tier, on everything that does real work.
+  const metered = {
+    preHandler: async (request: FastifyRequest) => {
+      request.access = await service.access.resolve(request.headers);
+      const result = await tierLimit(request);
+      if (!result.isAllowed && result.isExceeded) throw new CanonError("RATE_LIMITED", `Limit of ${result.max} requests per minute reached; retry in ${result.ttlInSeconds}s`);
+    },
+  };
+
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof PaymentRequiredError)
+      return reply.status(402).header("PAYMENT-REQUIRED", encodePaymentRequiredHeader(error.required)).header("Cache-Control", "no-store").send(error.required);
+    const { status, body } = publicError(error);
+    if (status >= 500) request.log[status === 500 ? "error" : "warn"]({ err: error }, "request failed");
+    if (status === 429 && !reply.hasHeader("retry-after")) reply.header("Retry-After", "60");
+    return reply.status(status).send({ ...body, requestId: request.id });
+  });
+  app.setNotFoundHandler((request, reply) => reply.status(404).send({ error: { code: "NOT_FOUND", message: `No route ${request.method} ${request.url.split("?")[0]}` }, requestId: request.id }));
+
+  for (const endpoint of ENDPOINTS) {
+    app.route({
+      method: endpoint.method, url: endpoint.path, ...metered,
+      handler: async (request, reply) => {
+        const header = request.headers["payment-signature"];
+        let payment: unknown;
+        if (typeof header === "string") {
+          try {
+            payment = decodePaymentSignatureHeader(header);
+          } catch {
+            throw new CanonError("INVALID_REQUEST", "PAYMENT-SIGNATURE is not a valid x402 payment payload");
+          }
+        }
+        const nonce = request.headers["x-canon-nonce"];
+        const input = endpoint.method === "GET" ? request.query : request.body;
+        const { envelope, receiptId, settlement } = await service.call(endpoint, input, {
+          access: request.access, transport: "rest", payment, nonce: typeof nonce === "string" ? nonce : undefined,
+        });
+        if (settlement) reply.header("PAYMENT-RESPONSE", encodePaymentResponseHeader(settlement));
+        return reply.header("X-Canon-Receipt", receiptId).header("Cache-Control", "no-store").send(envelope);
+      },
+    });
+  }
+
+  app.post("/v1/verify", metered, (request) => service.verify(request.body));
+  app.get("/v1/oracle/info", metered, () => service.info());
+  app.get("/v1/stats", metered, () => service.stats());
+  app.get("/v1/receipts", metered, async (request) => {
+    const { receipts, nextCursor } = await store.listReceipts(receiptsQuery.parse(request.query));
+    return { receipts: receipts.map((r) => service.receiptView(r)), nextCursor };
+  });
+  app.get<{ Params: { id: string } }>("/v1/receipts/:id", metered, (request) => service.receipt(request.params.id));
+
+  app.post("/mcp", metered, (request, reply) => handleMcp(service, request, reply, request.access));
+  // There are no sessions, so there is no stream to open or close.
+  app.route({ method: ["GET", "DELETE"], url: "/mcp", handler: (_, reply) => reply.status(405).header("Allow", "POST").send({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }) });
+
+  app.get("/health", async (_, reply) => {
+    const within = <T>(work: Promise<T>) => Promise.race([work, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 3000).unref())]);
+    const [database, rpcStatus, payments] = await Promise.all([
+      within(store.ping()).then(() => "ok", () => "unavailable"),
+      within(service.chain.assertChain().then(() => service.chain.client.getBlockNumber())).then((block) => ({ status: "ok", blockNumber: block.toString() }), () => ({ status: "unavailable", blockNumber: null })),
+      service.payments ? within(service.payments.ready()).then(() => "ready", () => "unavailable") : "disabled",
+    ]);
+    // Documents can still be normalized and verified without the RPC, so only the database decides the status code.
+    const status = database !== "ok" ? "unavailable" : rpcStatus.status !== "ok" || payments === "unavailable" ? "degraded" : "ok";
+    return reply.status(database === "ok" ? 200 : 503).send({ status, database, rpc: rpcStatus, payments });
+  });
+  const spec = openApi(config);
+  const guide = llmsTxt(config);
+  app.get("/openapi.json", () => spec);
+  app.get("/llms.txt", (_, reply) => reply.type("text/plain; charset=utf-8").send(guide));
+
+  if (env.CHECKPOINT_INTERVAL_SECONDS > 0) {
+    const timer = setInterval(() => service.checkpoints.commit().catch((err) => app.log.error({ err }, "checkpoint failed")), env.CHECKPOINT_INTERVAL_SECONDS * 1000);
+    app.addHook("onClose", async () => clearInterval(timer));
+  }
+  app.addHook("onClose", () => store.close());
+  return { app, service };
+}

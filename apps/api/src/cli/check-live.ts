@@ -67,6 +67,20 @@ for (const venue of DEX_VENUES)
     if (venue === "aero" || venue === "ramses") return `${pools.length} pools, ${priced.length} with a price: ${priced.map((p) => p.price?.decimal.slice(0, 9)).join(", ")}`;
     return pools.length ? `${pools.length} pools, first price ${pools[0]?.price?.decimal}` : "reachable, no pool";
   });
+await check("DEX pair input", async () => {
+  const [forward, reversed] = await Promise.all([
+    readDex(chain, { token: settings.weth, pair: settings.usdg, venue: "uniswap-v3" }),
+    readDex(chain, { token: settings.usdg, pair: settings.weth, venue: "uniswap-v3" }),
+  ]);
+  const prices = [forward, reversed].map(({ data }) => Number((data.reference as { price: { decimal: string } } | null)?.price.decimal));
+  ensure(Math.abs((prices[0] as number) * (prices[1] as number) - 1) < 0.02, `reversed prices do not agree: ${prices.join(" and ")}`);
+  const { data } = await readDex(chain, { token: settings.weth, venue: "all" });
+  const pools = (data.pools as { venue: string; pool: string; type: string }[]).filter((p) => p.pool.length === 42 && p.type !== "liquidity_book");
+  const refused = await Promise.all(pools.map(({ pool }) =>
+    readDex(chain, { token: settings.weth, pair: pool as `0x${string}`, venue: "all" }).then(() => false, (error: Error) => /pair is a pool/.test(error.message))));
+  ensure(pools.length && refused.every(Boolean), "a pool address was accepted as a token");
+  return `both directions agree, and all ${pools.length} pool addresses tried were refused`;
+});
 await check("Wallet read", async () => {
   const { data } = await readWallet(chain, { address: settings.usdg, tokens: [] });
   return `${data.accountType} at block ${data.blockNumber}`;

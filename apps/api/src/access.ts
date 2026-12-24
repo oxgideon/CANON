@@ -5,7 +5,8 @@ import { stakingAbi } from "./contracts.js";
 
 export const TIER_NAMES = ["Public", "Builder", "Professional", "Institutional"] as const;
 const WINDOW_SECONDS = 300;
-const CACHE_MS = 60_000;
+// Short, because stakes can be withdrawn at any time and a tier should end with them.
+const CACHE_MS = 10_000;
 
 export const ACCESS_TYPES = {
   AccessRequest: [
@@ -55,7 +56,7 @@ export class AccessControl {
     if (!address) return 0;
     const cached = this.#cache.get(wallet);
     if (cached && cached.until > Date.now()) return cached.tier;
-    const tier = (await rpc(this.chain.client.readContract({ address, abi: stakingAbi, functionName: "tierOf", args: [wallet] }))) as Access["tier"];
+    const tier = (await rpc(this.chain.client.readContract({ address, abi: stakingAbi, functionName: "getTier", args: [wallet] }))) as Access["tier"];
     if (this.#cache.size > 10_000) this.#cache.clear();
     this.#cache.set(wallet, { tier, until: Date.now() + CACHE_MS });
     return tier;

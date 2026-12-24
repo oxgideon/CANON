@@ -6,6 +6,7 @@ import { drizzle } from "drizzle-orm/pglite";
 import { migrate } from "drizzle-orm/pglite/migrator";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
+import { PriorityScheduler } from "../src/scheduler.js";
 import * as pgSchema from "../src/db/schema.pg.js";
 import { type Database, Store, openStore } from "../src/db/store.js";
 
@@ -33,6 +34,12 @@ describe("configuration", () => {
     [{ CORS_ORIGINS: "*" }, /CORS_ORIGINS/],
     [{ EQUITY_LISTINGS: "{" }, /EQUITY_LISTINGS/],
   ])("rejects %o", (env, message) => expect(() => loadConfig(env as Record<string, string>)).toThrow(message));
+  it("lets the oracle key send checkpoints when no separate key is set", () => {
+    const env = { CHECKPOINT_INTERVAL_SECONDS: "60", REGISTRY_ADDRESS: A };
+    expect(() => loadConfig(env)).toThrow(/ORACLE_PRIVATE_KEY/);
+    expect(() => loadConfig({ ...env, ORACLE_PRIVATE_KEY: KEY })).not.toThrow();
+    expect(() => loadConfig({ ...env, CHECKPOINT_PRIVATE_KEY: KEY })).not.toThrow();
+  });
   it("never prints a rejected secret", () => {
     try {
       loadConfig({ ORACLE_PRIVATE_KEY: "0xsecret-value" });
@@ -105,5 +112,49 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     expect((await store.createCheckpoint(9999, 100, () => "r2"))?.leafCount).toBe(1);
     expect(await store.createCheckpoint(9999, 100, () => "r3")).toBeNull();
     await store.close();
+  });
+});
+
+describe("priority scheduler", () => {
+  const setup = (limits: Partial<PriorityScheduler["limits"]> = {}) => {
+    let clock = 0;
+    const scheduler = new PriorityScheduler({ concurrency: 1, queue: 10, timeoutMs: 1000, ...limits }, () => clock);
+    const order: string[] = [];
+    let release = () => {};
+    const blocker = scheduler.run(0, () => new Promise<void>((resolve) => (release = resolve)));
+    const add = (name: string, tier: number) => scheduler.run(tier, async () => void order.push(name));
+    return { order, add, blocker, open: () => release(), tick: (ms: number) => (clock += ms) };
+  };
+  it("runs higher tiers first, and equal tiers in order of arrival", async () => {
+    const s = setup();
+    const all = [s.add("a0", 0), s.add("b2", 2), s.add("c0", 0), s.add("d3", 3), s.add("e2", 2)];
+    s.open();
+    await Promise.all([s.blocker, ...all]);
+    expect(s.order).toEqual(["d3", "b2", "e2", "a0", "c0"]);
+  });
+  it("does not starve the public tier", async () => {
+    const s = setup();
+    const old = s.add("public", 0);
+    s.tick(6001);
+    const late = s.add("institutional", 3);
+    s.open();
+    await Promise.all([s.blocker, old, late]);
+    expect(s.order).toEqual(["public", "institutional"]);
+  });
+  it("turns away the lowest tier when full, and anything that waits too long", async () => {
+    const s = setup({ queue: 1, timeoutMs: 50 });
+    const low = s.add("low", 0);
+    const high = s.add("high", 1);
+    await expect(low).rejects.toMatchObject({ code: "OVERLOADED", status: 503 });
+    await expect(high).rejects.toMatchObject({ code: "OVERLOADED" });
+    s.open();
+    await s.blocker;
+    await s.add("after", 0);
+    expect(s.order).toEqual(["after"]);
+  });
+  it("frees its slot when the work fails", async () => {
+    const scheduler = new PriorityScheduler({ concurrency: 1, queue: 0, timeoutMs: 50 });
+    await expect(scheduler.run(0, () => Promise.reject(new Error("x")))).rejects.toThrow("x");
+    expect(await scheduler.run(0, async () => 1)).toBe(1);
   });
 });

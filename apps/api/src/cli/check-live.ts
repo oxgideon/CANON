@@ -61,6 +61,10 @@ for (const venue of DEX_VENUES)
   await check(`WETH/USDG on ${venue}`, async () => {
     const { data } = await readDex(chain, { token: settings.weth, venue });
     const pools = data.pools as { price: { decimal: string } | null }[];
+    // These two are known to list this pair, so finding nothing would mean an address or interface is wrong.
+    if (venue === "aero" || venue === "ramses") ensure(pools.length, "no pool found");
+    const priced = pools.filter((p) => p.price);
+    if (venue === "aero" || venue === "ramses") return `${pools.length} pools, ${priced.length} with a price: ${priced.map((p) => p.price?.decimal.slice(0, 9)).join(", ")}`;
     return pools.length ? `${pools.length} pools, first price ${pools[0]?.price?.decimal}` : "reachable, no pool";
   });
 await check("Wallet read", async () => {

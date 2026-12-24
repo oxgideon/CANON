@@ -34,6 +34,11 @@ const schema = z.object({
   UNISWAP_V2_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.uniswapV2Factory),
   UNISWAP_V3_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.uniswapV3Factory),
   UNISWAP_V4_STATE_VIEW: withDefault(venueAddress, ROBINHOOD_DEFAULTS.uniswapV4StateView),
+  AERO_SLIPSTREAM_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.aero.slipstreamFactory),
+  AERO_VOLATILE_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.aero.volatileFactory),
+  RAMSES_V3_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.ramses.v3Factory),
+  RAMSES_PAIR_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.ramses.pairFactory),
+  RAMSES_DLMM_FACTORY: withDefault(venueAddress, ROBINHOOD_DEFAULTS.ramses.dlmmFactory),
   EQUITY_LISTINGS: withDefault(
     z.string().transform((text, ctx) => {
       try {
@@ -75,6 +80,9 @@ const schema = z.object({
   CHECKPOINT_INTERVAL_SECONDS: withDefault(int(0, 604_800), 0),
   TIER_RATE_LIMITS: withDefault(fourInts, "60,300,1200,6000"),
   TIER_DISCOUNT_BPS: withDefault(fourInts, "0,500,1500,3000"),
+  MAX_CONCURRENT_READS: withDefault(int(1, 10_000), 32),
+  READ_QUEUE_SIZE: withDefault(int(0, 100_000), 500),
+  READ_QUEUE_TIMEOUT_MS: withDefault(int(100, 30_000), 10_000),
 });
 
 export type Env = z.infer<typeof schema>;
@@ -109,8 +117,8 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     if (!env.X402_FACILITATOR_URL === !env.X402_FACILITATOR_PRIVATE_KEY)
       problems.push("X402_FACILITATOR_URL or X402_FACILITATOR_PRIVATE_KEY: set exactly one when X402_ENFORCE=true");
   }
-  if (env.CHECKPOINT_INTERVAL_SECONDS > 0 && !(env.REGISTRY_ADDRESS && env.CHECKPOINT_PRIVATE_KEY))
-    problems.push("CHECKPOINT_INTERVAL_SECONDS: needs REGISTRY_ADDRESS and CHECKPOINT_PRIVATE_KEY");
+  if (env.CHECKPOINT_INTERVAL_SECONDS > 0 && !(env.REGISTRY_ADDRESS && (env.CHECKPOINT_PRIVATE_KEY ?? env.ORACLE_PRIVATE_KEY)))
+    problems.push("CHECKPOINT_INTERVAL_SECONDS: needs REGISTRY_ADDRESS and ORACLE_PRIVATE_KEY or CHECKPOINT_PRIVATE_KEY");
   if (env.TIER_DISCOUNT_BPS.some((bps) => bps > 10_000)) problems.push("TIER_DISCOUNT_BPS: values cannot exceed 10000");
   if (env.TIER_RATE_LIMITS.some((n) => n < 1)) problems.push("TIER_RATE_LIMITS: values must be positive");
   if (env.NODE_ENV === "production") {
@@ -133,6 +141,8 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     chain: {
       chainId: env.CHAIN_ID, rpcUrl: env.RPC_URL, explorerUrl: env.EXPLORER_URL, usdg: env.USDG_ADDRESS, weth: env.WETH_ADDRESS,
       uniswapV2Factory: env.UNISWAP_V2_FACTORY, uniswapV3Factory: env.UNISWAP_V3_FACTORY, uniswapV4StateView: env.UNISWAP_V4_STATE_VIEW,
+      aero: { slipstreamFactory: env.AERO_SLIPSTREAM_FACTORY, volatileFactory: env.AERO_VOLATILE_FACTORY },
+      ramses: { v3Factory: env.RAMSES_V3_FACTORY, pairFactory: env.RAMSES_PAIR_FACTORY, dlmmFactory: env.RAMSES_DLMM_FACTORY },
       equities: env.EQUITY_LISTINGS, timeoutMs: env.HTTP_TIMEOUT_MS,
     },
   };

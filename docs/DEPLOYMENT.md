@@ -19,21 +19,20 @@ Use a separate key for each role.
 | --- | --- | --- |
 | Contract owner | Nothing | Use a multisig. Can change signers, fee shares and tiers |
 | Deployer | ETH | Needed once |
-| Oracle signer | Nothing | `ORACLE_PRIVATE_KEY` |
-| Checkpoint committer | A little ETH | `CHECKPOINT_PRIVATE_KEY` |
+| Oracle signer | A little ETH | `ORACLE_PRIVATE_KEY`. Signs responses and sends checkpoints |
 | Facilitator | A little ETH | `X402_FACILITATOR_PRIVATE_KEY`, only if self-hosted |
 
 ## 3. Deploy the contracts
 
 ```bash
 cd packages/contracts
-export CONTRACT_OWNER=0x... ORACLE_SIGNER=0x... CHECKPOINT_COMMITTER=0x...
+export CONTRACT_OWNER=0x... ORACLE_SIGNER=0x...
 export USDG_ADDRESS=0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168
 export FEE_TREASURY=0x...
 # Optional second recipient:
 export FEE_OPERATIONS=0x... FEE_OPERATIONS_BPS=2000
 # Optional staking. Amounts are in the token's smallest units:
-export STAKING_TOKEN_ADDRESS=0x... TIER_1_THRESHOLD=... TIER_2_THRESHOLD=... TIER_3_THRESHOLD=... UNSTAKE_COOLDOWN_SECONDS=604800
+export STAKING_TOKEN_ADDRESS=0x... TIER_1_THRESHOLD=... TIER_2_THRESHOLD=... TIER_3_THRESHOLD=...
 ```
 
 Simulate first. This sends nothing:
@@ -71,7 +70,6 @@ X402_PAY_TO=<CanonFeeVault>
 X402_FACILITATOR_URL=https://...
 REGISTRY_ADDRESS=<CanonRegistry>
 STAKING_ADDRESS=<CanonStaking>
-CHECKPOINT_PRIVATE_KEY=0x...
 CHECKPOINT_INTERVAL_SECONDS=3600
 ```
 
@@ -79,6 +77,8 @@ CHECKPOINT_INTERVAL_SECONDS=3600
 pnpm install --frozen-lockfile && pnpm build
 pnpm --filter @canon/api start
 ```
+
+To keep ETH off the oracle key, set `CHECKPOINT_PRIVATE_KEY` to a second key that the owner has authorized with `setSigner`. That key can then also sign responses, so protect it equally.
 
 Keep keys in your platform's secret store. Set `CHECKPOINT_INTERVAL_SECONDS` on one instance only. `/health` returns 200 while the database works, and reports `degraded` if the RPC or payments are unavailable.
 

@@ -10,6 +10,7 @@ export type ErrorCode =
   | "NONCE_REUSED"
   | "UNAUTHORIZED"
   | "RATE_LIMITED"
+  | "OVERLOADED"
   | "PAYMENT_ERROR"
   | "INTERNAL";
 
@@ -25,6 +26,7 @@ const STATUS: Record<ErrorCode, number> = {
   NONCE_REUSED: 409,
   UNAUTHORIZED: 401,
   RATE_LIMITED: 429,
+  OVERLOADED: 503,
   PAYMENT_ERROR: 502,
   INTERNAL: 500,
 };

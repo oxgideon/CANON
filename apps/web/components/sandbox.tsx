@@ -94,7 +94,7 @@ export function Sandbox() {
           <form key="dex" onSubmit={submit((form) => get("/v1/dex/liquidity", form))}>
             <Field label="Token address" hint="Filled in with WETH"><input className="mono" name="token" defaultValue="0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73" required spellCheck={false} /></Field>
             <Field label="Quote token address (optional)" hint="USDG if left empty"><input className="mono" name="quote" spellCheck={false} /></Field>
-            <Field label="Venue"><select name="venue"><option value="all">All venues</option><option value="uniswap-v2">Uniswap v2</option><option value="uniswap-v3">Uniswap v3</option><option value="uniswap-v4">Uniswap v4</option></select></Field>
+            <Field label="Venue"><select name="venue"><option value="all">All venues</option><option value="uniswap-v2">Uniswap v2</option><option value="uniswap-v3">Uniswap v3</option><option value="uniswap-v4">Uniswap v4</option><option value="aero">Aero</option><option value="ramses">Ramses</option></select></Field>
             {button}
           </form>
         )}

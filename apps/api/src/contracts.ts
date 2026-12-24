@@ -6,8 +6,9 @@ export const registryAbi = parseAbi([
   "function checkpointCount() view returns (uint256)",
   "function checkpointIdOfRoot(bytes32) view returns (uint256)",
   "function getCheckpoint(uint256 id) view returns (Checkpoint)",
-  "function verifyInclusion(uint256 id, bytes32 leaf, bytes32[] proof) view returns (bool)",
-  "error NotCommitter(address caller)",
+  "struct Receipt { bytes32 payloadHash; bytes32 nonce; address signer; uint64 issuedAt; bytes32 paymentTransaction; }",
+  "function verifyReceipt(uint256 id, Receipt receipt, bytes32[] proof) view returns (bool)",
+  "error NotSignerOrOwner(address caller)",
   "error EmptyCheckpoint()",
   "error InvalidPeriod(uint64 periodStart, uint64 periodEnd)",
   "error RootAlreadyCommitted(bytes32 root, uint256 id)",
@@ -16,9 +17,16 @@ export const registryAbi = parseAbi([
 ]);
 
 export const stakingAbi = parseAbi([
-  "function tierOf(address account) view returns (uint8)",
+  "function getTier(address user) view returns (uint8)",
   "function tierThresholds() view returns (uint256[3])",
   "function stakingToken() view returns (address)",
+]);
+
+export const vaultAbi = parseAbi([
+  "function feeToken() view returns (address)",
+  "function totalFeesCollected() view returns (uint256)",
+  "function totalRouted() view returns (uint256)",
+  "function pendingFees() view returns (uint256)",
 ]);
 
 export const usdgAbi = parseAbi([

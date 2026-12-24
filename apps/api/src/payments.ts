@@ -1,7 +1,7 @@
 import { type ChainContext, CanonError, amountFromUnits, rpc } from "@canon/core";
 import { x402Facilitator } from "@x402/core/facilitator";
 import { type FacilitatorClient, HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
-import type { PaymentPayload, PaymentRequired, PaymentRequirements, SettleResponse } from "@x402/core/types";
+import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError, type SettleResponse } from "@x402/core/types";
 import { toFacilitatorEvmSigner } from "@x402/evm";
 import { ExactEvmScheme as ExactFacilitatorScheme } from "@x402/evm/exact/facilitator";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
@@ -35,6 +35,9 @@ export interface Settlement {
   response: SettleResponse;
   confirmed: { transactionHash: Hex; blockNumber: string };
 }
+
+/** Well under the time after which the store treats a pending payment as abandoned. */
+const FACILITATOR_TIMEOUT_MS = 30_000;
 
 const authorizationSchema = z.object({
   signature: z.string().regex(/^0x([0-9a-fA-F]{2})+$/).max(4096),
@@ -84,6 +87,7 @@ export class PaymentGate {
       ? selfHostedFacilitator(config, env.X402_FACILITATOR_PRIVATE_KEY, chain)
       : new HTTPFacilitatorClient({
           url: env.X402_FACILITATOR_URL as string,
+          timeoutMs: FACILITATOR_TIMEOUT_MS,
           ...(token && {
             createAuthHeaders: async () => {
               const headers = { authorization: `Bearer ${token}` };
@@ -217,22 +221,37 @@ export class PaymentGate {
   ): Promise<Settlement["confirmed"]> {
     let transaction: Hex | null = null;
     let reason = "settlement failed";
+    // Without an answer, the transfer may still land after we have looked for it.
+    let answered = true;
     try {
       const result = await this.#server.settlePayment(payload, requirements);
       if (/^0x[0-9a-fA-F]{64}$/.test(result.transaction)) transaction = result.transaction as Hex;
       if (!result.success) reason = result.errorReason ?? reason;
     } catch (error) {
-      reason = "the facilitator did not confirm settlement";
+      if (error instanceof SettleError) reason = error.errorReason ?? reason;
+      else answered = false;
       this.log.warn({ err: error }, "facilitator settle failed");
     }
     // The facilitator's word is not enough in either direction. The chain decides.
-    try {
-      const confirmed = (transaction && (await this.#confirm(payment, transaction))) ?? (await this.#findSettlement(payment));
-      if (confirmed) return confirmed;
-    } catch (error) {
+    const unconfirmed = async (cause?: unknown) => {
       await this.store.updatePayment(payment.id, { status: "settled", failureReason: "awaiting onchain confirmation" });
-      throw new CanonError("PAYMENT_ERROR", "Settlement could not be confirmed onchain yet. Retry with the same payment; it cannot be charged twice.", { cause: error });
+      return new CanonError("PAYMENT_ERROR", "Settlement could not be confirmed onchain yet. Retry with the same payment; it cannot be charged twice.", { cause });
+    };
+    let confirmed: Settlement["confirmed"] | null = null;
+    let doubt: unknown;
+    if (transaction) confirmed = await this.#confirm(payment, transaction).catch((error) => ((doubt = error), null));
+    try {
+      // A wrong hash must not hide a real transfer, so also look for the authorization itself.
+      confirmed ??= await this.#findSettlement(payment);
+    } catch (error) {
+      throw await unconfirmed(error);
     }
+    if (confirmed) {
+      // Saved before delivery, so a crash from here on cannot lose track of the payer's money.
+      await this.store.updatePayment(payment.id, confirmed);
+      return confirmed;
+    }
+    if (doubt || !answered) throw await unconfirmed(doubt);
     await this.store.updatePayment(payment.id, { status: "failed", failureReason: reason });
     throw await demand(`Payment was not settled: ${reason}`);
   }
@@ -259,7 +278,10 @@ export class PaymentGate {
     const address = payment.asset as Address;
     const used = await rpc(client.readContract({ address, abi: usdgAbi, functionName: "authorizationState", args: [args.authorizer, args.nonce] }));
     if (!used) return null;
-    if (payment.transactionHash) return this.#confirm(payment, payment.transactionHash as Hex);
+    if (payment.transactionHash) {
+      const known = await this.#confirm(payment, payment.transactionHash as Hex);
+      if (known) return known;
+    }
     const [event] = await rpc(client.getContractEvents({ address, abi: usdgAbi, eventName: "AuthorizationUsed", args, fromBlock: BigInt(payment.claimedAtBlock), toBlock: "latest" }));
     return event ? this.#confirm(payment, event.transactionHash) : null;
   }

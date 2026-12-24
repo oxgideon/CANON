@@ -7,6 +7,8 @@ export const ROBINHOOD_CHAIN_ID = 4663;
 /**
  * Uniswap addresses are from Uniswap's own deployment record:
  * https://github.com/Uniswap/contracts/blob/main/deployments/4663.md
+ * Aero addresses are from https://app.aero.xyz/docs/security/ and Ramses addresses from
+ * https://www.ramses.xyz/docs/contract-addresses (Robinhood tab).
  */
 export const ROBINHOOD_DEFAULTS = {
   rpcUrl: "https://rpc.mainnet.chain.robinhood.com",
@@ -16,6 +18,15 @@ export const ROBINHOOD_DEFAULTS = {
   uniswapV2Factory: "0x8bcEaA40B9AcdfAedF85AdF4FF01F5Ad6517937f",
   uniswapV3Factory: "0x1f7d7550B1b028f7571E69A784071F0205FD2EfA",
   uniswapV4StateView: "0xF3334192D15450CdD385c8B70e03f9A6bD9E673b",
+  aero: {
+    slipstreamFactory: "0xc63d7338c178e805c544B8f897066bD3BBcBE136",
+    volatileFactory: "0x8E6a9FCd1d638CC760Ffba397605Fe3355dE76D2",
+  },
+  ramses: {
+    v3Factory: "0xE0c4ceb92d08CA985bB70fe0a22fEb121A9854A8",
+    pairFactory: "0x43B2Bf9f33036a02fC7A00935571c2A6b0108e66",
+    dlmmFactory: "0xdcD5F77697914E27f56FD263EF82923C8524AbAc",
+  },
 } as const;
 
 export interface EquityListing {
@@ -44,6 +55,8 @@ export interface ChainConfig {
   uniswapV2Factory: Address | null;
   uniswapV3Factory: Address | null;
   uniswapV4StateView: Address | null;
+  aero: { slipstreamFactory: Address | null; volatileFactory: Address | null };
+  ramses: { v3Factory: Address | null; pairFactory: Address | null; dlmmFactory: Address | null };
   equities: Record<string, EquityListing>;
   timeoutMs: number;
 }

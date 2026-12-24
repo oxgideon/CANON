@@ -44,14 +44,13 @@ contract Deploy {
         address stakingToken = vm.envOr("STAKING_TOKEN_ADDRESS", address(0));
 
         vm.startBroadcast();
-        registry = new CanonRegistry(owner, vm.envAddress("ORACLE_SIGNER"), vm.envAddress("CHECKPOINT_COMMITTER"));
+        registry = new CanonRegistry(owner, vm.envAddress("ORACLE_SIGNER"));
         vault = new CanonFeeVault(owner, IERC20(usdg), routes);
         if (stakingToken != address(0)) {
             staking = new CanonStaking(
                 owner,
                 IERC20(stakingToken),
-                [vm.envUint("TIER_1_THRESHOLD"), vm.envUint("TIER_2_THRESHOLD"), vm.envUint("TIER_3_THRESHOLD")],
-                uint64(vm.envOr("UNSTAKE_COOLDOWN_SECONDS", uint256(7 days)))
+                [vm.envUint("TIER_1_THRESHOLD"), vm.envUint("TIER_2_THRESHOLD"), vm.envUint("TIER_3_THRESHOLD")]
             );
         }
         vm.stopBroadcast();

@@ -153,5 +153,6 @@ code { font-family: var(--mono); font-size: .87em; color: var(--ink); }
   .metric .value { font-size: 1.7rem; }
   .proof { padding-left: 20px; }
   .endpoint { padding: 20px 18px; }
+  .code pre { padding-top: 48px; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

@@ -34,7 +34,7 @@ const functions = parseAbi([
   "function swapExactETHForTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline)",
   "function swapExactTokensForETH(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline)",
   "function stake(uint256 amount)",
-  "function requestUnstake(uint256 amount)",
+  "function unstake(uint256 amount)",
   "function commitCheckpoint(bytes32 root, uint64 leafCount, uint64 periodStart, uint64 periodEnd)",
   "function routeFees()",
 ]);

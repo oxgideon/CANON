@@ -8,14 +8,14 @@ import type { CheckpointRow, Receipt, Store } from "./db/store.js";
 
 const MAX_LEAVES = 5000;
 
-export const leafOf = ({ call, payment }: Pick<Receipt, "call" | "payment">): Hex =>
-  receiptLeaf({
-    payloadHash: call.payloadHash as Hex,
-    nonce: call.nonce as Hex,
-    signer: call.signer as Hex,
-    issuedAt: unixSeconds(new Date(call.issuedAt).toISOString()),
-    paymentTransaction: (payment?.status === "paid" ? (payment.transactionHash as Hex | null) : null) ?? zeroHash,
-  });
+const leafFields = ({ call, payment }: Pick<Receipt, "call" | "payment">) => ({
+  payloadHash: call.payloadHash as Hex,
+  nonce: call.nonce as Hex,
+  signer: call.signer as Hex,
+  issuedAt: unixSeconds(new Date(call.issuedAt).toISOString()),
+  paymentTransaction: (payment?.status === "paid" ? (payment.transactionHash as Hex | null) : null) ?? zeroHash,
+});
+export const leafOf = (receipt: Pick<Receipt, "call" | "payment">): Hex => receiptLeaf(leafFields(receipt));
 
 export interface OnchainCheckpoint {
   id: string;
@@ -46,8 +46,11 @@ export class Checkpoints {
   }
 
   async #commit(): Promise<CheckpointRow | null> {
-    const { REGISTRY_ADDRESS: address, CHECKPOINT_PRIVATE_KEY: key } = this.config.env;
-    if (!address || !key) throw new CanonError("SOURCE_NOT_CONFIGURED", "Checkpoints need REGISTRY_ADDRESS and CHECKPOINT_PRIVATE_KEY");
+    const { env } = this.config;
+    const address = env.REGISTRY_ADDRESS;
+    // The registry accepts checkpoints from an oracle signer or the owner.
+    const key = env.CHECKPOINT_PRIVATE_KEY ?? env.ORACLE_PRIVATE_KEY;
+    if (!address || !key) throw new CanonError("SOURCE_NOT_CONFIGURED", "Checkpoints need REGISTRY_ADDRESS and ORACLE_PRIVATE_KEY");
     await this.chain.assertChain();
     const { client } = this.chain;
     // Finish an interrupted checkpoint before starting another. The wait lets the chain clock catch up with ours.
@@ -120,7 +123,7 @@ export class Checkpoints {
     try {
       await this.chain.assertChain();
       const included = await optionalRead(
-        this.chain.client.readContract({ address: base.registry, abi: registryAbi, functionName: "verifyInclusion", args: [BigInt(checkpoint.onchainId), leaf, proof] }),
+        this.chain.client.readContract({ address: base.registry, abi: registryAbi, functionName: "verifyReceipt", args: [BigInt(checkpoint.onchainId), leafFields(receipt), proof] }),
       );
       return { status: included ? ("proven" as const) : ("mismatch" as const), ...base };
     } catch (error) {

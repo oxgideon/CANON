@@ -19,6 +19,15 @@ contract CanonRegistry is Ownable2Step {
         address committer;
     }
 
+    /// @dev The fields of a CANON receipt that its Merkle leaf commits to.
+    struct Receipt {
+        bytes32 payloadHash;
+        bytes32 nonce;
+        address signer;
+        uint64 issuedAt;
+        bytes32 paymentTransaction;
+    }
+
     /// @dev Mirrors the EIP-712 type signed offchain by the oracle.
     struct CanonicalPayload {
         bytes32 payloadHash;
@@ -33,7 +42,6 @@ contract CanonRegistry is Ownable2Step {
     );
 
     mapping(address signer => bool) public isSigner;
-    mapping(address committer => bool) public isCommitter;
     mapping(bytes32 root => uint256 checkpointId) public checkpointIdOfRoot;
 
     /// @notice Number of checkpoints. Ids start at 1; the latest checkpoint's id equals this value.
@@ -41,7 +49,6 @@ contract CanonRegistry is Ownable2Step {
     mapping(uint256 id => Checkpoint) private _checkpoints;
 
     event SignerUpdated(address indexed signer, bool authorized);
-    event CommitterUpdated(address indexed committer, bool authorized);
     event CheckpointCommitted(
         uint256 indexed id,
         bytes32 indexed root,
@@ -52,30 +59,27 @@ contract CanonRegistry is Ownable2Step {
     );
 
     error ZeroAddress();
-    error NotCommitter(address caller);
+    error NotSignerOrOwner(address caller);
     error EmptyCheckpoint();
     error InvalidPeriod(uint64 periodStart, uint64 periodEnd);
     error RootAlreadyCommitted(bytes32 root, uint256 id);
     error UnknownCheckpoint(uint256 id);
 
-    constructor(address owner_, address signer_, address committer_) Ownable(owner_) {
+    constructor(address owner_, address signer_) Ownable(owner_) {
         _setSigner(signer_, true);
-        _setCommitter(committer_, true);
     }
 
+    /// @notice Authorizes or revokes an oracle signer. Checkpoints it already committed stay valid.
     function setSigner(address signer, bool authorized) external onlyOwner {
         _setSigner(signer, authorized);
     }
 
-    function setCommitter(address committer, bool authorized) external onlyOwner {
-        _setCommitter(committer, authorized);
-    }
-
+    /// @notice Anchors a Merkle root of receipts. Callable by an authorized oracle signer or the owner.
     function commitCheckpoint(bytes32 root, uint64 leafCount, uint64 periodStart, uint64 periodEnd)
         external
         returns (uint256 id)
     {
-        if (!isCommitter[msg.sender]) revert NotCommitter(msg.sender);
+        if (!isSigner[msg.sender] && msg.sender != owner()) revert NotSignerOrOwner(msg.sender);
         if (root == bytes32(0) || leafCount == 0) revert EmptyCheckpoint();
         if (periodStart > periodEnd || periodEnd > block.timestamp) revert InvalidPeriod(periodStart, periodEnd);
         if (checkpointIdOfRoot[root] != 0) revert RootAlreadyCommitted(root, checkpointIdOfRoot[root]);
@@ -104,6 +108,17 @@ contract CanonRegistry is Ownable2Step {
         );
     }
 
+    /// @notice True when exactly this receipt was committed in checkpoint `id`.
+    /// @dev Proves inclusion only. It does not require the signer to still be authorized, so rotating a key does
+    ///      not invalidate old receipts. Use `verifyPayload` for the signature itself.
+    function verifyReceipt(uint256 id, Receipt calldata receipt, bytes32[] calldata proof) external view returns (bool) {
+        bytes32 leaf = receiptLeaf(
+            receipt.payloadHash, receipt.nonce, receipt.signer, receipt.issuedAt, receipt.paymentTransaction
+        );
+        return MerkleProof.verifyCalldata(proof, getCheckpoint(id).root, leaf);
+    }
+
+    /// @notice As `verifyReceipt`, for a leaf computed with `receiptLeaf`.
     function verifyInclusion(uint256 id, bytes32 leaf, bytes32[] calldata proof) external view returns (bool) {
         return MerkleProof.verifyCalldata(proof, getCheckpoint(id).root, leaf);
     }
@@ -145,11 +160,5 @@ contract CanonRegistry is Ownable2Step {
         if (signer == address(0)) revert ZeroAddress();
         isSigner[signer] = authorized;
         emit SignerUpdated(signer, authorized);
-    }
-
-    function _setCommitter(address committer, bool authorized) private {
-        if (committer == address(0)) revert ZeroAddress();
-        isCommitter[committer] = authorized;
-        emit CommitterUpdated(committer, authorized);
     }
 }

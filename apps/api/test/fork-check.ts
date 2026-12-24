@@ -31,7 +31,7 @@ try {
 
   api = await startApi({
     RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4),
-    REGISTRY_ADDRESS: chain.registry, CHECKPOINT_PRIVATE_KEY: key(5),
+    REGISTRY_ADDRESS: chain.registry,
   });
   const url = `${api.url}/v1/quote?symbol=AAPL`;
   const unpaid = await fetch(url);
@@ -48,6 +48,10 @@ try {
   ensure(received === BigInt(required.accepts[0]!.amount), `the fee vault received ${received}`);
   console.log(`ok    Paid call: the real USDG contract moved ${received} units to the fee vault and the response verifies`);
 
+  const { feeVault, usdgFees } = (await (await fetch(`${api.url}/v1/stats`)).json()) as { feeVault: { status: string; collected: { units: string }; unrouted: { units: string } }; usdgFees: { units: string } };
+  ensure(feeVault.status === "ok" && feeVault.collected.units === usdgFees.units && feeVault.unrouted.units === usdgFees.units, `fee accounting does not match: ${JSON.stringify({ feeVault, usdgFees })}`);
+  console.log(`ok    Fee accounting: the vault's totalFeesCollected and our ledger both say ${usdgFees.units} units, not yet routed`);
+
   const replay = await fetch(url, { headers });
   ensure(replay.status !== 200, "a used payment was accepted again");
   console.log(`ok    Replayed payment: refused with HTTP ${replay.status}`);
@@ -56,7 +60,10 @@ try {
   await chain.test.mine({ blocks: 1 }); // an idle copy has no new blocks, so its clock stands still
   const checkpoint = await api.service.checkpoints.commit();
   ensure(checkpoint?.leafCount === 1, "the receipt was not checkpointed");
-  console.log(`ok    Checkpoint: receipt root ${checkpoint?.root} committed`);
+  const { receipts } = (await (await fetch(`${api.url}/v1/receipts`)).json()) as { receipts: { id: string }[] };
+  const { checkpointProof } = (await (await fetch(`${api.url}/v1/receipts/${receipts[0]!.id}`)).json()) as { checkpointProof: { status: string } };
+  ensure(checkpointProof.status === "proven", `verifyReceipt says ${checkpointProof.status}`);
+  console.log(`ok    Checkpoint, sent by the oracle signer and proven with verifyReceipt: root ${checkpoint?.root} committed`);
 } catch (error) {
   console.log(`FAIL  ${(error as Error).message}`);
   process.exitCode = 1;

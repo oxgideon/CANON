@@ -8,11 +8,12 @@ let chain: Chain;
 let api: Api;
 let stock: Address;
 let weth: Address;
+let marketEnv: Record<string, string>;
 
 beforeAll(async () => {
   chain = await startChain();
   const market = await deployMarket(chain);
-  ({ stock, weth } = market);
+  ({ stock, weth, env: marketEnv } = market);
   api = await startApi({ RPC_URL: chain.rpcUrl, ...market.env });
 }, 60_000);
 afterAll(async () => {
@@ -55,9 +56,35 @@ describe("dex", () => {
     expect(v2).toMatchObject({ venue: "uniswap-v2", price: { decimal: "250" }, reserves: { token: { decimal: "2" }, quote: { decimal: "500" } } });
     expect(v3).toMatchObject({ venue: "uniswap-v3", feePips: 3000, activeLiquidity: "999", reserves: { quote: { decimal: "700" } } });
     expect(Math.abs(Number(v3.price.decimal) - 256)).toBeLessThan(1e-9);
-    expect(body.data.venues).toEqual([{ venue: "uniswap-v2", status: "ok", poolCount: 1 }, { venue: "uniswap-v3", status: "ok", poolCount: 2 }, { venue: "uniswap-v4", status: "no_pool", poolCount: 0 }]);
+    expect(body.data.venues).toEqual([{ venue: "uniswap-v2", status: "ok", poolCount: 1 }, { venue: "uniswap-v3", status: "ok", poolCount: 2 }, { venue: "uniswap-v4", status: "no_pool", poolCount: 0 }, { venue: "aero", status: "ok", poolCount: 2 }, { venue: "ramses", status: "ok", poolCount: 5 }]);
     expect(empty).toMatchObject({ venue: "uniswap-v3", feePips: 10_000, activeLiquidity: "0", price: null });
     expect(body.data.reference.venue).toBe("uniswap-v3");
+  });
+  it("prices Aero Slipstream and volatile pools", async () => {
+    const { body } = await get(`/v1/dex/liquidity?token=${stock}&venue=aero`);
+    await authentic(body);
+    const [slipstream, volatile] = body.data.pools;
+    expect(slipstream).toMatchObject({ venue: "aero", type: "concentrated", feePips: 138, activeLiquidity: "77", tick: -5 });
+    expect(Math.abs(Number(slipstream.price.decimal) - 256)).toBeLessThan(1e-9);
+    expect(volatile).toMatchObject({ venue: "aero", type: "constant_product", feePips: null, price: { decimal: "250" }, reserves: { quote: { decimal: "500" } } });
+  });
+  it("prices Ramses v3, classic and DLMM pools in either token order", async () => {
+    const { body } = await get(`/v1/dex/liquidity?token=${stock}&venue=ramses`);
+    await authentic(body);
+    const [v3, classic, dlmm, reversed, empty] = body.data.pools;
+    expect(v3).toMatchObject({ venue: "ramses", type: "concentrated", feePips: 900 });
+    expect(classic).toMatchObject({ venue: "ramses", type: "constant_product", feePips: 2500, price: { decimal: "250" } });
+    expect(dlmm).toMatchObject({ type: "liquidity_book", feePips: 500, reserves: { token: { decimal: "1" }, quote: { decimal: "5" } } });
+    expect(reversed).toMatchObject({ type: "liquidity_book", feePips: 1250, reserves: { token: { decimal: "0" }, quote: { decimal: "6" } } });
+    for (const pool of [v3, dlmm, reversed]) expect(Math.abs(Number(pool.price.decimal) - 256)).toBeLessThan(1e-9);
+    expect(empty.price).toBeNull();
+  });
+  it("reports a venue that is turned off instead of an empty result", async () => {
+    const off = await startApi({ RPC_URL: chain.rpcUrl, ...marketEnv, AERO_SLIPSTREAM_FACTORY: "off", AERO_VOLATILE_FACTORY: "off" });
+    const read = async (venue: string) => (await fetch(`${off.url}/v1/dex/liquidity?token=${stock}&venue=${venue}`)).json() as any;
+    expect((await read("aero")).error.code).toBe("SOURCE_NOT_CONFIGURED");
+    expect((await read("all")).data.venues).toContainEqual({ venue: "aero", status: "not_configured", poolCount: 0 });
+    await off.close();
   });
   it("inverts correctly when the pair is reversed", async () => {
     const { body } = await get(`/v1/dex/liquidity?token=${USDG}&quote=${stock}&venue=uniswap-v2`);

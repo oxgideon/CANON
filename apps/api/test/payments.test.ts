@@ -7,6 +7,7 @@ import { ExactEvmScheme } from "@x402/evm/exact/client";
 import type { Hex, LocalAccount } from "viem";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ACCESS_TYPES } from "../src/access.js";
+import { startFacilitator } from "./facilitator.js";
 import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "./harness.js";
 
 let chain: Chain;
@@ -16,7 +17,7 @@ beforeAll(async () => {
   chain = await startChain();
   env = {
     RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4), REGISTRY_ADDRESS: chain.registry,
-    STAKING_ADDRESS: chain.staking, CHECKPOINT_PRIVATE_KEY: key(5), TIER_RATE_LIMITS: "100,200,300,400",
+    STAKING_ADDRESS: chain.staking, TIER_RATE_LIMITS: "100,200,300,400",
   };
   api = await startApi(env);
 }, 60_000);
@@ -125,6 +126,91 @@ describe("x402 over REST", () => {
   });
 });
 
+describe("hosted facilitator protocol, against a local HTTP server", () => {
+  let facilitator: Awaited<ReturnType<typeof startFacilitator>>;
+  let hosted: Api;
+  beforeAll(async () => {
+    facilitator = await startFacilitator(chain.rpcUrl, key(4), "secret-token");
+    const { X402_FACILITATOR_PRIVATE_KEY: _, ...rest } = env;
+    hosted = await startApi({ ...rest, X402_FACILITATOR_URL: facilitator.url, X402_FACILITATOR_TOKEN: "secret-token" });
+  });
+  afterAll(async () => {
+    await hosted.close();
+    facilitator.close();
+  });
+  const paidCalls = async () => ((await (await fetch(`${hosted.url}/v1/stats`)).json()) as any).paidCalls as number;
+
+  it("verifies and settles over HTTP, sending the bearer token", async () => {
+    const before = await balance(chain.vault);
+    const response = await get((await authorize(path, undefined, hosted.url)).header, path, hosted.url);
+    expect(response.status).toBe(200);
+    expect(await balance(chain.vault)).toBe(before + 2000n);
+    expect(facilitator.calls).toEqual(["supported", "verify", "settle"]);
+    expect(facilitator.unauthorized).toBe(0);
+  });
+  it("does not charge or record anything if verification is down, and the payment still works afterwards", async () => {
+    const [funds, paid] = [await balance(chain.vault), await paidCalls()];
+    const { header } = await authorize(path, undefined, hosted.url);
+    facilitator.failNext("verify", 500);
+    expect((await get(header, path, hosted.url)).status).toBe(503);
+    expect(await balance(chain.vault)).toBe(funds);
+    expect(await paidCalls()).toBe(paid);
+    expect((await get(header, path, hosted.url)).status).toBe(200);
+    expect(await balance(chain.vault)).toBe(funds + 2000n);
+  });
+  it("reports an unanswered settlement as unconfirmed, then completes the same payment once", async () => {
+    const [funds, paid] = [await balance(chain.vault), await paidCalls()];
+    const { header } = await authorize(path, undefined, hosted.url);
+    facilitator.failNext("settle", 502);
+    const failed = await get(header, path, hosted.url);
+    expect(failed.status).toBe(502);
+    expect(((await failed.json()) as any).error).toMatchObject({ code: "PAYMENT_ERROR", message: expect.stringMatching(/Retry with the same payment/) });
+    expect(await paidCalls()).toBe(paid);
+    expect((await get(header, path, hosted.url)).status).toBe(200);
+    expect(await balance(chain.vault)).toBe(funds + 2000n);
+    expect((await get(header, path, hosted.url)).status).toBe(402);
+  });
+  it("delivers when the transfer landed but the reply was lost", async () => {
+    const funds = await balance(chain.vault);
+    const { header } = await authorize(path, undefined, hosted.url);
+    facilitator.failNext("settle", 502, { afterSettling: true });
+    expect((await get(header, path, hosted.url)).status).toBe(200);
+    expect(await balance(chain.vault)).toBe(funds + 2000n);
+  });
+  it("finds the real transfer when the facilitator names the wrong transaction", async () => {
+    const funds = await balance(chain.vault);
+    const { header } = await authorize(path, undefined, hosted.url);
+    const [{ payment: older }] = ((await (await fetch(`${api.url}/v1/receipts?paid=true`)).json()) as any).receipts;
+    facilitator.lieAboutNextTransaction(older.transactionHash);
+    const response = await get(header, path, hosted.url);
+    expect(response.status).toBe(200);
+    const { transaction } = decodePaymentResponseHeader(response.headers.get("payment-response") as string);
+    expect(transaction).not.toBe(older.transactionHash);
+    const [{ payment: saved }] = ((await (await fetch(`${hosted.url}/v1/receipts?paid=true`)).json()) as any).receipts;
+    expect(saved.transactionHash).toBe(transaction);
+    expect(await balance(chain.vault)).toBe(funds + 2000n);
+  });
+  it("saves the transaction hash before delivery", async () => {
+    const { header, payload } = await authorize(path, undefined, hosted.url);
+    const crash = vi.spyOn(hosted.store, "recordCall").mockRejectedValueOnce(new Error("disk full"));
+    const paid = await paidCalls();
+    expect((await get(header, path, hosted.url)).status).toBe(500);
+    crash.mockRestore();
+    expect(await paidCalls()).toBe(paid);
+    const row = await hosted.store.findPayment((payload.payload as any).authorization.nonce);
+    expect(row).toMatchObject({ status: "pending", transactionHash: expect.stringMatching(/^0x[0-9a-f]{64}$/) });
+  });
+  it("is not ready with a facilitator that does not support this network", async () => {
+    const wrong = await startFacilitator(chain.rpcUrl, key(4), "secret-token", "eip155:8453");
+    const { X402_FACILITATOR_PRIVATE_KEY: _, ...rest } = env;
+    const other = await startApi({ ...rest, X402_FACILITATOR_URL: wrong.url, X402_FACILITATOR_TOKEN: "secret-token" });
+    expect((await get({}, path, other.url)).status).toBe(503);
+    expect(((await (await fetch(`${other.url}/health`)).json()) as any).payments).toBe("unavailable");
+    await other.close();
+    wrong.close();
+  });
+});
+
 describe("access tiers", () => {
   const sign = async (account: LocalAccount, audience = "http://canon.test", at = Math.floor(Date.now() / 1000)) => ({
     "x-canon-wallet": account.address, "x-canon-timestamp": String(at),
@@ -137,6 +223,48 @@ describe("access tiers", () => {
     const priced = async (headers: Record<string, string>) => decodePaymentRequiredHeader((await get(headers)).headers.get("payment-required") as string).accepts[0]?.amount;
     expect(await priced(await sign(accounts.payer))).toBe("1700");
     expect(await priced(await sign(accounts.stranger))).toBe("2000");
+  });
+  it("raises the request limit for a staker, and drops it soon after they unstake", async () => {
+    const limited = await startApi({ RPC_URL: chain.rpcUrl, STAKING_ADDRESS: chain.staking, TIER_RATE_LIMITS: "2,3,5,50" });
+    const headers = await sign(accounts.payer);
+    const codes = async (count: number, h: Record<string, string>) => {
+      const all = [];
+      for (let i = 0; i < count; i++) all.push((await get(h, "/v1/oracle/info", limited.url)).status);
+      return all;
+    };
+    expect(await codes(3, {})).toEqual([200, 200, 429]);
+    expect(await codes(6, headers)).toEqual([200, 200, 200, 200, 200, 429]); // 1000 staked is tier 2
+    expect(await limited.service.access.resolve(headers)).toMatchObject({ tier: 2 });
+    await chain.send("CanonStaking", "CanonStaking", chain.staking, "unstake", [1000n], accounts.payer);
+    expect(await chain.read("CanonStaking", "CanonStaking", chain.staking, "getTier", [accounts.payer.address])).toBe(0);
+    vi.useFakeTimers({ now: Date.now() + 10_001, toFake: ["Date"] });
+    expect(await limited.service.access.resolve(headers)).toMatchObject({ tier: 0 });
+    vi.useRealTimers();
+    await limited.close();
+  });
+  it("serves higher tiers first when reads are saturated", async () => {
+    await chain.send("Fixtures", "MockToken", chain.stakeToken, "approve", [chain.staking, 1000n], accounts.payer);
+    await chain.send("CanonStaking", "CanonStaking", chain.staking, "stake", [1000n], accounts.payer);
+    const busy = await startApi({ RPC_URL: chain.rpcUrl, STAKING_ADDRESS: chain.staking, MAX_CONCURRENT_READS: "1", TIER_RATE_LIMITS: "100,100,100,100" });
+    const headers = await sign(accounts.payer);
+    await busy.service.access.resolve(headers);
+    let open = () => {};
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const original = busy.service.chain.client.getBlock;
+    vi.spyOn(busy.service.chain.client, "getBlock").mockImplementationOnce((async (...args: any[]) => (await gate, (original as any)(...args))) as any);
+    const finished: string[] = [];
+    const call = (name: string, h: Record<string, string> = {}) => get(h, path, busy.url).then((r) => finished.push(`${name} ${r.status}`));
+    const calls = [call("first")];
+    const pause = () => new Promise((r) => setTimeout(r, 150));
+    await pause();
+    calls.push(call("public"));
+    await pause();
+    calls.push(call("staker", headers));
+    await pause();
+    open();
+    await Promise.all(calls);
+    expect(finished).toEqual(["first 200", "staker 200", "public 200"]);
+    await busy.close();
   });
   it("rejects bad access signatures", async () => {
     const good = await sign(accounts.payer);
@@ -220,7 +348,28 @@ describe("checkpoints", () => {
   }, 20_000);
   it("routes the collected fees out of the vault", async () => {
     const collected = await balance(chain.vault);
+    const { feeVault: before } = await stats();
+    // Counted while still unrouted, and not lost once routed.
+    expect(before).toMatchObject({ status: "ok", address: chain.vault, collected: { units: collected.toString() }, routed: { units: "0" }, unrouted: { units: collected.toString() } });
     await chain.send("CanonFeeVault", "CanonFeeVault", chain.vault, "routeFees", []);
     expect(await balance(accounts.stranger.address)).toBe(collected);
+    expect((await stats()).feeVault).toMatchObject({ collected: { units: collected.toString() }, routed: { units: collected.toString() }, unrouted: { units: "0" } });
+    await get((await authorize()).header);
+    expect((await stats()).feeVault).toMatchObject({ collected: { units: (collected + 2000n).toString() }, routed: { units: collected.toString() }, unrouted: { units: "2000" } });
+  });
+  it("matches the ledger to the vault, and says so when payments go to a plain wallet", async () => {
+    const fresh = await chain.deploy("CanonFeeVault", "CanonFeeVault", [accounts.deployer.address, USDG, [{ recipient: accounts.stranger.address, bps: 10_000 }]]);
+    const one = await startApi({ ...env, X402_PAY_TO: fresh });
+    const read = async (base: string) => (await (await fetch(`${base}/v1/stats`)).json()) as any;
+    expect((await read(one.url)).feeVault.collected.units).toBe("0");
+    for (let i = 0; i < 2; i++) expect((await get((await authorize(path, undefined, one.url)).header, path, one.url)).status).toBe(200);
+    expect((await get({}, path, one.url)).status).toBe(402);
+    const after = await read(one.url);
+    expect(after.usdgFees.units).toBe("4000");
+    expect(after.feeVault.collected.units).toBe(after.usdgFees.units);
+    await one.close();
+    const wallet = await startApi({ ...env, X402_PAY_TO: accounts.stranger.address });
+    expect((await read(wallet.url)).feeVault).toMatchObject({ status: "not_a_fee_vault", collected: null });
+    await wallet.close();
   });
 });

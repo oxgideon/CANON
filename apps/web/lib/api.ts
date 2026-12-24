@@ -15,6 +15,7 @@ export interface Receipt {
 }
 export interface Stats {
   verifiedCalls: number; paidCalls: number; usdgFees: Amount;
+  feeVault: { status: "ok" | "not_configured" | "not_a_fee_vault" | "unavailable"; collected: Amount | null; unrouted: Amount | null };
   checkpoint: { status: "ok" | "not_configured" | "unavailable"; latest: { id: string; root: string; leafCount: number; committedAt: string } | null };
 }
 export interface Info {
@@ -22,7 +23,7 @@ export interface Info {
   chain: { id: number; explorerUrl: string };
   payments: { enforced: boolean; asset: { address: string }; payTo: string | null };
   endpoints: { kind: string; method: string; path: string; tool: string; price: Amount }[];
-  tiers: { tier: number; name: string; requestsPerMinute: number; discountBps: number; minimumStake: string | null }[];
+  tiers: { tier: number; name: string; requestsPerMinute: number; discountBps: number; queuePriority: number; minimumStake: string | null }[];
   sources: { quotes: string[]; equitiesWithFeeds: string[]; secEdgar: boolean };
 }
 

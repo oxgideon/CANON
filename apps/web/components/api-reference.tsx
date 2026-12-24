@@ -22,8 +22,8 @@ export function ApiReference({ part }: { part: "endpoints" | "tiers" }) {
   if (part === "tiers") {
     if (!info.data) return <p className="muted">Loading tiers…</p>;
     return (
-      <div className="card scroll"><table><thead><tr><th>Tier</th><th className="num">Minimum stake (token units)</th><th className="num">Requests per minute</th><th className="num">Discount</th></tr></thead><tbody>
-        {info.data.tiers.map((t) => <tr key={t.tier}><td>{t.name}</td><td className="num">{t.minimumStake ?? "Staking not configured"}</td><td className="num">{t.requestsPerMinute.toLocaleString("en-US")}</td><td className="num">{t.discountBps / 100}%</td></tr>)}
+      <div className="card scroll"><table><thead><tr><th>Tier</th><th className="num">Minimum stake (token units)</th><th className="num">Requests per minute</th><th className="num">Discount</th><th className="num">Queue priority when busy</th></tr></thead><tbody>
+        {info.data.tiers.map((t) => <tr key={t.tier}><td>{t.name}</td><td className="num">{t.minimumStake ?? "Staking not configured"}</td><td className="num">{t.requestsPerMinute.toLocaleString("en-US")}</td><td className="num">{t.discountBps / 100}%</td><td className="num">{t.queuePriority}</td></tr>)}
       </tbody></table></div>
     );
   }

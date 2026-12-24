@@ -8,7 +8,6 @@ import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 contract CanonRegistryTest is TestBase {
     CanonRegistry registry;
     address owner = address(0xA11CE);
-    address committer = address(0xC0);
     address stranger = address(0xBAD);
     uint256 signerKey = 0x5167;
     address signer;
@@ -16,7 +15,7 @@ contract CanonRegistryTest is TestBase {
     function setUp() public {
         vm.warp(1_800_000_000);
         signer = vm.addr(signerKey);
-        registry = new CanonRegistry(owner, signer, committer);
+        registry = new CanonRegistry(owner, signer);
     }
 
     function _pair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
@@ -24,36 +23,32 @@ contract CanonRegistryTest is TestBase {
     }
 
     function _commit(bytes32 root, uint64 leaves) internal returns (uint256) {
-        vm.prank(committer);
+        vm.prank(signer);
         return registry.commitCheckpoint(root, leaves, 1_700_000_000, 1_700_000_100);
     }
 
     function test_constructorRejectsZeroAddresses() public {
         vm.expectRevert(CanonRegistry.ZeroAddress.selector);
-        new CanonRegistry(owner, address(0), committer);
-        vm.expectRevert(CanonRegistry.ZeroAddress.selector);
-        new CanonRegistry(owner, signer, address(0));
+        new CanonRegistry(owner, address(0));
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableInvalidOwner.selector, address(0)));
-        new CanonRegistry(address(0), signer, committer);
+        new CanonRegistry(address(0), signer);
     }
 
-    function test_onlyOwnerManagesRoles() public {
+    function test_onlyOwnerManagesSigners() public {
         bytes memory denied = abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, stranger);
         vm.startPrank(stranger);
         vm.expectRevert(denied);
         registry.setSigner(stranger, true);
-        vm.expectRevert(denied);
-        registry.setCommitter(stranger, true);
         vm.stopPrank();
 
         vm.startPrank(owner);
         registry.setSigner(stranger, true);
         assertTrue(registry.isSigner(stranger));
-        registry.setCommitter(committer, false);
+        registry.setSigner(signer, false);
         vm.expectRevert(CanonRegistry.ZeroAddress.selector);
         registry.setSigner(address(0), true);
         vm.stopPrank();
-        assertFalse(registry.isCommitter(committer));
+        assertFalse(registry.isSigner(signer));
     }
 
     function test_ownershipTransferIsTwoStep() public {
@@ -65,10 +60,22 @@ contract CanonRegistryTest is TestBase {
         assertEq(registry.owner(), stranger);
     }
 
-    function test_commitRequiresCommitterRole() public {
-        vm.expectRevert(abi.encodeWithSelector(CanonRegistry.NotCommitter.selector, owner));
+    function test_signerOrOwnerMayCommit() public {
+        vm.prank(signer);
+        assertEq(registry.commitCheckpoint(bytes32(uint256(1)), 1, 1, 2), 1);
         vm.prank(owner);
-        registry.commitCheckpoint(bytes32(uint256(1)), 1, 1, 2);
+        assertEq(registry.commitCheckpoint(bytes32(uint256(2)), 1, 1, 2), 2);
+        assertEq(registry.getCheckpoint(2).committer, owner);
+
+        vm.expectRevert(abi.encodeWithSelector(CanonRegistry.NotSignerOrOwner.selector, stranger));
+        vm.prank(stranger);
+        registry.commitCheckpoint(bytes32(uint256(3)), 1, 1, 2);
+
+        vm.prank(owner);
+        registry.setSigner(signer, false);
+        vm.expectRevert(abi.encodeWithSelector(CanonRegistry.NotSignerOrOwner.selector, signer));
+        vm.prank(signer);
+        registry.commitCheckpoint(bytes32(uint256(3)), 1, 1, 2);
     }
 
     function test_commitStoresCheckpoint() public {
@@ -79,11 +86,11 @@ contract CanonRegistryTest is TestBase {
         assertEq(c.root, bytes32(uint256(7)));
         assertEq(c.leafCount, 3);
         assertEq(c.committedAt, block.timestamp);
-        assertEq(c.committer, committer);
+        assertEq(c.committer, signer);
     }
 
     function test_commitRejectsInvalidInput() public {
-        vm.startPrank(committer);
+        vm.startPrank(signer);
         vm.expectRevert(CanonRegistry.EmptyCheckpoint.selector);
         registry.commitCheckpoint(bytes32(0), 1, 1, 2);
         vm.expectRevert(CanonRegistry.EmptyCheckpoint.selector);
@@ -124,6 +131,43 @@ contract CanonRegistryTest is TestBase {
         assertTrue(registry.verifyInclusion(id, leaves[2], proof));
         bytes32 altered = registry.receiptLeaf(bytes32(uint256(3)), bytes32(uint256(2)), signer, 2, bytes32(uint256(1)));
         assertFalse(registry.verifyInclusion(id, altered, proof));
+    }
+
+    function test_verifyReceipt() public {
+        CanonRegistry.Receipt memory receipt =
+            CanonRegistry.Receipt(keccak256("payload"), bytes32(uint256(5)), signer, 1_700_000_050, keccak256("payment"));
+        bytes32 leaf = registry.receiptLeaf(
+            receipt.payloadHash, receipt.nonce, receipt.signer, receipt.issuedAt, receipt.paymentTransaction
+        );
+        bytes32 sibling = keccak256("sibling");
+        uint256 id = _commit(_pair(leaf, sibling), 2);
+        bytes32[] memory proof = new bytes32[](1);
+        proof[0] = sibling;
+        assertTrue(registry.verifyReceipt(id, receipt, proof));
+        assertTrue(registry.verifyInclusion(id, leaf, proof));
+
+        // Rotating the signer must not invalidate history.
+        vm.prank(owner);
+        registry.setSigner(signer, false);
+        assertTrue(registry.verifyReceipt(id, receipt, proof));
+
+        assertFalse(registry.verifyReceipt(id, receipt, new bytes32[](0)));
+        receipt.paymentTransaction = bytes32(0);
+        assertFalse(registry.verifyReceipt(id, receipt, proof));
+        receipt.paymentTransaction = keccak256("payment");
+        receipt.signer = stranger;
+        assertFalse(registry.verifyReceipt(id, receipt, proof));
+        receipt.signer = signer;
+        receipt.issuedAt += 1;
+        assertFalse(registry.verifyReceipt(id, receipt, proof));
+        receipt.issuedAt -= 1;
+        receipt.nonce = 0;
+        assertFalse(registry.verifyReceipt(id, receipt, proof));
+        receipt.nonce = bytes32(uint256(5));
+        receipt.payloadHash = keccak256("other");
+        assertFalse(registry.verifyReceipt(id, receipt, proof));
+        vm.expectRevert(abi.encodeWithSelector(CanonRegistry.UnknownCheckpoint.selector, 2));
+        registry.verifyReceipt(2, receipt, proof);
     }
 
     function testFuzz_twoLeafProof(bytes32 a, bytes32 b, bytes32 other) public {

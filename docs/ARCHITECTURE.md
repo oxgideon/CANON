@@ -42,7 +42,7 @@ A payment becomes `paid` only when the transaction receipt contains both the exa
 
 Two facilitator modes:
 
-- **Hosted**: `X402_FACILITATOR_URL`.
+- **Hosted**: `X402_FACILITATOR_URL`. No hosted facilitator has been tested on this chain; see [Readiness](READINESS.md).
 - **Self-hosted**: `X402_FACILITATOR_PRIVATE_KEY`. The API runs the official facilitator code and pays gas. Run one API instance in this mode, or settlements from one wallet can collide on transaction nonces.
 
 ## Data sources
@@ -53,7 +53,11 @@ Two facilitator modes:
 | SEC EDGAR | Filings and XBRL facts. Needs `SEC_USER_AGENT` |
 | Chainlink feeds | The feed's `description()` and the token's `symbol()` must match the requested ticker |
 | Finnhub, Twelve Data | Each needs an API key |
-| Uniswap v2, v3, v4 | Standard fee tiers. v4 pools with hooks or unusual parameters are not discovered |
+| Uniswap v2, v3, v4 | Standard fee tiers. v4 pools with hooks or unusual parameters are not discovered. [Addresses](https://github.com/Uniswap/contracts/blob/main/deployments/4663.md) |
+| Aero | Slipstream pools at every spacing the factory lists, and volatile pools. [Addresses](https://app.aero.xyz/docs/security/) |
+| Ramses | v3 pools at the 9 spacings enabled on 2026-12-24, volatile classic pairs, and DLMM pools at their active bin. [Addresses](https://www.ramses.xyz/docs/contract-addresses) |
+
+Stable-curve pools on Aero and Ramses are not read, because no such pool existed on Robinhood Chain to check a price formula against. Every DEX response states this coverage.
 
 Quotes state a `basis`. A Chainlink Stock Token price is `per_token`, and one token stands for `uiMultiplier` shares. Finnhub and Twelve Data prices are `per_share`. In `auto` mode, any skipped source is listed in the signed data.
 
@@ -64,6 +68,8 @@ If a source fails, the call returns an error. Nothing is substituted.
 - **URL retrieval** accepts only https on the default port. The address is checked when the connection is made, so DNS rebinding cannot reach internal hosts. Redirects are checked again, and size and time are limited. With `OUTBOUND_USE_ENV_PROXY=true` the proxy resolves names, so it must block internal addresses.
 - **XML** with a DTD is refused, which rules out entity attacks.
 - **Rate limits** apply twice: by IP before any work, then by staking tier.
+- **Priority**: at most `MAX_CONCURRENT_READS` reads run at once. When they are all busy, the highest tier goes next. Waiting 2 seconds counts as one tier, so nobody waits forever. A request turned away is not charged.
+- **Stake cycling**: with no lock, one balance can be moved between wallets to give each a tier for up to 10 seconds, which is how long a tier is cached.
 - **Logs** redact payment and access signatures, the RPC URL and provider keys.
 - **Third-party text** in `data` can contain instructions aimed at an AI model. MCP and `llms.txt` tell agents to treat it as data.
 
@@ -71,9 +77,9 @@ Rate limit counters and the tier cache are held in memory, so limits apply per A
 
 ## Contracts
 
-- **CanonRegistry**: authorized signers, committers and Merkle checkpoints. Two-step ownership.
-- **CanonFeeVault**: receives USDG by plain transfer, which is how x402 pays. Anyone can trigger routing to the configured shares. The owner cannot withdraw USDG by any other path, but can change the shares.
-- **CanonStaking**: tiers 0 to 3 from active stake. No yield. Unstaking has a cooldown of up to 30 days. The owner cannot move stakes.
+- **CanonRegistry**: authorized oracle signers and Merkle checkpoints. A signer or the owner can commit. `verifyReceipt` recomputes a receipt's leaf onchain and checks it against a checkpoint; it proves inclusion, and stays true after a signer is rotated out. Two-step ownership.
+- **CanonFeeVault**: receives USDG by plain transfer, which is how x402 pays. Anyone can trigger routing to the configured shares. The owner cannot withdraw USDG by any other path, but can change the shares. `totalFeesCollected` is everything routed plus the current balance, so x402 payments count as soon as they land. Any USDG sent there counts, because the contract cannot tell a payment from another transfer.
+- **CanonStaking**: `getTier(user)` returns 0 to 3 from the current stake. Unstaking is immediate, with no lock or fee. No yield. The owner can change the thresholds but cannot move, freeze or delay a stake.
 
 None of them can be upgraded or paused.
 

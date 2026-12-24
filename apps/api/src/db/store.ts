@@ -51,7 +51,8 @@ export type Claim =
   | { outcome: "used" }
   | { outcome: "busy" };
 
-const ABANDONED_MS = 120_000;
+/** Longer than any request can take (queue, read, facilitator and confirmation limits together), so a live one is never resumed. */
+const ABANDONED_MS = 300_000;
 
 export class Store {
   constructor(
@@ -104,6 +105,11 @@ export class Store {
 
   async updatePayment(id: string, change: Partial<Pick<PaymentRow, "status" | "transactionHash" | "blockNumber" | "failureReason">>): Promise<void> {
     await this.db.update(this.t.payments).set({ ...change, updatedAt: Date.now() }).where(eq(this.t.payments.id, id));
+  }
+
+  async findPayment(authorizationNonce: string): Promise<PaymentRow | null> {
+    const [row] = await this.db.select().from(this.t.payments).where(eq(this.t.payments.authorizationNonce, authorizationNonce.toLowerCase())).limit(1);
+    return row ?? null;
   }
 
   /** Forgets an authorization that was never submitted for settlement, so the payer can use it again. */

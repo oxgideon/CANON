@@ -4,11 +4,11 @@ import { type Amount, amountFromUnits, ratio } from "../decimal.js";
 import { assessFreshness } from "../envelope.js";
 import { CanonError } from "../errors.js";
 import type { HandlerResult } from "../normalize/index.js";
-import { type ChainContext, chainSource, rpc, takeSnapshot } from "./config.js";
+import { type ChainConfig, type ChainContext, chainSource, rpc, takeSnapshot } from "./config.js";
 import { type TokenInfo, requireToken } from "./tokens.js";
 import { addressInput } from "./wallet.js";
 
-export const DEX_VENUES = ["uniswap-v2", "uniswap-v3", "uniswap-v4"] as const;
+export const DEX_VENUES = ["uniswap-v2", "uniswap-v3", "uniswap-v4", "aero", "ramses"] as const;
 
 export const dexInput = z.strictObject({
   token: addressInput.describe("Token to price"),
@@ -21,27 +21,51 @@ const abi = parseAbi([
   "function getPair(address,address) view returns (address)",
   "function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)",
   "function getPool(address,address,uint24) view returns (address)",
-  "function slot0() view returns (uint160 sqrtPriceX96, int24 tick, uint16, uint16, uint16, uint8, bool)",
+  // The fields after these differ between Uniswap v3 and Aero, and are not used.
+  "function slot0() view returns (uint160 sqrtPriceX96, int24 tick)",
   "function liquidity() view returns (uint128)",
   "function getSlot0(bytes32 poolId) view returns (uint160 sqrtPriceX96, int24 tick, uint24 protocolFee, uint24 lpFee)",
   "function getLiquidity(bytes32 poolId) view returns (uint128)",
+  "function fee() view returns (uint24)",
 ]);
-// v3's slot0 has a wider feeProtocol than some forks, so only the leading fields are used.
+// Aero and Ramses look pools up by tick spacing, and their fees can change, so the fee is read from the pool.
+const spacingAbi = parseAbi([
+  "function getPool(address,address,int24) view returns (address)",
+  "function tickSpacings() view returns (int24[])",
+]);
+const aeroVolatileAbi = parseAbi(["function getPool(address,address) view returns (address)"]);
+const ramsesPairAbi = parseAbi([
+  "function getPair(address,address,bool stable) view returns (address)",
+  "function pairFee(address pair) view returns (uint256)",
+]);
+const dlmmAbi = parseAbi([
+  "struct PairInfo { uint16 binStep; address pair; bool createdByOwner; bool ignoredForRouting; }",
+  "function getAllLBPairs(address,address) view returns (PairInfo[])",
+  "function getTokenX() view returns (address)",
+  "function getActiveId() view returns (uint24)",
+  "function getPriceFromId(uint24 id) view returns (uint256)",
+  "function getReserves() view returns (uint128 reserveX, uint128 reserveY)",
+  "function getStaticFeeParameters() view returns (uint16 baseFactor, uint16, uint16, uint16, uint24, uint16, uint24)",
+]);
 
 const V3_FEES = [100, 500, 3000, 10_000] as const;
+/** Every spacing for which RamsesV3Factory.tickSpacingInitialFee(1..1000) was set on 2026-12-24. The factory cannot list them. */
+const RAMSES_SPACINGS = [1, 5, 10, 50, 100, 200, 300, 400, 500] as const;
 const V4_KEYS = [[100, 1], [500, 10], [3000, 60], [10_000, 200]] as const;
 
 export interface Pool {
   venue: (typeof DEX_VENUES)[number];
   /** Pool contract, or the pool id for Uniswap v4. */
   pool: string;
-  feePips: number;
+  type: "constant_product" | "concentrated" | "liquidity_book";
+  /** Hundredths of a basis point. For a liquidity book, the base fee, which rises with volatility. Null if the pool does not report one. */
+  feePips: number | null;
   /** Quote tokens per whole token, truncated to 18 places. Null if the pool has no price or nothing to trade at it. */
   price: Amount | null;
   /** Active liquidity (L) at the current tick, for concentrated pools. */
   activeLiquidity: string | null;
   tick: number | null;
-  /** Balances held by the pool. Null for v4, whose pools share one vault. */
+  /** Balances held by the pool. Null for Uniswap v4, whose pools share one vault. */
   reserves: { token: Amount; quote: Amount } | null;
 }
 
@@ -71,6 +95,8 @@ interface Pair {
   blockNumber: bigint;
 }
 
+const tokenIs0 = ({ token, quote }: Pair) => isAddressEqual(sortTokens(token.address, quote.address)[0], token.address);
+
 async function balances({ chain, token, quote, blockNumber }: Pair, pool: Address) {
   const balance = (t: TokenInfo) =>
     rpc(chain.client.readContract({ address: t.address, abi: erc20Abi, functionName: "balanceOf", args: [pool], blockNumber }));
@@ -78,45 +104,109 @@ async function balances({ chain, token, quote, blockNumber }: Pair, pool: Addres
   return { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) };
 }
 
-async function v2Pools(pair: Pair, factory: Address): Promise<Pool[]> {
+/** A pool that holds x * y = k. All of these report their reserves in token order. */
+async function constantProduct(pair: Pair, venue: Pool["venue"], pool: Address, feePips: number | null): Promise<Pool> {
+  const { chain, token, quote, blockNumber } = pair;
+  const [r0, r1] = await rpc(chain.client.readContract({ address: pool, abi, functionName: "getReserves", blockNumber }));
+  const [t, q] = tokenIs0(pair) ? [r0, r1] : [r1, r0];
+  return {
+    venue, pool, feePips, type: "constant_product", activeLiquidity: null, tick: null,
+    price: t === 0n || q === 0n ? null : ratio(q * 10n ** BigInt(token.decimals), t * 10n ** BigInt(quote.decimals)),
+    reserves: { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) },
+  };
+}
+
+/** A Uniswap v3 style pool. */
+async function concentrated(pair: Pair, venue: Pool["venue"], pool: Address): Promise<Pool> {
   const { chain, token, quote, blockNumber } = pair;
   const read = chain.client.readContract;
-  const pool = await rpc(read({ address: factory, abi, functionName: "getPair", args: [token.address, quote.address], blockNumber }));
-  if (pool === zeroAddress) return [];
-  const [r0, r1] = await rpc(read({ address: pool, abi, functionName: "getReserves", blockNumber }));
-  const [t, q] = isAddressEqual(sortTokens(token.address, quote.address)[0], token.address) ? [r0, r1] : [r1, r0];
-  return [{
-    venue: "uniswap-v2",
-    pool,
-    feePips: 3000,
-    price: t === 0n || q === 0n ? null : ratio(q * 10n ** BigInt(token.decimals), t * 10n ** BigInt(quote.decimals)),
-    activeLiquidity: null,
-    tick: null,
-    reserves: { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) },
-  }];
+  const [slot0, liquidity, feePips, reserves] = await Promise.all([
+    rpc(read({ address: pool, abi, functionName: "slot0", blockNumber })),
+    rpc(read({ address: pool, abi, functionName: "liquidity", blockNumber })),
+    rpc(read({ address: pool, abi, functionName: "fee", blockNumber })),
+    balances(pair, pool),
+  ]);
+  return {
+    venue, pool, feePips, type: "concentrated", tick: slot0[1], reserves, activeLiquidity: liquidity.toString(),
+    price: liquidity === 0n ? null : priceFromSqrt(slot0[0], tokenIs0(pair), token.decimals, quote.decimals),
+  };
+}
+
+const exists = (pool: Address) => pool !== zeroAddress;
+
+async function v2Pools(pair: Pair, factory: Address): Promise<Pool[]> {
+  const args = [pair.token.address, pair.quote.address] as const;
+  const pool = await rpc(pair.chain.client.readContract({ address: factory, abi, functionName: "getPair", args, blockNumber: pair.blockNumber }));
+  return exists(pool) ? [await constantProduct(pair, "uniswap-v2", pool, 3000)] : [];
 }
 
 async function v3Pools(pair: Pair, factory: Address): Promise<Pool[]> {
-  const { chain, token, quote, blockNumber } = pair;
-  const read = chain.client.readContract;
-  const tokenIs0 = isAddressEqual(sortTokens(token.address, quote.address)[0], token.address);
-  const pools = await Promise.all(
-    V3_FEES.map(async (fee): Promise<Pool | null> => {
-      const pool = await rpc(read({ address: factory, abi, functionName: "getPool", args: [token.address, quote.address, fee], blockNumber }));
-      if (pool === zeroAddress) return null;
-      const [slot0, liquidity, reserves] = await Promise.all([
-        rpc(read({ address: pool, abi, functionName: "slot0", blockNumber })),
-        rpc(read({ address: pool, abi, functionName: "liquidity", blockNumber })),
-        balances(pair, pool),
-      ]);
-      return {
-        venue: "uniswap-v3", pool, feePips: fee, tick: slot0[1], reserves,
-        price: liquidity === 0n ? null : priceFromSqrt(slot0[0], tokenIs0, token.decimals, quote.decimals),
-        activeLiquidity: liquidity.toString(),
-      };
-    }),
+  const found = await Promise.all(
+    V3_FEES.map((fee) =>
+      rpc(pair.chain.client.readContract({ address: factory, abi, functionName: "getPool", args: [pair.token.address, pair.quote.address, fee], blockNumber: pair.blockNumber }))),
   );
-  return pools.filter((pool) => pool !== null);
+  return Promise.all(found.filter(exists).map((pool) => concentrated(pair, "uniswap-v3", pool)));
+}
+
+async function bySpacing(pair: Pair, venue: Pool["venue"], factory: Address, spacings: readonly number[]): Promise<Pool[]> {
+  const found = await Promise.all(
+    spacings.map((spacing) =>
+      rpc(pair.chain.client.readContract({ address: factory, abi: spacingAbi, functionName: "getPool", args: [pair.token.address, pair.quote.address, spacing], blockNumber: pair.blockNumber }))),
+  );
+  return Promise.all(found.filter(exists).map((pool) => concentrated(pair, venue, pool)));
+}
+
+async function aeroPools(pair: Pair, { slipstreamFactory, volatileFactory }: ChainConfig["aero"]): Promise<Pool[]> {
+  const { client } = pair.chain;
+  const { blockNumber } = pair;
+  const [slipstream, volatile] = await Promise.all([
+    slipstreamFactory
+      ? rpc(client.readContract({ address: slipstreamFactory, abi: spacingAbi, functionName: "tickSpacings", blockNumber }))
+          .then((spacings) => bySpacing(pair, "aero", slipstreamFactory, spacings))
+      : [],
+    volatileFactory
+      ? rpc(client.readContract({ address: volatileFactory, abi: aeroVolatileAbi, functionName: "getPool", args: [pair.token.address, pair.quote.address], blockNumber }))
+          .then(async (pool) => (exists(pool) ? [await constantProduct(pair, "aero", pool, null)] : []))
+      : [],
+  ]);
+  return [...slipstream, ...volatile];
+}
+
+async function ramsesPools(pair: Pair, { v3Factory, pairFactory, dlmmFactory }: ChainConfig["ramses"]): Promise<Pool[]> {
+  const { client } = pair.chain;
+  const { blockNumber } = pair;
+  const tokens = [pair.token.address, pair.quote.address] as const;
+  const classic = async (factory: Address) => {
+    const pool = await rpc(client.readContract({ address: factory, abi: ramsesPairAbi, functionName: "getPair", args: [...tokens, false], blockNumber }));
+    if (!exists(pool)) return [];
+    const fee = await rpc(client.readContract({ address: factory, abi: ramsesPairAbi, functionName: "pairFee", args: [pool], blockNumber }));
+    return [await constantProduct(pair, "ramses", pool, Number(fee))];
+  };
+  const dlmm = async (factory: Address) => {
+    const found = await rpc(client.readContract({ address: factory, abi: dlmmAbi, functionName: "getAllLBPairs", args: tokens, blockNumber }));
+    return Promise.all(found.map((info) => liquidityBook(pair, info.pair, info.binStep)));
+  };
+  return (await Promise.all([v3Factory ? bySpacing(pair, "ramses", v3Factory, RAMSES_SPACINGS) : [], pairFactory ? classic(pairFactory) : [], dlmmFactory ? dlmm(dlmmFactory) : []])).flat();
+}
+
+/** Prices a Ramses DLMM pool at its active bin. The price is Y per X in raw units, as a 128.128 fixed-point number. */
+async function liquidityBook({ chain, token, quote, blockNumber }: Pair, pool: Address, binStep: number): Promise<Pool> {
+  const read = chain.client.readContract;
+  const [tokenX, activeId, [x, y], [baseFactor]] = await Promise.all([
+    rpc(read({ address: pool, abi: dlmmAbi, functionName: "getTokenX", blockNumber })),
+    rpc(read({ address: pool, abi: dlmmAbi, functionName: "getActiveId", blockNumber })),
+    rpc(read({ address: pool, abi: dlmmAbi, functionName: "getReserves", blockNumber })),
+    rpc(read({ address: pool, abi: dlmmAbi, functionName: "getStaticFeeParameters", blockNumber })),
+  ]);
+  const raw = await rpc(read({ address: pool, abi: dlmmAbi, functionName: "getPriceFromId", args: [activeId], blockNumber }));
+  const tokenIsX = isAddressEqual(tokenX, token.address);
+  const [t, q] = tokenIsX ? [x, y] : [y, x];
+  const [n, d] = tokenIsX ? [raw, 1n << 128n] : [1n << 128n, raw];
+  return {
+    venue: "ramses", pool, type: "liquidity_book", feePips: (baseFactor * binStep) / 100, activeLiquidity: null, tick: null,
+    price: (x === 0n && y === 0n) || raw === 0n ? null : ratio(n * 10n ** BigInt(token.decimals), d * 10n ** BigInt(quote.decimals)),
+    reserves: { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) },
+  };
 }
 
 async function v4Pools(pair: Pair, stateView: Address): Promise<Pool[]> {
@@ -138,7 +228,7 @@ async function v4Pools(pair: Pair, stateView: Address): Promise<Pool[]> {
         ]);
         if (slot0[0] === 0n) return null; // never initialized
         return {
-          venue: "uniswap-v4", pool: id, feePips: slot0[3], tick: slot0[1], reserves: null,
+          venue: "uniswap-v4", pool: id, type: "concentrated", feePips: slot0[3], tick: slot0[1], reserves: null,
           price: liquidity === 0n ? null : priceFromSqrt(slot0[0], isAddressEqual(currency0, t), token.decimals, quote.decimals),
           activeLiquidity: liquidity.toString(),
         };
@@ -148,6 +238,10 @@ async function v4Pools(pair: Pair, stateView: Address): Promise<Pool[]> {
   return pools.filter((pool) => pool !== null);
 }
 
+const DEX_COVERAGE =
+  "Uniswap v2 pairs, v3 pools at 4 standard fee tiers, and v4 pools at 4 standard keys without hooks. " +
+  "Aero Slipstream and volatile pools. Ramses v3, volatile classic and DLMM pools. Stable-curve pools are not read.";
+
 export async function readDex(chain: ChainContext, input: DexInput): Promise<HandlerResult> {
   const { config } = chain;
   const quoteAddress = getAddress(input.quote ?? config.usdg);
@@ -156,6 +250,8 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
     "uniswap-v2": config.uniswapV2Factory && ((pair: Pair) => v2Pools(pair, config.uniswapV2Factory as Address)),
     "uniswap-v3": config.uniswapV3Factory && ((pair: Pair) => v3Pools(pair, config.uniswapV3Factory as Address)),
     "uniswap-v4": config.uniswapV4StateView && ((pair: Pair) => v4Pools(pair, config.uniswapV4StateView as Address)),
+    aero: Object.values(config.aero).some(Boolean) && ((pair: Pair) => aeroPools(pair, config.aero)),
+    ramses: Object.values(config.ramses).some(Boolean) && ((pair: Pair) => ramsesPools(pair, config.ramses)),
   };
   if (input.venue !== "all" && !adapters[input.venue])
     throw new CanonError("SOURCE_NOT_CONFIGURED", `${input.venue} has no configured address`);
@@ -185,7 +281,7 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
       venues: venues.map(({ venue, status, pools: found }) => ({ venue, status, poolCount: found.length })),
       pools,
       reference: deepest ? { venue: deepest.venue, pool: deepest.pool, price: deepest.price, basis: "deepest_quote_balance" } : null,
-      coverage: "Uniswap v2 pairs, v3 pools at 4 standard fee tiers, and v4 pools at 4 standard keys without hooks",
+      coverage: DEX_COVERAGE,
       blockNumber: snapshot.blockNumber.toString(),
     },
     sources: [chainSource(snapshot, `${config.explorerUrl}/token/${input.token}`)],

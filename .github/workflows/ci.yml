@@ -1,12 +1,12 @@
 name: CI
 on:
   push:
-    branches: [main]
+    branches: [main, "claude/**"]
   pull_request:
 permissions:
   contents: read
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   check:
@@ -21,7 +21,28 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
-      - run: pnpm test
+      - name: forge test
+        run: pnpm test:contracts
+      - name: Core and API tests
+        run: pnpm --filter "!@canon/contracts" -r --if-present test
       - run: pnpm build
       - name: Migrations match the schema
         run: pnpm --filter @canon/api db:generate && git diff --exit-code -- apps/api/migrations && test -z "$(git status --porcelain apps/api/migrations)"
+
+  # Depends on the public Robinhood Chain RPC, so it is reported separately. A failure here is a failure, not a skip.
+  # Both checks are read-only on mainnet; check:fork sends its transactions to a private local copy.
+  mainnet:
+    name: mainnet (read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @canon/core build && pnpm --filter @canon/contracts build
+      - run: pnpm check:live
+      - run: pnpm check:fork

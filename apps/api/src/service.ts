@@ -1,6 +1,6 @@
 import {
   type CanonicalEnvelope, type ChainContext, CanonError, type EnvelopeKind, type HandlerResult, type VerificationResult, amountFromUnits, createChain,
-  createQuoteReader, dexInput, normalize, normalizeInput, quoteInput, readDex, readTransaction, readWallet, rpc, signEnvelope, txInput,
+  createQuoteReader, dexInput, normalize, normalizeInput, quoteInput, readDex, readTransaction, readWallet, rpc, signEnvelope, optionalRead, txInput,
   verifyCanonicalEnvelope, walletInput, ENVELOPE_VERSION, PAYLOAD_TYPES, payloadDomain, DEFAULT_HTTP, type HttpOptions,
 } from "@canon/core";
 import type { SettleResponse } from "@x402/core/types";
@@ -10,9 +10,10 @@ import { z } from "zod";
 import { type Access, AccessControl, TIER_NAMES } from "./access.js";
 import { Checkpoints } from "./checkpoints.js";
 import type { Config } from "./config.js";
-import { registryAbi, stakingAbi } from "./contracts.js";
+import { registryAbi, stakingAbi, vaultAbi } from "./contracts.js";
 import type { Receipt, Store } from "./db/store.js";
 import { PaymentGate } from "./payments.js";
+import { PriorityScheduler } from "./scheduler.js";
 
 export interface Endpoint {
   kind: EnvelopeKind;
@@ -38,7 +39,7 @@ export const ENDPOINTS: readonly Endpoint[] = [
   },
   {
     kind: "dex.liquidity", method: "GET", path: "/v1/dex/liquidity", tool: "canon_dex_liquidity", title: "DEX liquidity",
-    description: "Prices and liquidity for a token pair across Uniswap v2, v3 and v4 on Robinhood Chain, all read at one block.",
+    description: "Prices and liquidity for a token pair across Uniswap v2, v3 and v4, Aero and Ramses on Robinhood Chain, all read at one block.",
     input: dexInput,
   },
   {
@@ -80,6 +81,7 @@ export class CanonService {
   readonly access: AccessControl;
   readonly checkpoints: Checkpoints;
   readonly payments: PaymentGate | null;
+  readonly #scheduler: PriorityScheduler;
   readonly #quotes: ReturnType<typeof createQuoteReader>;
   readonly #http: HttpOptions;
 
@@ -94,6 +96,7 @@ export class CanonService {
     this.access = new AccessControl(config, this.chain);
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
     this.payments = env.X402_ENFORCE ? new PaymentGate(config, this.chain, store, log) : null;
+    this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#http = { ...DEFAULT_HTTP, timeoutMs: env.HTTP_TIMEOUT_MS, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
     this.#quotes = createQuoteReader(this.chain, {
       finnhubApiKey: env.FINNHUB_API_KEY ?? null, twelveDataApiKey: env.TWELVE_DATA_API_KEY ?? null, http: this.#http, maxAgeSeconds: env.QUOTE_MAX_AGE_SECONDS,
@@ -132,7 +135,7 @@ export class CanonService {
     let claimedNonce = false;
     try {
       if (nonce !== undefined && !(claimedNonce = await this.store.claimNonce(nonce))) throw new CanonError("NONCE_REUSED", "This nonce was already used");
-      const result = await this.#handle(endpoint.kind, rawInput);
+      const result = await this.#scheduler.run(context.access.tier, () => this.#handle(endpoint.kind, rawInput));
       envelope = await signEnvelope({ kind: endpoint.kind, chainId: this.config.chain.chainId, ttlSeconds: this.config.env.ENVELOPE_TTL_SECONDS, nonce, ...result }, this.signer);
       // Never deliver, or count as verified, anything a client's own check would reject.
       const check = await verifyCanonicalEnvelope(JSON.parse(JSON.stringify(envelope)), this.signer.address);
@@ -201,14 +204,39 @@ export class CanonService {
   }
 
   async stats() {
-    const [{ feeUnits, ...totals }, checkpoint] = await Promise.all([
+    const [{ feeUnits, ...totals }, feeVault, checkpoint] = await Promise.all([
       this.store.stats(),
+      this.#feeVault(),
       this.checkpoints.latest().then(
         (latest) => ({ status: this.config.env.REGISTRY_ADDRESS ? ("ok" as const) : ("not_configured" as const), latest }),
         () => ({ status: "unavailable" as const, latest: null }),
       ),
     ]);
-    return { ...totals, usdgFees: amountFromUnits(feeUnits, 6), checkpoint };
+    return { ...totals, usdgFees: amountFromUnits(feeUnits, 6), feeVault, checkpoint };
+  }
+
+  /** The vault's own books, read at one block. `collected` includes fees it has not routed yet. */
+  async #feeVault() {
+    const none = { address: null, collected: null, routed: null, unrouted: null };
+    const address = this.config.env.X402_PAY_TO;
+    if (!address) return { status: "not_configured" as const, ...none };
+    try {
+      await this.chain.assertChain();
+      const { client } = this.chain;
+      const at = { address, abi: vaultAbi, blockNumber: await rpc(client.getBlockNumber({ cacheTime: 0 })) };
+      const [token, collected, routed, unrouted] = await Promise.all([
+        optionalRead(client.readContract({ ...at, functionName: "feeToken" })),
+        optionalRead(client.readContract({ ...at, functionName: "totalFeesCollected" })),
+        optionalRead(client.readContract({ ...at, functionName: "totalRouted" })),
+        optionalRead(client.readContract({ ...at, functionName: "pendingFees" })),
+      ]);
+      // A plain wallet can receive payments too, but keeps no books.
+      if (token?.toLowerCase() !== this.config.chain.usdg.toLowerCase() || collected === null || routed === null || unrouted === null)
+        return { status: "not_a_fee_vault" as const, ...none, address };
+      return { status: "ok" as const, address, collected: amountFromUnits(collected, 6), routed: amountFromUnits(routed, 6), unrouted: amountFromUnits(unrouted, 6) };
+    } catch {
+      return { status: "unavailable" as const, ...none, address };
+    }
   }
 
   async info() {
@@ -241,13 +269,13 @@ export class CanonService {
       },
       endpoints: ENDPOINTS.map((e) => ({ kind: e.kind, method: e.method, path: e.path, tool: e.tool, price: amountFromUnits(config.prices[e.kind], 6) })),
       tiers: TIER_NAMES.map((name, tier) => ({
-        tier, name, requestsPerMinute: env.TIER_RATE_LIMITS[tier], discountBps: env.TIER_DISCOUNT_BPS[tier],
+        tier, name, requestsPerMinute: env.TIER_RATE_LIMITS[tier], discountBps: env.TIER_DISCOUNT_BPS[tier], queuePriority: tier,
         minimumStake: tier === 0 ? "0" : (thresholds?.[tier - 1]?.toString() ?? null),
       })),
       contracts: { registry: env.REGISTRY_ADDRESS ?? null, staking: env.STAKING_ADDRESS ?? null },
       sources: {
         quotes: this.#quotes.configured, equitiesWithFeeds: Object.keys(chain.equities), secEdgar: Boolean(env.SEC_USER_AGENT),
-        dex: { "uniswap-v2": chain.uniswapV2Factory, "uniswap-v3": chain.uniswapV3Factory, "uniswap-v4": chain.uniswapV4StateView },
+        dex: { "uniswap-v2": chain.uniswapV2Factory, "uniswap-v3": chain.uniswapV3Factory, "uniswap-v4": chain.uniswapV4StateView, aero: chain.aero, ramses: chain.ramses },
       },
     };
   }

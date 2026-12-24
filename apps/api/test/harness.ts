@@ -9,11 +9,11 @@ import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openStore } from "../src/db/store.js";
 
-// Local-only keys, generated from the numbers 1 to 6. They must never hold real funds.
+// Local-only keys, generated from small numbers. They must never hold real funds.
 export const key = (n: number): Hex => toHex(n, { size: 32 });
 export const accounts = {
   deployer: privateKeyToAccount(key(1)), oracle: privateKeyToAccount(key(2)), payer: privateKeyToAccount(key(3)),
-  facilitator: privateKeyToAccount(key(4)), committer: privateKeyToAccount(key(5)), stranger: privateKeyToAccount(key(6)),
+  facilitator: privateKeyToAccount(key(4)), stranger: privateKeyToAccount(key(6)),
 };
 export const USDG: Address = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
 
@@ -74,9 +74,9 @@ export async function startChain(forkUrl?: string) {
     await send("MockUSDG", "MockUSDG", USDG, "mint", [accounts.payer.address, 1_000_000_000n]);
   }
   const vault = await deploy("CanonFeeVault", "CanonFeeVault", [accounts.deployer.address, USDG, [{ recipient: accounts.stranger.address, bps: 10_000 }]]);
-  const registry = await deploy("CanonRegistry", "CanonRegistry", [accounts.deployer.address, accounts.oracle.address, accounts.committer.address]);
+  const registry = await deploy("CanonRegistry", "CanonRegistry", [accounts.deployer.address, accounts.oracle.address]);
   const stakeToken = await deploy("Fixtures", "MockToken", ["STAKE", 18]);
-  const staking = await deploy("CanonStaking", "CanonStaking", [accounts.deployer.address, stakeToken, [100n, 1000n, 10_000n], 0n]);
+  const staking = await deploy("CanonStaking", "CanonStaking", [accounts.deployer.address, stakeToken, [100n, 1000n, 10_000n]]);
   return {
     rpcUrl, test, deploy, send, read, vault, registry, staking, stakeToken,
     stop: () => {
@@ -105,17 +105,33 @@ export async function deployMarket(chain: Chain) {
   await chain.send("Fixtures", "MockVenues", venues, "setPair", [stock, USDG, pair]);
   // sqrt(256e-12) = 1.6e-5, so one 18-decimal token is worth 256 units of a 6-decimal one.
   const sqrt = stockIs0 ? (Q96 * 16n) / 1_000_000n : (Q96 * 1_000_000n) / 16n;
-  const pool = await chain.deploy("Fixtures", "MockV3Pool", [sqrt, 999n]);
+  const pool = await chain.deploy("Fixtures", "MockV3Pool", [sqrt, 999n, 3000]);
   await chain.send("Fixtures", "MockToken", stock, "mint", [pool, 10n ** 18n]);
   await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [pool, 700_000_000n]);
   await chain.send("Fixtures", "MockVenues", venues, "setPool", [stock, USDG, 3000, pool]);
-  const emptyPool = await chain.deploy("Fixtures", "MockV3Pool", [Q96 * 1_000_000n, 0n]);
+  const emptyPool = await chain.deploy("Fixtures", "MockV3Pool", [Q96 * 1_000_000n, 0n, 10_000]);
   await chain.send("Fixtures", "MockVenues", venues, "setPool", [stock, USDG, 10_000, emptyPool]);
   await chain.send("Fixtures", "MockVenues", venues, "setV4Price", [v4PoolId(zeroAddress, USDG, 500, 10), (Q96 * 50n) / 1_000_000n]);
+
+  const aero = await chain.deploy("Fixtures", "MockAeroFactory", []);
+  await chain.send("Fixtures", "MockAeroFactory", aero, "set", [stock, USDG, 50, await chain.deploy("Fixtures", "MockAeroPool", [sqrt])]);
+  await chain.send("Fixtures", "MockAeroFactory", aero, "set", [stock, USDG, 0, pair]);
+  const ramsesV3 = await chain.deploy("Fixtures", "MockAeroFactory", []);
+  await chain.send("Fixtures", "MockAeroFactory", ramsesV3, "set", [stock, USDG, 1, await chain.deploy("Fixtures", "MockV3Pool", [sqrt, 5n, 900])]);
+  const ramsesPairs = await chain.deploy("Fixtures", "MockRamsesPairFactory", []);
+  await chain.send("Fixtures", "MockRamsesPairFactory", ramsesPairs, "set", [pair]);
+  // Price 256 again, held in both token orders, plus an empty pool.
+  const dlmm = await chain.deploy("Fixtures", "MockDlmmFactory", []);
+  const Q128 = 2n ** 128n;
+  const [perToken, perUsdg] = [(Q128 * 256n) / 10n ** 12n, (Q128 * 10n ** 12n) / 256n];
+  await chain.send("Fixtures", "MockDlmmFactory", dlmm, "add", [10, await chain.deploy("Fixtures", "MockDlmmPool", [stock, perToken, 10n ** 18n, 5_000_000n])]);
+  await chain.send("Fixtures", "MockDlmmFactory", dlmm, "add", [25, await chain.deploy("Fixtures", "MockDlmmPool", [USDG, perUsdg, 6_000_000n, 0n])]);
+  await chain.send("Fixtures", "MockDlmmFactory", dlmm, "add", [1, await chain.deploy("Fixtures", "MockDlmmPool", [stock, perToken, 0n, 0n])]);
   return {
     stock, weth,
     env: {
       WETH_ADDRESS: weth, UNISWAP_V2_FACTORY: venues, UNISWAP_V3_FACTORY: venues, UNISWAP_V4_STATE_VIEW: venues,
+      AERO_SLIPSTREAM_FACTORY: aero, AERO_VOLATILE_FACTORY: aero, RAMSES_V3_FACTORY: ramsesV3, RAMSES_PAIR_FACTORY: ramsesPairs, RAMSES_DLMM_FACTORY: dlmm,
       EQUITY_LISTINGS: JSON.stringify({ AAPL: { token: stock, feed }, OLD: { token: old, feed: staleFeed }, PAUSED: { token: paused, feed: pausedFeed }, WRONG: { token: stock, feed }, EMPTY: { token: stock, feed: accounts.payer.address } }),
     },
   };

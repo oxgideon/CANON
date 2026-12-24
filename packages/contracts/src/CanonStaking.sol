@@ -7,48 +7,31 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /// @title CanonStaking
-/// @notice Stake to reach an API access tier (0-3). Pays no yield, and the owner cannot move or lock stakes.
-/// @dev Tier follows active stake only: it drops as soon as unstaking is requested, and the cooldown stops
-///      one balance from being cycled through many wallets.
+/// @notice Stake to reach an API access tier (0-3). Unstake any amount at any time: there is no lock, cooldown,
+///         penalty or fee, and it pays no yield.
+/// @dev The owner can only change tier thresholds. No function lets anyone else move, freeze or delay a stake.
 contract CanonStaking is Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    struct Unstake {
-        uint256 amount;
-        uint64 availableAt;
-    }
-
-    uint64 public constant MAX_COOLDOWN = 30 days;
     IERC20 public immutable stakingToken;
-    uint64 public cooldown;
     uint256 public totalStaked;
-    uint256 public totalPending;
     uint256[3] private _thresholds;
 
     mapping(address account => uint256) public stakedOf;
-    mapping(address account => Unstake) public pendingUnstake;
 
-    event Staked(address indexed account, uint256 amount, uint256 activeStake);
-    event UnstakeRequested(address indexed account, uint256 amount, uint64 availableAt);
-    event Withdrawn(address indexed account, uint256 amount);
+    event Staked(address indexed account, uint256 amount, uint256 newStake);
+    event Unstaked(address indexed account, uint256 amount, uint256 newStake);
     event ThresholdsUpdated(uint256[3] thresholds);
-    event CooldownUpdated(uint64 cooldown);
 
     error ZeroAddress();
     error ZeroAmount();
     error InsufficientStake(uint256 requested, uint256 available);
-    error NothingPending();
-    error CooldownActive(uint64 availableAt);
-    error CooldownTooLong(uint64 cooldown);
     error ThresholdsNotIncreasing();
 
-    constructor(address owner_, IERC20 stakingToken_, uint256[3] memory thresholds_, uint64 cooldown_)
-        Ownable(owner_)
-    {
+    constructor(address owner_, IERC20 stakingToken_, uint256[3] memory thresholds_) Ownable(owner_) {
         if (address(stakingToken_) == address(0)) revert ZeroAddress();
         stakingToken = stakingToken_;
         _setThresholds(thresholds_);
-        _setCooldown(cooldown_);
     }
 
     function stake(uint256 amount) external nonReentrant {
@@ -63,33 +46,20 @@ contract CanonStaking is Ownable2Step, ReentrancyGuard {
         emit Staked(msg.sender, received, stakedOf[msg.sender]);
     }
 
-    /// @notice Starts the cooldown. A further request adds to the pending amount and restarts the cooldown for all of it.
-    function requestUnstake(uint256 amount) external {
+    /// @notice Returns `amount` of the caller's stake in this transaction.
+    function unstake(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroAmount();
-        uint256 active = stakedOf[msg.sender];
-        if (amount > active) revert InsufficientStake(amount, active);
-        stakedOf[msg.sender] = active - amount;
+        uint256 staked = stakedOf[msg.sender];
+        if (amount > staked) revert InsufficientStake(amount, staked);
+        stakedOf[msg.sender] = staked - amount;
         totalStaked -= amount;
-        totalPending += amount;
-        Unstake storage pending = pendingUnstake[msg.sender];
-        pending.amount += amount;
-        pending.availableAt = uint64(block.timestamp) + cooldown;
-        emit UnstakeRequested(msg.sender, amount, pending.availableAt);
-    }
-
-    function withdraw() external nonReentrant returns (uint256 amount) {
-        Unstake memory pending = pendingUnstake[msg.sender];
-        amount = pending.amount;
-        if (amount == 0) revert NothingPending();
-        if (block.timestamp < pending.availableAt) revert CooldownActive(pending.availableAt);
-        delete pendingUnstake[msg.sender];
-        totalPending -= amount;
         stakingToken.safeTransfer(msg.sender, amount);
-        emit Withdrawn(msg.sender, amount);
+        emit Unstaked(msg.sender, amount, staked - amount);
     }
 
-    function tierOf(address account) external view returns (uint8) {
-        return tierForAmount(stakedOf[account]);
+    /// @notice The access tier of `user`, from 0 (public) to 3.
+    function getTier(address user) external view returns (uint8) {
+        return tierForAmount(stakedOf[user]);
     }
 
     function tierForAmount(uint256 amount) public view returns (uint8 tier) {
@@ -100,24 +70,14 @@ contract CanonStaking is Ownable2Step, ReentrancyGuard {
         return _thresholds;
     }
 
+    /// @notice Sets the minimum stake for tiers 1 to 3, in the token's smallest units. Applies to everyone at once.
     function setTierThresholds(uint256[3] calldata thresholds_) external onlyOwner {
         _setThresholds(thresholds_);
-    }
-
-    /// @notice Applies to future unstake requests only.
-    function setCooldown(uint64 cooldown_) external onlyOwner {
-        _setCooldown(cooldown_);
     }
 
     function _setThresholds(uint256[3] memory t) private {
         if (t[0] == 0 || t[1] <= t[0] || t[2] <= t[1]) revert ThresholdsNotIncreasing();
         _thresholds = t;
         emit ThresholdsUpdated(t);
-    }
-
-    function _setCooldown(uint64 cooldown_) private {
-        if (cooldown_ > MAX_COOLDOWN) revert CooldownTooLong(cooldown_);
-        cooldown = cooldown_;
-        emit CooldownUpdated(cooldown_);
     }
 }

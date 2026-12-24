@@ -22,6 +22,7 @@ contract CanonFeeVault is Ownable2Step, ReentrancyGuard {
     uint256 public constant MAX_ROUTES = 10;
 
     IERC20 public immutable feeToken;
+    /// @notice Fees already sent to recipients.
     uint256 public totalRouted;
     Route[] private _routes;
 
@@ -78,6 +79,14 @@ contract CanonFeeVault is Ownable2Step, ReentrancyGuard {
         emit TokenRescued(address(token), to, amount);
     }
 
+    /// @notice All fees ever received, routed or not. x402 settlements count as soon as the transfer lands.
+    /// @dev Fee tokens can only leave through `_routeFees`, so received = routed + balance. A plain token transfer
+    ///      cannot be told apart from an x402 settlement here, so anything sent to this address counts as a fee.
+    function totalFeesCollected() external view returns (uint256) {
+        return totalRouted + feeToken.balanceOf(address(this));
+    }
+
+    /// @notice Fees received but not yet routed.
     function pendingFees() external view returns (uint256) {
         return feeToken.balanceOf(address(this));
     }

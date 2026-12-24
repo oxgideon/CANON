@@ -66,6 +66,42 @@ contract CanonFeeVaultTest is TestBase {
         vault.routeFees();
     }
 
+    function test_totalFeesCollectedCountsRoutedAndUnrouted() public {
+        assertEq(vault.totalFeesCollected(), 0);
+        vm.prank(payer);
+        usdg.transfer(address(vault), 10e6); // an x402 settlement
+        assertEq(vault.totalFeesCollected(), 10e6);
+        assertEq(vault.totalRouted(), 0);
+        vm.prank(payer);
+        vault.payFee(5e6, bytes32("ref"));
+        assertEq(vault.totalFeesCollected(), 15e6);
+        vault.routeFees();
+        assertEq(vault.totalFeesCollected(), 15e6);
+        assertEq(vault.totalRouted(), 15e6);
+        assertEq(vault.pendingFees(), 0);
+        vm.prank(payer);
+        usdg.transfer(address(vault), 1);
+        assertEq(vault.totalFeesCollected(), 15e6 + 1);
+
+        // Unrelated tokens never count.
+        MockUSDG other = new MockUSDG();
+        other.mint(address(vault), 99);
+        vm.prank(owner);
+        vault.rescueToken(IERC20(address(other)), owner);
+        assertEq(vault.totalFeesCollected(), 15e6 + 1);
+    }
+
+    function testFuzz_totalFeesCollectedNeverDrifts(uint64[4] calldata amounts, uint8 routeMask) public {
+        uint256 expected;
+        for (uint256 i; i < 4; ++i) {
+            usdg.mint(address(vault), amounts[i]);
+            expected += amounts[i];
+            if (routeMask & (1 << i) != 0 && vault.pendingFees() != 0) vault.routeFees();
+            assertEq(vault.totalFeesCollected(), expected);
+            assertEq(vault.totalRouted() + vault.pendingFees(), expected);
+        }
+    }
+
     function testFuzz_routingConservesFunds(uint96 amount, uint16 bps) public {
         vm.assume(amount > 0 && bps > 0 && bps < 10_000);
         vm.prank(owner);

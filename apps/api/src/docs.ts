@@ -14,7 +14,7 @@ const headerParam = (name: string, description: string) => ({ name, in: "header"
 
 const FREE = [
   ["get", "/v1/oracle/info", "Oracle information", "Signer, signing scheme, prices, payment terms, tiers and sources."],
-  ["get", "/v1/stats", "Live totals", "Counts from recorded calls, and the newest checkpoint read from the chain."],
+  ["get", "/v1/stats", "Live totals", "Counts from recorded calls, plus the fee vault's totals and the newest checkpoint, both read from the chain."],
   ["get", "/health", "Health", "200 when the API and database respond. Includes RPC status."],
 ] as const;
 

@@ -59,12 +59,114 @@ contract MockV3Pool {
     uint160 private immutable _sqrtPriceX96;
     uint128 public immutable liquidity;
 
-    constructor(uint160 sqrtPriceX96, uint128 liquidity_) {
-        (_sqrtPriceX96, liquidity) = (sqrtPriceX96, liquidity_);
+    uint24 public immutable fee;
+
+    constructor(uint160 sqrtPriceX96, uint128 liquidity_, uint24 fee_) {
+        (_sqrtPriceX96, liquidity, fee) = (sqrtPriceX96, liquidity_, fee_);
     }
 
     function slot0() external view returns (uint160, int24, uint16, uint16, uint16, uint8, bool) {
         return (_sqrtPriceX96, -100, 0, 1, 1, 0, true);
+    }
+}
+
+/// @dev Aero's slot0 has no fee protocol field, so it returns one value fewer than Uniswap v3.
+contract MockAeroPool {
+    uint160 private immutable _sqrtPriceX96;
+    uint128 public constant liquidity = 77;
+    uint24 public constant fee = 138;
+
+    constructor(uint160 sqrtPriceX96) {
+        _sqrtPriceX96 = sqrtPriceX96;
+    }
+
+    function slot0() external view returns (uint160, int24, uint16, uint16, uint16, bool) {
+        return (_sqrtPriceX96, -5, 0, 1, 1, true);
+    }
+}
+
+contract MockAeroFactory {
+    mapping(bytes32 => address) private _pools;
+
+    function set(address a, address b, int24 spacing, address pool) external {
+        _pools[keccak256(abi.encode(a, b, spacing))] = pool;
+        _pools[keccak256(abi.encode(b, a, spacing))] = pool;
+    }
+
+    function tickSpacings() external pure returns (int24[] memory list) {
+        list = new int24[](2);
+        (list[0], list[1]) = (1, 50);
+    }
+
+    function getPool(address a, address b, int24 spacing) external view returns (address) {
+        return _pools[keccak256(abi.encode(a, b, spacing))];
+    }
+
+    /// @dev The volatile factory's lookup. Stored under spacing 0.
+    function getPool(address a, address b) external view returns (address) {
+        return _pools[keccak256(abi.encode(a, b, int24(0)))];
+    }
+}
+
+contract MockRamsesPairFactory {
+    address private _pair;
+
+    function set(address pair) external {
+        _pair = pair;
+    }
+
+    function getPair(address, address, bool stable) external view returns (address) {
+        return stable ? address(0) : _pair;
+    }
+
+    function pairFee(address) external pure returns (uint256) {
+        return 2500;
+    }
+}
+
+contract MockDlmmPool {
+    address public immutable getTokenX;
+    uint256 private immutable _price;
+    uint128 private immutable _x;
+    uint128 private immutable _y;
+
+    constructor(address tokenX, uint256 price, uint128 x, uint128 y) {
+        (getTokenX, _price, _x, _y) = (tokenX, price, x, y);
+    }
+
+    function getActiveId() external pure returns (uint24) {
+        return 8_388_608;
+    }
+
+    function getPriceFromId(uint24 id) external view returns (uint256) {
+        return id == 8_388_608 ? _price : 0;
+    }
+
+    function getReserves() external view returns (uint128, uint128) {
+        return (_x, _y);
+    }
+
+    function getStaticFeeParameters() external pure returns (uint16, uint16, uint16, uint16, uint24, uint16, uint24) {
+        return (5000, 30, 600, 5000, 40_000, 500, 350_000);
+    }
+}
+
+contract MockDlmmFactory {
+    struct PairInfo {
+        uint16 binStep;
+        address pair;
+        bool createdByOwner;
+        bool ignoredForRouting;
+    }
+
+    PairInfo[] private _pairs;
+
+    function add(uint16 binStep, address pair) external {
+        _pairs.push(PairInfo(binStep, pair, true, false));
+    }
+
+    function getAllLBPairs(address, address) external view returns (PairInfo[] memory) {
+        return _pairs;
     }
 }
 

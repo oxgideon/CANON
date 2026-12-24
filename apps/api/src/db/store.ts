@@ -31,7 +31,7 @@ export interface Receipt {
 /** What a checkpoint needs to know about a call, without its possibly large response. */
 export interface LeafRow {
   call: Pick<CallRow, "id" | "payloadHash" | "nonce" | "signer" | "issuedAt" | "leafIndex">;
-  payment: Pick<PaymentRow, "id" | "status" | "transactionHash" | "signedTransactionHash"> | null;
+  payment: Pick<PaymentRow, "id" | "status" | "transactionHash" | "signedTransactionHash" | "correction"> | null;
 }
 /** Rows read or written at once, so that a full checkpoint does not keep the process from other work. */
 const PAGE = 250;
@@ -356,6 +356,19 @@ export class Store {
       .where(and(eq(payments.id, id), inArray(payments.status, ["settled", "signed"])));
   }
 
+  /** Delivered responses whose payment ended up in another transaction than they name. */
+  async misnamedReceipts(limit: number): Promise<{ call: CallRow; payment: PaymentRow }[]> {
+    const { payments, calls } = this.t;
+    return this.db.select({ call: calls, payment: payments }).from(payments).innerJoin(calls, eq(calls.paymentId, payments.id))
+      .where(and(eq(payments.status, "signed"), isNotNull(payments.finalizedAt), isNotNull(payments.signedTransactionHash), isNull(payments.correction)))
+      .orderBy(asc(payments.updatedAt)).limit(limit);
+  }
+
+  async recordCorrection(id: string, correction: string): Promise<void> {
+    const { payments } = this.t;
+    await this.db.update(payments).set({ correction }).where(and(eq(payments.id, id), eq(payments.status, "signed"), isNotNull(payments.finalizedAt), isNull(payments.correction)));
+  }
+
   async touchPayment(id: string): Promise<void> {
     await this.db.update(this.t.payments).set({ updatedAt: Date.now() }).where(eq(this.t.payments.id, id));
   }
@@ -518,7 +531,7 @@ export class Store {
     return db
       .select({
         call: { id: calls.id, payloadHash: calls.payloadHash, nonce: calls.nonce, signer: calls.signer, issuedAt: calls.issuedAt, leafIndex: calls.leafIndex },
-        payment: { id: payments.id, status: payments.status, transactionHash: payments.transactionHash, signedTransactionHash: payments.signedTransactionHash },
+        payment: { id: payments.id, status: payments.status, transactionHash: payments.transactionHash, signedTransactionHash: payments.signedTransactionHash, correction: payments.correction },
       })
       .from(calls)
       .leftJoin(payments, eq(calls.paymentId, payments.id));
@@ -541,8 +554,8 @@ export class Store {
     const { calls, payments, checkpoints } = this.t;
     return this.db.transaction(async (tx: Tx) => {
       // A leaf says what the signed response says, payment included. So a paid call waits until that is final, and is
-      // left out for good if it turned out not to be true.
-      const due = and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), and(eq(payments.status, "signed"), isNotNull(payments.finalizedAt), isNull(payments.signedTransactionHash))));
+      // left out for good if it turned out not to be true and was not corrected.
+      const due = and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), and(eq(payments.status, "signed"), isNotNull(payments.finalizedAt), or(isNull(payments.signedTransactionHash), isNotNull(payments.correction)))));
       const chosen: LeafRow[] = [];
       while (chosen.length < limit) {
         const last = chosen.at(-1)?.call;

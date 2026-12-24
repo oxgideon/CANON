@@ -7,8 +7,8 @@ import {
   validationSchema, warningSchema,
 } from "../src/envelope.js";
 import { buildPayload } from "../src/payload.js";
-import { signEnvelope } from "../src/sign.js";
-import { ReplayGuard, attestationTypedData, hashPayload, verifyCanonicalEnvelope } from "../src/verify.js";
+import { signAttestation, signEnvelope } from "../src/sign.js";
+import { ReplayGuard, attestationTypedData, hashPayload, verifyCanonicalEnvelope, verifyCorrection } from "../src/verify.js";
 
 const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
 const other = privateKeyToAccount(`0x${"22".repeat(32)}`);
@@ -42,6 +42,21 @@ describe("envelope verification", () => {
     free = await sign(quote(), null);
   });
 
+  it("accepts a correction only if nothing but the transaction differs and the same signer signed it", async () => {
+    const { signature: _, ...unsigned } = envelope.attestation;
+    const correct = (change: object, key = account, endpoint = envelope.endpoint) => signAttestation(endpoint, { ...unsigned, paymentTransactionHash: word("99"), ...change }, key);
+    const verdict = async (value: unknown, of: unknown = envelope) => (await verifyCorrection(of, value, account.address)).reason;
+    expect(await verifyCorrection(envelope, await correct({}), account.address)).toEqual({ valid: true, paymentTransactionHash: word("99"), reason: null });
+    expect(await verdict(await correct({}, other))).toMatch(/Signed by/);
+    expect(await verdict(await correct({}, account, "/v1/dex/liquidity"))).toMatch(/Signed by/);
+    expect(await verdict(await correct({ paymentTransactionHash: unsigned.paymentTransactionHash }))).toMatch(/same transaction/);
+    expect(await verdict(await correct({ paymentTransactionHash: null, paymentAuthorizationNonce: null }))).toMatch(/Only the payment of a paid response/);
+    for (const change of [{ expiresAt: "2030-01-01T00:00:00Z" }, { nonce: word("01") }, { payloadHash: word("02") }, { paymentAuthorizationNonce: word("03") }, { chainId: 1 }])
+      expect(await verdict(await correct(change))).toMatch(new RegExp(`different ${Object.keys(change)[0]}`));
+    expect(await verdict({ ...(await correct({})), extra: 1 })).toMatch(/Malformed/);
+    expect(await verdict(await correct({}), free)).toMatch(/Only the payment of a paid response/);
+    expect(await verdict(await correct({}), { ...envelope, data: {} })).toMatch(/not valid/);
+  });
   it("accepts paid and free envelopes, before and after a JSON round trip with reordered keys", async () => {
     for (const e of [envelope, free]) {
       expect(await check(e)).toMatchObject({ valid: true, expired: false, reason: null });

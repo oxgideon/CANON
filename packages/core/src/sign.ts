@@ -29,6 +29,9 @@ export async function signEnvelope(payload: CanonicalPayload, input: Attestation
     issuedAt: wholeSeconds(now),
     expiresAt: wholeSeconds(now + input.ttlSeconds * 1000),
   };
-  const signature = await account.signTypedData(attestationTypedData(payload.endpoint, unsigned));
-  return { ...payload, attestation: { ...unsigned, signature } };
+  return { ...payload, attestation: await signAttestation(payload.endpoint, unsigned, account) };
+}
+
+export async function signAttestation(endpoint: string, unsigned: Omit<Attestation, "signature">, account: LocalAccount): Promise<Attestation> {
+  return { ...unsigned, signature: await account.signTypedData(attestationTypedData(endpoint, unsigned)) };
 }

@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import {
-  type AttestationInput, type CanonicalEnvelope, type CanonicalPayload, type ChainContext, CanonError, type EndpointPath, type HandlerResult, type VerificationResult, amountFromUnits, buildPayload,
+  type Attestation, type AttestationInput, type CanonicalEnvelope, type CanonicalPayload, type ChainContext, CanonError, type EndpointPath, type HandlerResult, type VerificationResult, amountFromUnits, buildPayload,
   canonicalJson, createChain, createParser, createQuoteReader, dexInput, hashPayload, normalize, normalizeInput, quoteInput, randomNonce, readDex, readTransaction, readWallet,
-  rpc, signEnvelope, optionalRead, txInput, verifyCanonicalEnvelope, walletInput, ATTESTATION_TYPES, attestationDomain, SCHEMA_VERSION, DEFAULT_HTTP,
+  rpc, signAttestation, signEnvelope, optionalRead, txInput, verifyCanonicalEnvelope, walletInput, ATTESTATION_TYPES, attestationDomain, SCHEMA_VERSION, DEFAULT_HTTP,
   type HttpOptions,
 } from "@canon/core";
 import type { SettleResponse } from "@x402/core/types";
@@ -13,7 +13,7 @@ import { type Access, AccessControl, TIER_NAMES } from "./access.js";
 import { Checkpoints } from "./checkpoints.js";
 import type { Config } from "./config.js";
 import { registryAbi, stakingAbi, vaultAbi } from "./contracts.js";
-import type { NewCall, PaymentRow, Receipt, Store } from "./db/store.js";
+import type { CallRow, NewCall, PaymentRow, Receipt, Store } from "./db/store.js";
 import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, registration } from "./payments.js";
 import { PriorityScheduler } from "./scheduler.js";
 import { type Decider, PrimaryDecider, type Standing, Witness } from "./witness.js";
@@ -309,6 +309,26 @@ export class CanonService {
       }
     }
     await this.payments.reconcile();
+    for (const receipt of await this.store.misnamedReceipts(100)) await this.#correct(receipt).catch((err) => this.log.warn({ err, payment: receipt.payment.id }, "a receipt could not be corrected"));
+  }
+
+  /**
+   * A finalized block shows that the payment of a delivered response is in another transaction than the response names.
+   * Signs the same attestation for that one. It proves the payment, and is never delivered in place of the response.
+   */
+  async #correct({ call, payment }: { call: CallRow; payment: PaymentRow }): Promise<void> {
+    // The key that signed the response is gone, so nobody could tie a correction to it.
+    if (call.signer !== this.signer.address) return;
+    const seconds = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}Z`;
+    const unsigned: Omit<Attestation, "signature"> = {
+      chainId: this.config.chain.chainId, signer: call.signer, payloadHash: call.payloadHash, nonce: call.nonce, paymentTransactionHash: payment.transactionHash,
+      paymentAuthorizationNonce: payment.authorizationNonce, issuedAt: seconds(call.issuedAt), expiresAt: seconds(call.expiresAt),
+    };
+    const correction = JSON.stringify(await signAttestation(call.endpoint, unsigned, this.signer));
+    const hash = createHash("sha256").update(correction).digest("hex");
+    const decided = await this.payments.decider.correct(payment.authorizationKey, payment.transactionHash as string, hash);
+    if (decided.hash !== hash) return this.log.error({ payment: payment.id, decided }, "another correction is already on record for this payment");
+    await this.store.recordCorrection(payment.id, correction);
   }
 
   /** Answers three separate questions: is the envelope authentic, was it paid for, and is it anchored onchain. */
@@ -333,6 +353,8 @@ export class CanonService {
       status: "paid" as const, final: payment.finalizedAt !== null, amount: amountFromUnits(BigInt(payment.amountUnits), 6), asset: payment.asset, payer: payment.payer, payTo: payment.payTo,
       /** Set if a reorganization moved the payment after signing: the envelope then names this transaction, which is gone. */
       signedTransactionHash: payment.signedTransactionHash,
+      /** The envelope's attestation, signed again for `transactionHash` once that was final. See verifyCorrection in @canon/core. */
+      correction: payment.correction ? (JSON.parse(payment.correction) as Attestation) : null,
       transactionHash: payment.transactionHash, authorizationNonce: payment.authorizationNonce, blockNumber: payment.blockNumber, explorerUrl: `${this.config.chain.explorerUrl}/tx/${payment.transactionHash}`,
     };
   }

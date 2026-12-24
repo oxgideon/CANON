@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { type CanonicalEnvelope, receiptLeaf, unixSeconds } from "@canon/core";
+import { type CanonicalEnvelope, receiptLeaf, unixSeconds, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
 import { type Hex, zeroHash } from "viem";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startFacilitator } from "../facilitator.js";
@@ -153,7 +153,7 @@ describe("R3: a reorganization must not leave the envelope, receipt and checkpoi
   const finalize = async (api: Api) => {
     await sleep(5200); // Receipts must be five seconds old.
     await chain.test.mine({ blocks: 3 });
-    await api.service.payments?.reconcile();
+    await api.service.maintain();
     return api.service.checkpoints.commit();
   };
   const receiptOf = async (api: Api, r: Awaited<ReturnType<typeof send>>) => (await send(api, {}, `/v1/receipts/${r.headers.get("x-canon-receipt")}`)).body;
@@ -174,15 +174,22 @@ describe("R3: a reorganization must not leave the envelope, receipt and checkpoi
       // It was paid for, and the receipt says where, and that the envelope names another transaction.
       const receipt = await receiptOf(api, served);
       expect(receipt.payment).toMatchObject({ status: "paid", final: true, transactionHash: landed, signedTransactionHash: signed });
-      // What the envelope says is not true of the chain, so it is not put on the chain, and no proof is claimed for it.
-      expect(receipt.checkpointProof).toMatchObject({ status: "excluded", reason: expect.stringMatching(/another transaction/) });
-      expect(checkpoint?.leafCount).toBe(1);
+      // The oracle signed a correction, which anyone can check without asking CANON, and which is what goes on the chain.
+      const { correction } = receipt.payment;
+      expect(await verifyCorrection(served.body, correction, accounts.oracle.address)).toEqual({ valid: true, paymentTransactionHash: landed, reason: null });
+      expect(await verifyEnvelopePayment({ attestation: correction }, chain.test, { asset: USDG, payTo: chain.vault, payer: accounts.payer.address, amount: PRICE })).toMatchObject({ status: "confirmed" });
+      expect(receipt.checkpointProof).toMatchObject({ status: "proven", leaf: leafOfEnvelope({ ...served.body, attestation: correction }) });
+      expect(checkpoint?.leafCount).toBe(2);
+      // It is signed once, and is no new response: it has the same nonce and expires at the same time.
+      await api.service.maintain();
+      expect((await receiptOf(api, served)).payment.correction).toEqual(correction);
+      expect(correction).toMatchObject({ nonce: served.body.attestation.nonce, payloadHash: served.body.attestation.payloadHash, expiresAt: served.body.attestation.expiresAt });
       // Its neighbour is not affected.
       const other = await receiptOf(api, steady);
       expect(other).toMatchObject({ payment: { status: "paid", final: true, signedTransactionHash: null }, checkpointProof: { status: "proven", leaf: leafOfEnvelope(steady.body) } });
 
       const report = (await (await fetch(`${api.url}/v1/verify`, post(JSON.stringify({ envelope: served.body })))).json()) as any;
-      expect(report).toMatchObject({ signature: { valid: true }, paymentReceipt: { signedTransactionHash: signed, transactionHash: landed }, checkpointProof: { status: "excluded" } });
+      expect(report).toMatchObject({ signature: { valid: true }, paymentReceipt: { signedTransactionHash: signed, transactionHash: landed }, checkpointProof: { status: "proven" } });
       // A retry gets the same signed bytes, and the header names the transaction that exists.
       const again = await send(api, p.headers);
       expect(again).toMatchObject({ status: 200, text: served.text });

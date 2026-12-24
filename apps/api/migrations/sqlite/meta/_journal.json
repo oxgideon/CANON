@@ -50,6 +50,13 @@
       "when": 1798140443994,
       "tag": "0006_witness",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1798141740015,
+      "tag": "0007_correction",
+      "breakpoints": true
     }
   ]
 }

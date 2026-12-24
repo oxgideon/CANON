@@ -52,6 +52,8 @@ export const payments = sqliteTable("payments", {
   blockNumber: text("block_number"),
   /** The transaction that the signed response names, if a reorganization has since moved the payment to another one. */
   signedTransactionHash: text("signed_transaction_hash"),
+  /** The attestation signed again for the final transaction, as JSON, if that is not the one the response names. */
+  correction: text("correction"),
   /** When the transfer was seen in a finalized block. Until then a reorganization could still undo it. */
   finalizedAt: integer("finalized_at"),
   claimedAtBlock: text("claimed_at_block").notNull(),

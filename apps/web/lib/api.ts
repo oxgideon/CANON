@@ -8,7 +8,7 @@ export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:400
 export const PINNED_SIGNER = process.env.NEXT_PUBLIC_CANON_SIGNER || null;
 
 export interface Amount { decimal: string; units: string; decimals: number }
-export type PaymentView = { status: "not_paid" } | { status: "reversed" } | { status: "paid"; final: boolean; signedTransactionHash: string | null; amount: Amount; payer: string; transactionHash: string; explorerUrl: string };
+export type PaymentView = { status: "not_paid" } | { status: "reversed" } | { status: "paid"; final: boolean; signedTransactionHash: string | null; correction: unknown; amount: Amount; payer: string; transactionHash: string; explorerUrl: string };
 export interface Receipt {
   id: string; endpoint: string; transport: string; payloadHash: string; nonce: string; signer: string; signature: string; issuedAt: string; expiresAt: string;
   isStale: boolean; latencyMs: number; payment: PaymentView; checkpoint: { id: string; root: string; transactionHash: string | null } | null;

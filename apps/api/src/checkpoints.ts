@@ -9,8 +9,9 @@ import type { CheckpointRow, LeafRow, Receipt, Store } from "./db/store.js";
 
 const MAX_LEAVES = 5000;
 
-/** What the signed envelope says, whatever became of its payment, so anyone who has the envelope gets the same leaf. */
-const signedPayment = (payment: LeafRow["payment"]) => (payment?.status === "signed" || payment?.status === "reversed" ? (payment.signedTransactionHash ?? payment.transactionHash) : null);
+/** What CANON signed last: the correction if there is one, and else the envelope. Whoever has that gets the same leaf. */
+const signedPayment = (payment: LeafRow["payment"]) =>
+  payment?.status === "signed" || payment?.status === "reversed" ? ((payment.correction ? null : payment.signedTransactionHash) ?? payment.transactionHash) : null;
 const leafFields = ({ call, payment }: LeafRow) => ({
   payloadHash: call.payloadHash as Hex,
   nonce: call.nonce as Hex,
@@ -154,7 +155,7 @@ export class Checkpoints {
   async prove(receipt: Receipt) {
     const { checkpoint, payment } = receipt;
     if (!checkpoint && payment?.status === "reversed") return { status: "excluded" as const, reason: "The payment that the envelope names was undone by a chain reorganization" };
-    if (!checkpoint && payment?.signedTransactionHash) return { status: "excluded" as const, reason: "A chain reorganization moved the payment to another transaction than the envelope names" };
+    if (!checkpoint && payment?.signedTransactionHash && !payment.correction) return { status: "excluded" as const, reason: "A chain reorganization moved the payment to another transaction than the envelope names, and no correction was signed yet" };
     if (!checkpoint || checkpoint.status !== "committed" || !checkpoint.onchainId) return { status: "not_checkpointed" as const };
     const [leaf, proof] = [leafOf(receipt), proofFrom(await this.#tree(checkpoint.id), receipt.call.leafIndex ?? -1)];
     const base = { checkpointId: checkpoint.onchainId, registry: this.config.env.REGISTRY_ADDRESS ?? null, root: checkpoint.root, leaf, proof, transactionHash: checkpoint.transactionHash };

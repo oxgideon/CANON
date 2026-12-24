@@ -2,7 +2,7 @@
  * Pays for a call with the real USDG contract, on a private local copy of Robinhood Chain, then checkpoints the
  * receipt. Reads mainnet but sends nothing to it: every transaction stays in the local copy.
  */
-import { DEFAULT_EQUITIES, createChain, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyEnvelopePayment } from "@canon/core";
+import { DEFAULT_EQUITIES, createChain, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { type Address, createWalletClient, erc20Abi, http } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -127,7 +127,8 @@ try {
   const snapshot = await chain.test.snapshot();
   const served = await fetch(url, { headers: restless.headers });
   ensure(served.status === 200, `paid call failed: ${served.status}`);
-  const { attestation } = (await served.json()) as { attestation: { paymentTransactionHash: string } };
+  const movedEnvelope = await served.json();
+  const { attestation } = movedEnvelope as { attestation: { paymentTransactionHash: string } };
   const usual = await chain.test.getTransactionReceipt({ hash: attestation.paymentTransactionHash as `0x${string}` });
   console.log(`ok    Gas (R4): another payment from an ordinary wallet, to a vault that already holds USDG, took ${usual.gasUsed} gas`);
   await chain.test.revert({ id: snapshot }); // A reorganization, after which someone else submits the same payment.
@@ -136,15 +137,16 @@ try {
 
   await new Promise((r) => setTimeout(r, 5100)); // receipts must be five seconds old
   await chain.test.mine({ blocks: 3 }); // an idle copy has no new blocks, so its clock stands still and nothing is finalized
-  await api.service.payments?.reconcile();
+  await api.service.maintain();
   const checkpoint = await api.service.checkpoints.commit();
-  ensure(checkpoint?.leafCount === 4, `expected the 4 paid receipts that did not move in the checkpoint, got ${checkpoint?.leafCount}`);
+  ensure(checkpoint?.leafCount === 5, `expected all 5 paid receipts in the checkpoint, got ${checkpoint?.leafCount}`);
   const moved = (await (await fetch(`${api.url}/v1/receipts/${served.headers.get("x-canon-receipt")}`)).json()) as { payment: Record<string, unknown>; checkpointProof: { status: string } };
   ensure(
-    moved.payment.status === "paid" && moved.payment.transactionHash === landed && moved.payment.signedTransactionHash === attestation.paymentTransactionHash && moved.checkpointProof.status === "excluded",
+    moved.payment.status === "paid" && moved.payment.transactionHash === landed && moved.payment.signedTransactionHash === attestation.paymentTransactionHash && moved.checkpointProof.status === "proven" &&
+      (await verifyCorrection(movedEnvelope, moved.payment.correction, accounts.oracle.address)).paymentTransactionHash === landed,
     `the receipt of a payment that moved says ${JSON.stringify(moved)}`,
   );
-  console.log("ok    Reorganization (R3): a payment that moved after signing is reported with both transactions and kept out of the checkpoint");
+  console.log("ok    Reorganization (R3): a payment that moved after signing is reported with both transactions, and its corrected attestation is valid and in the checkpoint");
   const { receipts } = (await (await fetch(`${api.url}/v1/receipts`)).json()) as { receipts: { id: string }[] };
   receipts.splice(receipts.findIndex((r) => r.id === served.headers.get("x-canon-receipt")), 1);
   const { checkpointProof } = (await (await fetch(`${api.url}/v1/receipts/${receipts[0]!.id}`)).json()) as { checkpointProof: { status: string } };

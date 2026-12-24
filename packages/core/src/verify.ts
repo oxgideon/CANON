@@ -1,5 +1,5 @@
 import { type Hex, isAddressEqual, keccak256, recoverTypedDataAddress, stringToHex, zeroHash } from "viem";
-import { type Attestation, type CanonicalEnvelope, type CanonicalPayload, assessFreshness, envelopeSchema, inconsistency } from "./envelope.js";
+import { type Attestation, type CanonicalEnvelope, type CanonicalPayload, assessFreshness, attestationSchema, envelopeSchema, inconsistency } from "./envelope.js";
 import { canonicalJson } from "./json.js";
 
 export type { CanonicalEnvelope } from "./envelope.js";
@@ -128,6 +128,28 @@ export async function verifyCanonicalEnvelope(
   if (!result.checks.signer) return fail(`Signed by ${result.recoveredSigner}, expected ${expectedSigner}`);
   result.valid = true;
   return result;
+}
+
+/**
+ * Checks, offline, the corrected attestation in a receipt. CANON signs one if a chain reorganization moved a payment to
+ * another transaction after the response was signed. It repeats the envelope's attestation with the new transaction.
+ * It is evidence about the payment only: the envelope itself does not change, and does not become valid for longer.
+ */
+export async function verifyCorrection(envelope: unknown, correction: unknown, expectedSigner: string): Promise<{ valid: boolean; paymentTransactionHash: string | null; reason: string | null }> {
+  const fail = (reason: string) => ({ valid: false, paymentTransactionHash: null, reason });
+  const original = await verifyCanonicalEnvelope(envelope, expectedSigner);
+  if (!original.valid) return fail(`The envelope is not valid: ${original.reason}`);
+  const { attestation, endpoint } = envelope as CanonicalEnvelope;
+  const parsed = attestationSchema.safeParse(correction);
+  if (!parsed.success) return fail("Malformed correction");
+  const { signature, paymentTransactionHash, ...rest } = parsed.data;
+  if (attestation.paymentTransactionHash === null || paymentTransactionHash === null) return fail("Only the payment of a paid response can be corrected");
+  if (paymentTransactionHash === attestation.paymentTransactionHash) return fail("The correction names the same transaction");
+  for (const [name, value] of Object.entries(rest)) if (attestation[name as keyof Attestation] !== value) return fail(`The correction has a different ${name}`);
+  if (BigInt(`0x${signature.slice(66, 130)}`) > HALF_ORDER) return fail("Signature is not in canonical form");
+  const signer = await recoverTypedDataAddress({ ...attestationTypedData(endpoint, parsed.data), signature: signature as Hex }).catch(() => null);
+  if (!signer || !isAddressEqual(signer, expectedSigner as Hex)) return fail(`Signed by ${signer}, expected ${expectedSigner}`);
+  return { valid: true, paymentTransactionHash, reason: null };
 }
 
 /** Rejects envelopes already seen. Keeps each nonce only until its envelope expires. */

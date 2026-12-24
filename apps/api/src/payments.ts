@@ -94,6 +94,8 @@ const [RECONCILE_WIDTH, RECONCILE_BATCH, RECONCILE_ROUNDS] = [10, 100, 10];
 export class PaymentGate {
   readonly network: `eip155:${number}`;
   readonly #server: x402ResourceServer;
+  /** False if data is free now. Payments already on record are still finished, but no charge is submitted any more. */
+  readonly enforced: boolean;
   readonly #payTo: Address;
   /** Set if CANON settles with its own gas wallet. */
   readonly #sender: GasSender | null;
@@ -109,7 +111,8 @@ export class PaymentGate {
     this.network = `eip155:${config.chain.chainId}`;
     this.#payTo = env.X402_PAY_TO as Address;
     const token = env.X402_FACILITATOR_TOKEN;
-    const own = env.X402_FACILITATOR_PRIVATE_KEY ? selfHostedFacilitator(config, env.X402_FACILITATOR_PRIVATE_KEY, chain, store, log) : null;
+    this.enforced = env.X402_ENFORCE;
+    const own = this.enforced && env.X402_FACILITATOR_PRIVATE_KEY ? selfHostedFacilitator(config, env.X402_FACILITATOR_PRIVATE_KEY, chain, store, log) : null;
     this.#sender = own?.sender ?? null;
     const client = own
       ? own
@@ -201,6 +204,7 @@ export class PaymentGate {
       if (input.units === 0n) return null;
       throw await this.#demand(input, `This call costs ${amountFromUnits(input.units, 6).decimal} USDG. Send a secret retrieval nonce of your own with the payment (X-Canon-Retrieval-Nonce over REST, _meta["canon/retrieval-nonce"] over MCP)`);
     }
+    if (!this.enforced && !(await this.store.findPayment({ authorizationKey: this.keyOf(input.payment) ?? "" }))) return null;
     const payload = input.payment as PaymentPayload;
     const parsed = authorizationSchema.safeParse(payload?.payload);
     if (payload?.x402Version !== 2 || !parsed.success) throw await this.#demand(input, "Expected an x402 v2 exact payment with an EIP-3009 authorization");
@@ -260,6 +264,15 @@ export class PaymentGate {
     const held = await this.store.lease(row.id, lease);
     if (!held) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly with the same payment");
     const session = this.#hold(held, payload, lease);
+    if (!this.enforced && held.status === "claimed") {
+      const spent = await this.#isSpent(held).catch(async (error) => {
+        await session.release();
+        throw error;
+      });
+      if (spent) return session;
+      await session.release();
+      throw this.#notCollecting(held);
+    }
     return held.status === "claimed" ? this.#verified(session, input, true) : session;
   }
 
@@ -321,8 +334,13 @@ export class PaymentGate {
     return rpc(this.chain.client.readContract({ address: row.asset as Address, abi: usdgAbi, functionName: "authorizationState", args: [row.payer as Address, row.authorizationNonce as Hex] }));
   }
 
+  #notCollecting({ validBefore }: PaymentRow): CanonError {
+    return new CanonError("PAYMENT_ERROR", `Payments are turned off, so CANON is not collecting this one. Repeat the request without a payment for a free answer. If this payment is still taken before ${new Date(validBefore * 1000).toISOString()}, a retry with it delivers the response`);
+  }
+
   /** The error for a payment that will never happen. This is the only case in which signing a new one is right. */
-  async voided(row: PaymentRow, input: PaidRequest): Promise<PaymentRequiredError> {
+  async voided(row: PaymentRow, input: PaidRequest): Promise<PaymentRequiredError | CanonError> {
+    if (!this.enforced) return new CanonError("INVALID_REQUEST", `This payment was not taken: ${row.failureReason}. Payments are now turned off, so repeat the request without one`);
     return this.#demand({ ...input, units: input.units || BigInt(row.amountUnits) }, `This payment was not taken: ${row.failureReason}. Sign a new one`);
   }
 
@@ -337,8 +355,10 @@ export class PaymentGate {
     let outcome: Outcome = { status: "unused" };
     try {
       // An earlier attempt may have moved the money. The chain says so before anything is sent again.
-      if (row.status === "settling") outcome = await this.#wait(row, null);
-      else row = await this.store.markSettling(row.id);
+      const submitted = row.status === "settling";
+      if (!submitted) row = await this.store.markSettling(row.id);
+      if (submitted || !this.enforced) outcome = await this.#wait(row, null);
+      if (outcome.status === "unused" && !this.enforced) throw this.#notCollecting(row);
       if (outcome.status === "unused") {
         let hint: Hex | null = null;
         try {
@@ -355,7 +375,7 @@ export class PaymentGate {
         outcome = await this.#wait(row, hint);
       }
     } catch (error) {
-      if (!(error instanceof CanonError)) throw error;
+      if (!(error instanceof CanonError) || error.code === "PAYMENT_ERROR") throw error;
       throw new CanonError("PAYMENT_ERROR", `Settlement could not be confirmed onchain yet. ${RETRY}.`, { cause: error });
     }
     const resolved = await this.#apply(row, outcome);
@@ -472,6 +492,7 @@ export class PaymentGate {
    * finalized, those already counted. Never submits a payment.
    */
   async reconcile(): Promise<void> {
+    if (!this.enforced && !(await this.store.hasOpenPayments())) return;
     const started = Date.now();
     const finalized = await this.#finalized();
     await this.#sender?.finalize(finalized.number);

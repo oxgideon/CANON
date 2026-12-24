@@ -87,7 +87,7 @@ export class CanonService {
   readonly chain: ChainContext;
   readonly access: AccessControl;
   readonly checkpoints: Checkpoints;
-  readonly payments: PaymentGate | null;
+  readonly payments: PaymentGate;
   readonly #scheduler: PriorityScheduler;
   readonly #documents: PriorityScheduler;
   readonly #quotes: ReturnType<typeof createQuoteReader>;
@@ -104,7 +104,7 @@ export class CanonService {
     this.chain = createChain(config.chain);
     this.access = new AccessControl(config, this.chain);
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
-    this.payments = env.X402_ENFORCE ? new PaymentGate(config, this.chain, store, log) : null;
+    this.payments = new PaymentGate(config, this.chain, store, log);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#documents = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_DOCUMENTS, perCaller: env.MAX_DOCUMENTS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#http = { ...DEFAULT_HTTP, timeoutMs: env.HTTP_TIMEOUT_MS, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
@@ -118,12 +118,12 @@ export class CanonService {
    * cannot use up the payer's retries. Null if the request holds no payment.
    */
   retryKey({ payment, retrievalNonce }: { payment?: unknown; retrievalNonce: string | undefined }): string | null {
-    const key = this.payments?.keyOf(payment);
+    const key = this.payments.keyOf(payment);
     return key && retrievalNonce ? keccak256(stringToHex(`${key}\n${retrievalNonce}`)) : null;
   }
 
   async close(): Promise<void> {
-    await this.payments?.close();
+    await this.payments.close();
     return this.#parser.close();
   }
 
@@ -176,14 +176,13 @@ export class CanonService {
     const { nonce, retrievalNonce } = context;
     const requestHash = this.#requestHash(endpoint, rawInput, nonce);
     if (nonce !== undefined && nonce === retrievalNonce) throw new CanonError("INVALID_REQUEST", "The retrieval nonce is a secret and must differ from the response nonce, which is public");
-    if (this.payments) {
-      const request: PaidRequest = {
-        endpoint: endpoint.path, description: endpoint.title, url: `${this.config.publicUrl}${context.transport === "mcp" ? "/mcp" : endpoint.path}`,
-        units: this.access.price(this.config.prices[endpoint.path], context.access.tier), requestHash, payment: context.payment, retrievalNonce, onlyRecorded: context.onlyRecorded ?? false,
-      };
-      const held = await this.payments.open(request);
-      if (held) return this.#paid(this.payments, held, request, () => this.#read(endpoint, rawInput, context), context, started);
-    }
+    const request: PaidRequest = {
+      endpoint: endpoint.path, description: endpoint.title, url: `${this.config.publicUrl}${context.transport === "mcp" ? "/mcp" : endpoint.path}`,
+      units: this.payments.enforced ? this.access.price(this.config.prices[endpoint.path], context.access.tier) : 0n,
+      requestHash, payment: context.payment, retrievalNonce, onlyRecorded: context.onlyRecorded ?? false,
+    };
+    const held = await this.payments.open(request);
+    if (held) return this.#paid(this.payments, held, request, () => this.#read(endpoint, rawInput, context), context, started);
 
     if (nonce !== undefined && !(await this.store.claimNonce(nonce))) throw new CanonError("NONCE_REUSED", "This nonce was already used");
     try {
@@ -265,7 +264,7 @@ export class CanonService {
   async maintain(): Promise<void> {
     for (const row of await this.store.purge())
       this.log.error({ payment: row.id, payer: row.payer, amountUnits: row.amountUnits, transactionHash: row.transactionHash }, "refund due: see Refunds in docs/DEPLOYMENT.md");
-    await this.payments?.reconcile();
+    await this.payments.reconcile();
   }
 
   /** Answers three separate questions: is the envelope authentic, was it paid for, and is it anchored onchain. */

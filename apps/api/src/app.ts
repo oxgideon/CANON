@@ -181,7 +181,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     const [database, rpcStatus, payments] = await Promise.all([
       within(store.ping()).then(() => "ok", () => "unavailable"),
       within(service.chain.assertChain().then(() => service.chain.client.getBlockNumber())).then((block) => ({ status: "ok", blockNumber: block.toString() }), () => ({ status: "unavailable", blockNumber: null })),
-      service.payments ? within(service.payments.ready()).then(() => "ready", () => "unavailable") : "disabled",
+      service.payments.enforced ? within(service.payments.ready()).then(() => "ready", () => "unavailable") : "disabled",
     ]);
     // Documents can still be normalized and verified without the RPC, so only the database decides the status code.
     const status = database !== "ok" ? "unavailable" : rpcStatus.status !== "ok" || payments === "unavailable" ? "degraded" : "ok";

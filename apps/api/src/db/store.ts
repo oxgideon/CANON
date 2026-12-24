@@ -367,6 +367,13 @@ export class Store {
       .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
+  /** Whether any payment still has to be followed on the chain. */
+  async hasOpenPayments(): Promise<boolean> {
+    const { payments } = this.t;
+    const open = or(inArray(payments.status, ["claimed", "prepared", "settling"]), and(inArray(payments.status, ["settled", "signed"]), isNull(payments.finalizedAt)));
+    return (await this.db.select({ id: payments.id }).from(payments).where(open).limit(1)).length > 0;
+  }
+
   /** Taken payments, last checked before `now`, whose block is finalized but which have not been checked since. */
   async unfinalPayments(finalized: bigint, now: number, limit: number): Promise<PaymentRow[]> {
     const { payments } = this.t;

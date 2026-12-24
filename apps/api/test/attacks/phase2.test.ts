@@ -9,7 +9,7 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
 import { type Chain, POSTGRES, USDG, accounts, key, startApi, startChain } from "../harness.js";
-import { PRICE, WALLET, authorize, longestFreeze, post, send, sleep, vaultBalance } from "./client.js";
+import { PRICE, WALLET, authorize, longestFreeze, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
 import { openFinding } from "./finding.js";
 import { document } from "./inputs.js";
 
@@ -205,24 +205,6 @@ else {
   });
 }
 
-openFinding("M12: turning payments off must not strand paid responses", /not the paid response/, async () => {
-  const file = `file:${database()}`;
-  const first = await startApi({ ...paid, DATABASE_URL: file });
-  const [done, waiting] = [await authorize(first), await authorize(first)];
-  const original = await send(first, done.headers);
-  vi.spyOn(first.store, "recordSigned").mockRejectedValueOnce(new Error("process died"));
-  expect((await send(first, waiting.headers)).status).toBe(502);
-  await first.close();
-  await sleep(1100);
-  const second = await startApi({ ...paid, X402_ENFORCE: "false", DATABASE_URL: file });
-  try {
-    if ((await send(second, done.headers)).text !== original.text) throw new Error("the payer got something that is not the paid response");
-    expect((await send(second, waiting.headers)).body.attestation.paymentTransactionHash).toMatch(/^0x/);
-  } finally {
-    await second.close();
-  }
-});
-
 it("M13: payments that arrive together must all settle when CANON runs the facilitator", async () => {
   const { X402_FACILITATOR_URL: _, X402_FACILITATOR_TOKEN: __, ...rest } = paid;
   const api = await startApi({ ...rest, X402_FACILITATOR_PRIVATE_KEY: key(4) });
@@ -248,4 +230,45 @@ it("keeps the exact free path used above working", async () => {
   expect((await send(api, {}, WALLET)).status).toBe(200);
   expect((await fetch(`${api.url}/v1/normalize`, post(document("json", "[1]")))).status).toBe(200);
   await api.close();
+});
+
+// Last, because it moves the chain's clock.
+it("M12: turning payments off must not strand paid responses, and no longer charges", async () => {
+  const file = `file:${database()}`;
+  const first = await startApi({ ...paid, DATABASE_URL: file });
+  const [done, waiting, uncollected, early, unseen] = [await authorize(first), await authorize(first), await authorize(first, WALLET, undefined, 60), await authorize(first), await authorize(first)];
+  const original = await send(first, done.headers);
+  vi.spyOn(first.store, "recordSigned").mockRejectedValueOnce(new Error("process died"));
+  expect((await send(first, waiting.headers)).status).toBe(502);
+  // These two were presented but not charged: the facilitator failed.
+  for (const p of [uncollected, early]) {
+    facilitator.failNext("settle", 500);
+    expect((await send(first, p.headers)).status).toBe(502);
+  }
+  await first.close();
+  await sleep(1100);
+  const second = await startApi({ ...paid, X402_ENFORCE: "false", DATABASE_URL: file });
+  try {
+    const charged = await vaultBalance(chain);
+    expect((await send(second, done.headers)).text).toBe(original.text);
+    expect((await send(second, waiting.headers)).body.attestation.paymentTransactionHash).toMatch(/^0x/);
+    const calls = facilitator.calls.length;
+    const refused = await send(second, uncollected.headers);
+    expect([refused.status, refused.body.error.message]).toEqual([502, expect.stringMatching(/turned off.*without a payment/)]);
+    // New calls are free, with or without a payment, and a stranger still needs the secret.
+    for (const headers of [{}, unseen.headers]) expect((await send(second, headers)).body.attestation.paymentTransactionHash).toBeNull();
+    expect((await send(second, { ...done.headers, "x-canon-retrieval-nonce": randomNonce() })).status).toBe(403);
+    expect(facilitator.calls.length).toBe(calls);
+    expect(await vaultBalance(chain)).toBe(charged);
+    // A charge that was already on its way still buys its response.
+    await submitDirectly(chain, early);
+    expect((await send(second, early.headers)).body.attestation.paymentTransactionHash).toMatch(/^0x/);
+    // One that never came is written off, and the payer is told that nothing is owed.
+    await chain.test.increaseTime({ seconds: 121 });
+    await chain.test.mine({ blocks: 4 });
+    await second.service.maintain();
+    expect((await send(second, uncollected.headers)).body.error).toMatchObject({ code: "INVALID_REQUEST", message: expect.stringMatching(/not taken.*without one/) });
+  } finally {
+    await second.close();
+  }
 });

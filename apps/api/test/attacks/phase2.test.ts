@@ -173,14 +173,19 @@ else {
       await run.api().close();
     }
   });
-  openFinding("M11: a payment made after the backup must not be asked for again", /asked to pay again/, async () => {
+  // Real USDG ignores an authorization that was already used, and reports success. So the restored API believes that it
+  // was paid just now, and serves the call again.
+  openFinding("M11: a payment made after the backup must not buy a second response", /second response/, async () => {
     const run = await restoredFromBackup();
     try {
       await run.backup();
       const p = await authorize(run.api());
-      expect((await send(run.api(), p.headers)).status).toBe(200);
+      const first = await send(run.api(), p.headers);
+      expect(first.status).toBe(200);
       await run.restore();
-      if ((await send(run.api(), p.headers)).status === 402) throw new Error("a payer who had paid was asked to pay again");
+      const again = await send(run.api(), p.headers);
+      if (again.status === 200 && again.text !== first.text) throw new Error("one payment bought a second response");
+      expect(again.status).not.toBe(402);
     } finally {
       await run.api().close();
     }

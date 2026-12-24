@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Client, TransactionMode } from "@libsql/client";
-import { type SQL, and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { type SQL, and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
 import type { Pool, PoolClient } from "pg";
 import * as pgSchema from "./schema.pg.js";
@@ -190,6 +190,23 @@ export class Store {
     return row ?? null;
   }
 
+  /** What a payer has promised and could still be charged for, up to and including this payment. */
+  async openPayments({ id, payer, asset, createdAt }: PaymentRow): Promise<{ count: number; units: bigint }> {
+    const { payments } = this.t;
+    const earlier = or(lt(payments.createdAt, createdAt), and(eq(payments.createdAt, createdAt), lte(payments.id, id)));
+    const [open] = await this.db
+      .select({ n: count(), units: sql<string | null>`cast(sum(cast(${payments.amountUnits} as numeric)) as text)` })
+      .from(payments)
+      .where(and(inArray(payments.status, ["claimed", "prepared", "settling"]), eq(payments.payer, payer), eq(payments.asset, asset), gte(payments.validBefore, Math.floor(Date.now() / 1000)), earlier));
+    return { count: open?.n ?? 0, units: BigInt(open?.units ?? 0) };
+  }
+
+  /** Forgets a claim that was refused before any facilitator saw it. */
+  async withdrawClaim(id: string, lease: string): Promise<void> {
+    const { payments } = this.t;
+    await this.db.delete(payments).where(and(eq(payments.id, id), eq(payments.lease, lease), eq(payments.status, "claimed")));
+  }
+
   /**
    * Takes or renews the lease. Null if another request holds it. The lease only avoids duplicate work: what keeps the
    * outcome single is that every step below applies only from the state it expects.
@@ -316,10 +333,13 @@ export class Store {
     return id;
   }
 
-  /** Open payments that no request is working on, longest unchecked first. A claimed one is left to its payer until it expires. */
-  async unresolvedPayments(limit: number, now = Date.now()): Promise<PaymentRow[]> {
+  /**
+   * Open payments that no request is working on, longest unchecked first. A claimed one is left to its payer until it
+   * has expired at `finalizedTime`, the time of the latest finalized block. One look then decides it for good.
+   */
+  async unresolvedPayments(limit: number, finalizedTime: bigint, now = Date.now()): Promise<PaymentRow[]> {
     const { payments } = this.t;
-    const expired = and(eq(payments.status, "claimed"), lt(payments.validBefore, Math.floor(now / 1000)));
+    const expired = and(eq(payments.status, "claimed"), lte(payments.validBefore, Number(finalizedTime)));
     return this.db.select().from(payments)
       .where(and(or(inArray(payments.status, ["prepared", "settling"]), expired), lt(payments.leaseUntil, now)))
       .orderBy(asc(payments.updatedAt)).limit(limit);

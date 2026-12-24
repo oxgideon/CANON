@@ -46,6 +46,8 @@ const PAYMENT_TIMEOUT_SECONDS = 120;
 /** Longer authorizations are refused, so that the fate of every payment is known within this time. */
 const MAX_VALIDITY_SECONDS = 900;
 const LOG_WINDOW = 9_000n;
+/** How many payments one payer can have open without holding enough USDG for all of them. */
+const MAX_UNCOVERED = 10;
 
 const hash32 = /^0x[0-9a-f]{64}$/;
 const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
@@ -204,7 +206,11 @@ export class PaymentGate {
       if (!requirements || !isAddressEqual(authorization.to, this.#payTo) || authorization.value !== input.units) throw await refuse("The payment does not match the current terms");
       if (!(await this.#genuine(signature as Hex, authorization))) throw await refuse("The payment signature is not valid");
       if (authorization.validBefore > BigInt(Math.floor(Date.now() / 1000) + MAX_VALIDITY_SECONDS)) throw await refuse(`The authorization must expire within ${MAX_VALIDITY_SECONDS} seconds`);
-      const head = await rpc(this.chain.client.getBlockNumber({ cacheTime: 0 }));
+      // A payment is kept until the chain has decided it, so one that cannot be taken now is not accepted at all. No
+      // facilitator has seen it yet. One that was taken already has to be looked into, whatever is left in the wallet.
+      const [head, balance, spent] = await Promise.all([rpc(this.chain.client.getBlockNumber({ cacheTime: 0 })), this.#balance(payer), this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })]);
+      if (!spent && authorization.validBefore <= BigInt(Math.floor(Date.now() / 1000))) throw await refuse("The authorization has expired");
+      if (!spent && balance < authorization.value) throw await refuse("The payer does not hold enough USDG");
       const created = await this.store.claimPayment(
         {
           payer, authorizationNonce: nonce, authorizationKey, signatureHash, requestHash: input.requestHash, retrievalHash,
@@ -215,6 +221,13 @@ export class PaymentGate {
         },
         lease,
       );
+      if (created && !spent) {
+        const open = await this.store.openPayments(created);
+        if (open.count > MAX_UNCOVERED && open.units > balance) {
+          await this.store.withdrawClaim(created.id, lease);
+          throw await refuse("Too many payments by this payer are still open for the USDG it holds");
+        }
+      }
       if (created) return this.#verified(this.#hold(created, payload, lease), input, false);
       row = await this.store.findPayment({ authorizationKey });
       if (!row) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly");
@@ -280,7 +293,11 @@ export class PaymentGate {
     throw await this.#demand(input, `Payment verification failed: ${reason}`);
   }
 
-  #isSpent(row: PaymentRow): Promise<boolean> {
+  #balance(payer: Address): Promise<bigint> {
+    return rpc(this.chain.client.readContract({ address: this.config.chain.usdg, abi: usdgAbi, functionName: "balanceOf", args: [payer] }));
+  }
+
+  #isSpent(row: Pick<PaymentRow, "asset" | "payer" | "authorizationNonce">): Promise<boolean> {
     return rpc(this.chain.client.readContract({ address: row.asset as Address, abi: usdgAbi, functionName: "authorizationState", args: [row.payer as Address, row.authorizationNonce as Hex] }));
   }
 
@@ -437,7 +454,7 @@ export class PaymentGate {
   async reconcile(): Promise<void> {
     const started = Date.now();
     const finalized = await this.#finalized();
-    await this.#each(async () => (await this.store.unresolvedPayments(RECONCILE_BATCH)).filter((row) => row.updatedAt <= started), (row) => this.#resolve(row.id, finalized));
+    await this.#each(async () => (await this.store.unresolvedPayments(RECONCILE_BATCH, finalized.timestamp)).filter((row) => row.updatedAt <= started), (row) => this.#resolve(row.id, finalized));
     await this.#each(() => this.store.unfinalPayments(finalized.number, started, RECONCILE_BATCH), (row) => this.#finalize(row, finalized));
   }
 

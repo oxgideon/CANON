@@ -30,10 +30,10 @@ export const termsOf = async (api: Base, path = WALLET, init?: RequestInit) =>
   decodePaymentRequiredHeader((await fetch(api.url + path, init)).headers.get("payment-required") as string);
 
 /** Signs a payment for a request without sending it. `seconds` shortens its validity. */
-export async function authorize(api: Base, path = WALLET, init?: RequestInit, seconds?: number): Promise<Payment> {
+export async function authorize(api: Base, path = WALLET, init?: RequestInit, seconds?: number, payer = accounts.payer): Promise<Payment> {
   const terms = await termsOf(api, path, init);
   const signing = seconds ? { ...terms, accepts: terms.accepts.map((a) => ({ ...a, maxTimeoutSeconds: seconds })) } : terms;
-  const payload = await new x402Client().register("eip155:4663", new ExactEvmScheme(accounts.payer)).createPaymentPayload(signing);
+  const payload = await new x402Client().register("eip155:4663", new ExactEvmScheme(payer)).createPaymentPayload(signing);
   return present({ ...payload, accepted: terms.accepts[0] });
 }
 

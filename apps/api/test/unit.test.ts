@@ -163,12 +163,30 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
   it("leaves a claimed payment to its payer until it expires, and keeps a paid one that was never served as a refund", async () => {
     const store = await open();
     const { id } = await claimed(store);
-    const due = async (now: number) => (await store.unresolvedPayments(10, now)).map((p) => p.id);
-    expect(await due(Date.now() + LEASE_MS + 1000)).toEqual([]);
-    expect(await due(2_000_000_001_000)).toEqual([id]);
+    // It is due once a finalized block is past its expiry, whatever our own clock says.
+    const due = async (finalizedTime: bigint) => (await store.unresolvedPayments(10, finalizedTime, 3_000_000_000_000)).map((p) => p.id);
+    expect(await due(1_999_999_999n)).toEqual([]);
+    expect(await due(2_000_000_000n)).toEqual([id]);
     expect(await store.refundUnserved(id, transfer())).toMatchObject({ status: "refund_due", transactionHash: "0x1", finalizedAt: expect.any(Number) });
     const { id: unspent } = await claimed(store, "2");
     expect(await store.voidPayment(unspent, "expired", "claimed")).toBeNull();
+    await store.close();
+  });
+  it("counts what a payer still has open, and withdraws only an untouched claim", async () => {
+    const store = await open();
+    const [a, b, other] = [await claimed(store, "1"), await claimed(store, "2"), (await store.claimPayment({ ...payment("3"), payer: "0xq" }, "L"))!];
+    await store.claimPayment({ ...payment("4"), validBefore: 1 }, "L"); // Expired, so it can no longer be charged.
+    const [first, last] = [a, b].sort((x, y) => x.createdAt - y.createdAt || (x.id < y.id ? -1 : 1)) as [typeof a, typeof b];
+    expect(await store.openPayments(first)).toEqual({ count: 1, units: 5000n });
+    expect(await store.openPayments(last)).toEqual({ count: 2, units: 10_000n });
+    expect(await store.openPayments(other)).toEqual({ count: 1, units: 5000n });
+    await store.withdrawClaim(a.id, "someone else");
+    expect(await store.findPayment({ id: a.id })).not.toBeNull();
+    await store.withdrawClaim(a.id, "L");
+    expect(await store.findPayment({ id: a.id })).toBeNull();
+    await store.preparePayment(b.id, content("2"));
+    await store.withdrawClaim(b.id, "L");
+    expect(await store.findPayment({ id: b.id })).toMatchObject({ status: "prepared" });
     await store.close();
   });
   it("checks each payment once its block is finalized, and undoes one that is gone", async () => {

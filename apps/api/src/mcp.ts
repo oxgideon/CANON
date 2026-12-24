@@ -5,7 +5,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { publicError } from "./errors.js";
 import { PaymentRequiredError } from "./payments.js";
-import { type CanonService, ENDPOINTS, verifyInput } from "./service.js";
+import { type CanonService, type DataRequest, ENDPOINTS, verifyInput } from "./service.js";
 
 // Keys defined by the x402 MCP transport specification.
 const PAYMENT_META = "x402/payment";
@@ -20,6 +20,13 @@ export function mcpPayment(body: unknown): { payment?: unknown; retrievalNonce: 
   const meta = (body as { params?: { _meta?: Record<string, unknown> } } | null)?.params?._meta;
   const secret = meta?.[RETRIEVAL_META];
   return { payment: meta?.[PAYMENT_META], retrievalNonce: typeof secret === "string" ? secret : undefined };
+}
+
+/** The call of a data tool in a request body, before it is checked in full. Null for anything else. */
+export function mcpDataRequest(body: unknown): DataRequest | null {
+  const { method, params } = (body ?? {}) as { method?: unknown; params?: { name?: unknown; arguments?: unknown } };
+  const endpoint = method === "tools/call" && ENDPOINTS.find((e) => e.tool === params?.name);
+  return endpoint ? { endpoint, input: params?.arguments ?? {}, ...mcpPayment(body) } : null;
 }
 
 export function buildMcpServer(service: CanonService, { access, caller, onlyRecorded }: Pick<FastifyRequest, "access" | "caller" | "onlyRecorded">): McpServer {

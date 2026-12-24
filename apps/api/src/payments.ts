@@ -58,6 +58,12 @@ const MAX_UNCOVERED = 10;
 
 const hash32 = /^0x[0-9a-f]{64}$/;
 const same = (a: string, b: string) => a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
+const isOpen = ({ status }: PaymentRow) => ["claimed", "prepared", "settling", "settled"].includes(status);
+const hashSignature = (signature: string) => keccak256(stringToHex(signature.toLowerCase()));
+/** One hash over all three, so a match proves them together and a mismatch does not say which part was wrong. */
+const hashRetrieval = (authorizationKey: string, requestHash: Hex, secret: string) => keccak256(stringToHex(`CANON retrieval\n${authorizationKey}\n${requestHash}\n${secret}`));
+/** Whether whoever sent this secret made the payment, and for this very request. */
+export const isPayer = (row: PaymentRow, requestHash: Hex, secret: string) => same(row.retrievalHash, hashRetrieval(row.authorizationKey, requestHash, secret));
 const uint = z.string().regex(/^\d{1,78}$/).transform(BigInt);
 
 const authorizationSchema = z.object({
@@ -200,10 +206,18 @@ export class PaymentGate {
 
   #key = (payer: string, nonce: string) => `${this.network}:${this.config.chain.usdg}:${payer}:${nonce}`.toLowerCase();
 
-  /** Identifies the authorization in an x402 payment. Null if there is none. */
-  keyOf(payment: unknown): string | null {
+  /** Identifies the authorization in an x402 payment, and its signature. Null if there is none. */
+  #identify(payment: unknown): { key: string; signatureHash: Hex } | null {
     const parsed = authorizationSchema.safeParse((payment as PaymentPayload | undefined)?.payload);
-    return parsed.success ? this.#key(parsed.data.authorization.from, parsed.data.authorization.nonce) : null;
+    return parsed.success ? { key: this.#key(parsed.data.authorization.from, parsed.data.authorization.nonce), signatureHash: hashSignature(parsed.data.signature) } : null;
+  }
+
+  /** The payment on record that this request holds, if there is still something to do or to collect. Proves nothing yet. */
+  async collectable(payment: unknown): Promise<PaymentRow | null> {
+    const id = this.#identify(payment);
+    const row = id && (await this.store.findPayment({ authorizationKey: id.key }));
+    if (!row || !same(row.signatureHash, id.signatureHash)) return null;
+    return isOpen(row) || (row.status === "signed" && (row.retainUntil ?? 0) >= Date.now()) ? row : null;
   }
 
   /**
@@ -215,7 +229,7 @@ export class PaymentGate {
       if (input.units === 0n) return null;
       throw await this.#demand(input, `This call costs ${amountFromUnits(input.units, 6).decimal} USDG. The payment nonce must be made from a secret retrieval nonce of your own, which you send with the payment. createCanonPayment in @canon/core does this; see ${this.config.publicUrl}/llms.txt`);
     }
-    if (!this.enforced && !(await this.store.findPayment({ authorizationKey: this.keyOf(input.payment) ?? "" }))) return null;
+    if (!this.enforced && !input.onlyRecorded && !(await this.store.findPayment({ authorizationKey: this.#identify(input.payment)?.key ?? "" }))) return null;
     const payload = input.payment as PaymentPayload;
     const parsed = authorizationSchema.safeParse(payload?.payload);
     if (payload?.x402Version !== 2 || !parsed.success) throw await this.#demand(input, "Expected an x402 v2 exact payment with an EIP-3009 authorization");
@@ -226,9 +240,8 @@ export class PaymentGate {
       throw new CanonError("INVALID_REQUEST", "A paid request needs your own random retrieval nonce (0x and 64 lowercase hex digits, different from the payment nonce). It was not charged");
 
     const authorizationKey = this.#key(payer, nonce);
-    const signatureHash = keccak256(stringToHex(signature.toLowerCase()));
-    // One hash over all three, so a match proves them together and a mismatch does not say which part was wrong.
-    const retrievalHash = keccak256(stringToHex(`CANON retrieval\n${authorizationKey}\n${input.requestHash}\n${retrievalNonce}`));
+    const signatureHash = hashSignature(signature);
+    const retrievalHash = hashRetrieval(authorizationKey, input.requestHash, retrievalNonce);
     const lease = randomUUID();
 
     let row = await this.store.findPayment({ authorizationKey });
@@ -284,7 +297,7 @@ export class PaymentGate {
     // The payer, nonce and signature are public once settled. Only the retrieval nonce proves who is asking.
     const matches = [same(row.signatureHash, signatureHash), same(row.retrievalHash, retrievalHash)];
     if (matches.includes(false)) throw new CanonError("PAYMENT_MISMATCH", "This payment was made for a different request or with a different retrieval nonce");
-    if (!["claimed", "prepared", "settling", "settled"].includes(row.status)) return { row, payload, lease, standing: null, release: async () => {} };
+    if (!isOpen(row)) return { row, payload, lease, standing: null, release: async () => {} };
     const held = await this.store.lease(row.id, lease);
     if (!held) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly with the same payment");
     const session = this.#hold(held, payload, lease);

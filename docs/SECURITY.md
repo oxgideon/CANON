@@ -42,6 +42,14 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | M12. Turning payments off strands responses that were paid for | Fixed. Payments on record are always recognised and finished, and nothing new is charged |
 | M13. Payments that arrive together fail at first with self-hosted settlement | Fixed. Each settlement is saved with its own nonce before it is sent, sent again after a crash, and replaced at a higher fee if it gets stuck. A payment that is cancelled on its way counts as failed |
 
+## Phase 2.1: problems found in the review of phase 2
+
+These are named as in that review, so its H1 is not the H1 of phase 1.
+
+| Finding | Status |
+| --- | --- |
+| H1. A made-up payment header opened the way past the rate limits on every metered route and tool | Fixed. Over the limit, a request is let through only if its payment is on record with the same signature, its secret is the payer's, and it asks for exactly what was paid for. Routes and tools that nobody pays for have no exception at all |
+
 ## Phase 3: integrity and operations
 
 | Finding | Status |
@@ -128,4 +136,6 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 
 **Limits (M2, M4)**
 - Customers of a host that splits a /64 between them share one limit, until you add its range to `SHARED_IPV6_RANGES`. A payer can still collect a response already paid for.
+- Each payment gives its payer 10 more requests a minute, for that one response, until it is delivered and has expired. Somebody with many open payments gets as many for each. All payers at one address together get 60 a minute, so a neighbour who copies settled payments from the chain can use those up.
+- Looking up whether a payment is on record costs one database query. A /48, or an address outside IPv6, gets as many of these a minute as the highest tier gets requests.
 - An attacker with many networks can still use many limits.

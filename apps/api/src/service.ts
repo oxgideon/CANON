@@ -14,7 +14,7 @@ import { Checkpoints } from "./checkpoints.js";
 import type { Config } from "./config.js";
 import { registryAbi, stakingAbi, vaultAbi } from "./contracts.js";
 import type { CallRow, NewCall, PaymentRow, Receipt, Store } from "./db/store.js";
-import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, registration } from "./payments.js";
+import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, isPayer, registration } from "./payments.js";
 import { PriorityScheduler } from "./scheduler.js";
 import { type Decider, PrimaryDecider, type Standing, Witness } from "./witness.js";
 
@@ -77,6 +77,16 @@ export interface CallContext {
   retrievalNonce?: string;
 }
 
+/** A request for data as it arrived, over REST or MCP, before anything in it is checked. */
+export interface DataRequest {
+  endpoint: Endpoint;
+  input: unknown;
+  /** Undefined if there is none, and null if it cannot be read. */
+  payment?: unknown;
+  nonce?: string | undefined;
+  retrievalNonce?: string | undefined;
+}
+
 export interface CallResult {
   envelope: CanonicalEnvelope;
   receiptId: string;
@@ -117,13 +127,14 @@ export class CanonService {
     });
   }
 
-  /**
-   * Under what a payment's own rate limit is counted. The secret is part of it, so a stranger who has seen a payment
-   * cannot use up the payer's retries. Null if the request holds no payment.
-   */
-  retryKey({ payment, retrievalNonce }: { payment?: unknown; retrievalNonce: string | undefined }): string | null {
-    const key = this.payments.keyOf(payment);
-    return key && retrievalNonce ? keccak256(stringToHex(`${key}\n${retrievalNonce}`)) : null;
+  /** Whether this is the payer of `row`, asking again for exactly what it paid for. The secret alone proves that. */
+  proves(row: PaymentRow, { endpoint, input, nonce, retrievalNonce }: DataRequest): boolean {
+    try {
+      return retrievalNonce !== undefined && isPayer(row, this.#requestHash(endpoint, input, nonce), retrievalNonce);
+    } catch (error) {
+      if (error instanceof CanonError || error instanceof z.ZodError) return false;
+      throw error;
+    }
   }
 
   async close(): Promise<void> {

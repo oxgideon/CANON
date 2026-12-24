@@ -10,12 +10,12 @@ import { z } from "zod";
 import type { Access } from "./access.js";
 import { type Caller, callerOf } from "./callers.js";
 import type { Config } from "./config.js";
-import type { Store } from "./db/store.js";
+import type { PaymentRow, Store } from "./db/store.js";
 import { llmsTxt, openApi } from "./docs.js";
 import { publicError } from "./errors.js";
-import { handleMcp, mcpPayment } from "./mcp.js";
+import { handleMcp, mcpDataRequest } from "./mcp.js";
 import { PaymentRequiredError } from "./payments.js";
-import { CanonService, ENDPOINTS } from "./service.js";
+import { CanonService, type DataRequest, ENDPOINTS } from "./service.js";
 
 declare module "fastify" {
   interface FastifyRequest {
@@ -23,12 +23,16 @@ declare module "fastify" {
     caller: Caller;
     /** Over the shared limit, but may still collect a payment that is on record. */
     onlyRecorded: boolean;
+    /** The payment on record that this request holds. Set only over the limit. */
+    collecting: PaymentRow | null;
   }
 }
 
 const MAINTENANCE_INTERVAL_MS = 30_000;
 /** Requests a minute for a payment on record, after the limit that a payer shares with neighbours is used up. */
 const PAID_RETRIES = 10;
+/** Requests a minute that one caller, over its limit, may make with a payment on record before the proof is checked. */
+const PROOFS_PER_CALLER = 60;
 /** Counters kept per limit. With few, a caller could flush out everyone's counters by changing address. */
 const PER_MINUTE = { timeWindow: 60_000, cache: 200_000 };
 
@@ -44,16 +48,19 @@ const header = (request: FastifyRequest, name: string) => {
   return typeof value === "string" ? value : undefined;
 };
 
-/** The payment and secret in a request, over REST or MCP. `payment` is null if it cannot be read. */
-function paymentOf(request: FastifyRequest): { payment?: unknown; retrievalNonce: string | undefined } {
-  if (request.url.split("?")[0] === "/mcp") return mcpPayment(request.body);
-  const retrievalNonce = header(request, "x-canon-retrieval-nonce");
+/** What a request for data asks for, over REST or MCP. Null on every other route and tool, which nobody pays for. */
+function dataRequest(request: FastifyRequest): DataRequest | null {
+  const { url } = request.routeOptions;
+  if (url === "/mcp") return mcpDataRequest(request.body);
+  const endpoint = ENDPOINTS.find((e) => e.path === url);
+  if (!endpoint) return null;
+  const about = { endpoint, input: endpoint.method === "GET" ? request.query : request.body, nonce: header(request, "x-canon-nonce"), retrievalNonce: header(request, "x-canon-retrieval-nonce") };
   const text = header(request, "payment-signature");
-  if (text === undefined) return { retrievalNonce };
+  if (text === undefined) return about;
   try {
-    return { payment: decodePaymentSignatureHeader(text), retrievalNonce };
+    return { ...about, payment: decodePaymentSignatureHeader(text) };
   } catch {
-    return { payment: null, retrievalNonce };
+    return { ...about, payment: null };
   }
 }
 
@@ -103,6 +110,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
   app.decorateRequest("access");
   app.decorateRequest("caller");
   app.decorateRequest("onlyRecorded", false);
+  app.decorateRequest("collecting", null);
   app.addHook("onRequest", async (request) => void (request.caller = callerOf(request.ip, env.SHARED_IPV6_RANGES)));
   await app.register(rateLimit, { max: env.TIER_RATE_LIMITS[3], hook: "onRequest", ...PER_MINUTE, keyGenerator: (request) => request.caller.unit });
   const tierLimit = app.createRateLimit({
@@ -113,7 +121,24 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
   // One customer can hold a whole /48, which is 65,536 /64s. Together they get what the highest tier gets, which is
   // room for 100 ordinary homes in one /48, and no more than a caller could have by staking.
   const siteLimit = app.createRateLimit({ ...PER_MINUTE, max: env.TIER_RATE_LIMITS[3], keyGenerator: (request: FastifyRequest) => request.caller.site as string });
-  const retryLimit = app.createRateLimit({ ...PER_MINUTE, max: PAID_RETRIES, keyGenerator: (request: FastifyRequest) => service.retryKey(paymentOf(request)) as string });
+  const lookupLimit = app.createRateLimit({ ...PER_MINUTE, max: env.TIER_RATE_LIMITS[3], keyGenerator: (request: FastifyRequest) => request.caller.site ?? request.caller.unit });
+  const proofLimit = app.createRateLimit({ ...PER_MINUTE, max: PROOFS_PER_CALLER, keyGenerator: (request: FastifyRequest) => request.caller.unit });
+  const retryLimit = app.createRateLimit({ ...PER_MINUTE, max: PAID_RETRIES, keyGenerator: (request: FastifyRequest) => (request.collecting as PaymentRow).id });
+  /**
+   * Whether a request over the limit comes from someone who paid for exactly what it asks for. Anyone can make up a
+   * payment header, so the payment must be on record with this signature, and the secret must be the payer's. Cheapest
+   * check first. A made-up payment fails the first one, so it does not use up what a payer at the same address needs.
+   */
+  const isCollecting = async (request: FastifyRequest): Promise<boolean> => {
+    const passes = async (limit: typeof retryLimit) => {
+      const result = await limit(request);
+      return result.isAllowed || !result.isExceeded;
+    };
+    const data = dataRequest(request);
+    if (!data?.payment || !data.retrievalNonce || !(await passes(lookupLimit))) return false;
+    request.collecting = await service.payments.collectable(data.payment);
+    return request.collecting !== null && (await passes(proofLimit)) && service.proves(request.collecting, data) && (await passes(retryLimit));
+  };
   // Second limit: by staking tier, on everything that does real work.
   const metered = {
     preHandler: async (request: FastifyRequest) => {
@@ -128,10 +153,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
       }
       if (result.isAllowed || !result.isExceeded) return;
       // Neighbours must not be able to keep a payer from a response that is already paid for.
-      if (service.retryKey(paymentOf(request))) {
-        const retry = await retryLimit(request);
-        if (retry.isAllowed || !retry.isExceeded) return void (request.onlyRecorded = true);
-      }
+      if (await isCollecting(request)) return void (request.onlyRecorded = true);
       throw new CanonError("RATE_LIMITED", `Limit of ${result.max} requests per minute reached; retry in ${result.ttlInSeconds}s.${scope}${scope && ". A staked wallet has its own limit"}`);
     },
   };
@@ -151,11 +173,10 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     app.route({
       method: endpoint.method, url: endpoint.path, ...metered,
       handler: async (request, reply) => {
-        const { payment, retrievalNonce } = paymentOf(request);
+        const { input, payment, nonce, retrievalNonce } = dataRequest(request) as DataRequest;
         if (payment === null) throw new CanonError("INVALID_REQUEST", "PAYMENT-SIGNATURE is not a valid x402 payment payload");
-        const input = endpoint.method === "GET" ? request.query : request.body;
         const { envelope, receiptId, settlement } = await service.call(endpoint, input, {
-          access: request.access, caller: request.caller.unit, onlyRecorded: request.onlyRecorded, transport: "rest", payment, nonce: header(request, "x-canon-nonce"), retrievalNonce,
+          access: request.access, caller: request.caller.unit, onlyRecorded: request.onlyRecorded, transport: "rest", payment, nonce, retrievalNonce,
         });
         if (settlement) reply.header("PAYMENT-RESPONSE", encodePaymentResponseHeader(settlement));
         return reply.header("X-Canon-Receipt", receiptId).header("Cache-Control", "no-store").send(envelope);

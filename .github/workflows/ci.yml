@@ -32,10 +32,12 @@ jobs:
       - run: pnpm typecheck
       - name: forge test
         run: pnpm test:contracts
-      - name: Core and API tests, on Postgres
+      - name: Core and API tests, on Postgres, and the witness tests
+        # These need the Postgres server programs, which the runner has in /usr/lib/postgresql, and fail without them.
         run: pnpm --filter "!@canon/contracts" -r --if-present test
       - name: API tests on SQLite
-        run: env -u CI -u TEST_POSTGRES_URL pnpm --filter @canon/api test
+        # The witness tests always start Postgres servers of their own, so the step above has run them.
+        run: env -u CI -u TEST_POSTGRES_URL pnpm --filter @canon/api test --exclude 'test/witness/**'
       - run: pnpm build
       - name: Migrations match the schema
         run: pnpm --filter @canon/api db:generate && git diff --exit-code -- apps/api/migrations && test -z "$(git status --porcelain apps/api/migrations)"

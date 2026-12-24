@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { Client, TransactionMode } from "@libsql/client";
 import { type SQL, and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
+import type { Pool, PoolClient } from "pg";
 import * as pgSchema from "./schema.pg.js";
 import * as sqliteSchema from "./schema.sqlite.js";
 
@@ -71,10 +72,32 @@ function queued(client: Client): Client {
   });
 }
 
+/**
+ * Runs `work` in a Postgres transaction, and returns only once the database has confirmed the commit. Drizzle's own
+ * version loses the connection if BEGIN fails, and gives back one whose query timed out with its transaction still open,
+ * so that later writes would join it and vanish with it. Here a connection is used again only after a clean commit.
+ */
+async function pgTransaction<T>(pool: Pool, work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect();
+  let committed = false;
+  try {
+    await client.query("BEGIN");
+    const result = await work(client);
+    // Postgres answers COMMIT with ROLLBACK if any statement failed, even one whose error was caught.
+    const { command } = await client.query("COMMIT");
+    if (command !== "COMMIT") throw new Error("the transaction was rolled back");
+    committed = true;
+    return result;
+  } finally {
+    // Closing the connection is also what rolls the transaction back.
+    client.release(!committed);
+  }
+}
+
 export interface StoreOptions {
   /** Told about connections that the database or the network dropped. They are replaced when next needed. */
   onConnectionLost?: (error: Error) => void;
-  /** After this long without an answer, a query fails and its connection is given up. */
+  /** The database stops a query after this long. If it does not say so soon after, the connection is closed. */
   timeoutMs?: number;
 }
 
@@ -89,13 +112,17 @@ export async function openStore(url: string, { onConnectionLost = () => {}, time
     await migrator.connect();
     await migrate(drizzle(migrator), { migrationsFolder: folder("pg") }).finally(() => migrator.end());
     const pool = new pg.Pool({
-      connectionString: url, max: 10, keepAlive: true, connectionTimeoutMillis: timeoutMs, query_timeout: timeoutMs, idle_in_transaction_session_timeout: timeoutMs,
+      connectionString: url, max: 10, keepAlive: true, connectionTimeoutMillis: timeoutMs, idle_in_transaction_session_timeout: timeoutMs,
+      // The server gives up first, so that a slow query normally ends with a definite failure and not with a guess.
+      statement_timeout: timeoutMs, query_timeout: timeoutMs * 1.2,
     });
     // Node ends the process on an "error" event that nobody handles. An idle connection reports to the pool, and one
     // that is in use, for example between the queries of a transaction, only to itself.
     pool.on("error", onConnectionLost);
     pool.on("connect", (client) => client.on("error", () => {}));
-    const db = drizzle(pool, { schema: pgSchema });
+    const db = Object.assign(drizzle(pool, { schema: pgSchema }), {
+      transaction: <T>(work: (tx: Tx) => Promise<T>) => pgTransaction(pool, (client) => work(drizzle(client, { schema: pgSchema }) as unknown as Tx)),
+    });
     return new Store(db as unknown as Database, pgSchema as unknown as Schema, () => pool.end());
   }
   const { createClient } = await import("@libsql/client");

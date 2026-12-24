@@ -18,6 +18,8 @@ type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 export type PaymentRow = Schema["payments"]["$inferSelect"];
 export type CallRow = Schema["calls"]["$inferSelect"];
+export type WitnessEntry = Omit<Schema["witnessLog"]["$inferSelect"], "id" | "generation">;
+export type CandidateRow = Schema["candidates"]["$inferSelect"];
 export type GasRow = Schema["gasTransactions"]["$inferSelect"];
 export type CheckpointRow = Schema["checkpoints"]["$inferSelect"];
 export interface Receipt {
@@ -159,6 +161,8 @@ export interface Transfer {
 
 /** A live request renews its lease well within this time, so a longer silence means that it crashed. */
 export const LEASE_MS = 15_000;
+/** Neither delivered nor written off. */
+const OPEN: PaymentRow["status"][] = ["claimed", "prepared", "settling", "settled"];
 /** How long a paid response that nobody has collected is kept. After that a refund is due. */
 export const UNSIGNED_RETENTION_MS = 30 * 86_400_000;
 
@@ -264,16 +268,21 @@ export class Store {
     return row;
   }
 
-  /** Fixes the exact response. The first one saved wins, and nothing can replace it. False if the client's nonce was used before. */
-  async preparePayment(id: string, content: { payload: string; payloadHash: string; responseNonce: string; clientNonce: boolean }): Promise<PaymentRow | false> {
+  /**
+   * Saves what is going to be signed. Before settlement the first one saved stays. After it, a newer reading may take the
+   * place of one that has grown too old. False if the client's nonce was used before.
+   */
+  async preparePayment(id: string, content: { payload: string; payloadHash: string; responseNonce: string; readAt: number; clientNonce: boolean }): Promise<PaymentRow | false> {
     const { clientNonce, ...change } = content;
+    const { payments, nonces } = this.t;
     const outcome = await this.db.transaction(async (tx) => {
-      const row = await this.#move(tx, id, ["claimed"], { ...change, status: "prepared" });
-      if (!row || !clientNonce) return row;
-      const claimed = await tx.insert(this.t.nonces).values({ nonce: change.responseNonce, createdAt: Date.now() }).onConflictDoNothing().returning();
+      const [before] = await tx.select({ responseNonce: payments.responseNonce }).from(payments).where(eq(payments.id, id));
+      const row = (await this.#move(tx, id, ["claimed"], { ...change, status: "prepared" })) ?? (await this.#move(tx, id, ["settled"], change));
+      if (!row || !clientNonce || before?.responseNonce === change.responseNonce) return row;
+      const claimed = await tx.insert(nonces).values({ nonce: change.responseNonce, createdAt: Date.now() }).onConflictDoNothing().returning();
       if (claimed.length) return row;
       // Undo by hand: rolling back would mean throwing.
-      await tx.update(this.t.payments).set({ status: "claimed", payload: null, payloadHash: null, responseNonce: null }).where(eq(this.t.payments.id, id));
+      await tx.update(payments).set({ status: row.status === "prepared" ? "claimed" : "settled", payload: null, payloadHash: null, responseNonce: null, readAt: null }).where(eq(payments.id, id));
       return false;
     });
     return outcome === false ? false : this.#current(id, outcome);
@@ -286,15 +295,8 @@ export class Store {
 
   /** Records a confirmed transfer. The unique index refuses a transfer that another payment already claimed. */
   async markSettled(id: string, transfer: Transfer): Promise<PaymentRow> {
-    const { payments } = this.t;
     const settled = { ...transfer, status: "settled" as const, failureReason: null, retainUntil: Date.now() + UNSIGNED_RETENTION_MS };
-    const moved = await this.#move(this.db, id, ["prepared", "settling"], settled);
-    // Only a payment from before responses were saved has nothing to sign.
-    if (moved && moved.payload === null) {
-      const [row] = await this.db.update(payments).set({ status: "refund_due", failureReason: "paid, but no response was saved" }).where(eq(payments.id, id)).returning();
-      return this.#current(id, row ?? null);
-    }
-    return this.#current(id, moved);
+    return this.#current(id, await this.#move(this.db, id, ["claimed", "prepared", "settling"], settled));
   }
 
   /**
@@ -317,9 +319,24 @@ export class Store {
     return this.findPayment({ id });
   }
 
-  /** The payment was taken although no response was ever prepared. The payer had until it expired to ask again. */
-  async refundUnserved(id: string, transfer: Transfer): Promise<PaymentRow | null> {
-    return this.#move(this.db, id, ["claimed"], { ...transfer, status: "refund_due", finalizedAt: Date.now(), failureReason: "paid, but no response could be produced" });
+  /** The decision was for a response, and a finalized block shows that the payment was undone. */
+  async reversePayment(id: string, failureReason: string): Promise<PaymentRow | null> {
+    await this.#move(this.db, id, OPEN, { status: "reversed", failureReason, payload: null, envelope: null, finalizedAt: Date.now() });
+    return this.findPayment({ id });
+  }
+
+  /** The decision was for a response whose text is gone. Nothing can be delivered, and nothing else may be. */
+  async recordLost(id: string): Promise<PaymentRow> {
+    return this.#current(id, await this.#move(this.db, id, OPEN, { status: "signed", failureReason: "the signed response was lost", payload: null, retainUntil: 0, finalizedAt: Date.now() }));
+  }
+
+  async saveCandidate(candidate: Omit<CandidateRow, "createdAt">): Promise<void> {
+    await this.db.insert(this.t.candidates).values({ ...candidate, createdAt: Date.now() }).onConflictDoNothing();
+  }
+
+  async findCandidate(hash: string): Promise<CandidateRow | null> {
+    const { candidates } = this.t;
+    return (await this.db.select().from(candidates).where(eq(candidates.hash, hash)))[0] ?? null;
   }
 
   /** A reorganization undid a payment that was not signed yet, so it has to settle again. */
@@ -333,9 +350,9 @@ export class Store {
    */
   async finalizePayment(id: string, transfer: Transfer): Promise<void> {
     const { payments } = this.t;
-    const misnamed = sql`${payments.status} = 'signed' and ${payments.transactionHash} <> ${transfer.transactionHash}`;
+    const named = sql`coalesce(${payments.signedTransactionHash}, ${payments.transactionHash})`;
     await this.db.update(payments)
-      .set({ ...transfer, signedTransactionHash: sql`case when ${misnamed} then ${payments.transactionHash} else ${payments.signedTransactionHash} end`, finalizedAt: Date.now(), updatedAt: Date.now() })
+      .set({ ...transfer, signedTransactionHash: sql`case when ${payments.status} = 'signed' and ${named} <> ${transfer.transactionHash} then ${named} else null end`, finalizedAt: Date.now(), updatedAt: Date.now() })
       .where(and(eq(payments.id, id), inArray(payments.status, ["settled", "signed"])));
   }
 
@@ -344,16 +361,20 @@ export class Store {
   }
 
   /**
-   * Saves the signed response and its receipt together. If another request signed first, its response stands. If the
-   * payment is no longer in the transaction that the response names, nothing is saved and the row is still settled.
+   * Saves the signed response that was decided on, and its receipt, together. If the payment was moved to another
+   * transaction since it was signed, or is being looked for again, the response stands and the next check corrects the rest.
    */
   async recordSigned(id: string, envelope: string, call: NewCall, transactionHash: string): Promise<PaymentRow> {
     const { payments } = this.t;
     const moved = await this.db.transaction(async (tx) => {
-      const [row] = await tx.update(payments).set({ status: "signed", envelope, payload: null, retainUntil: call.expiresAt, updatedAt: Date.now() })
-        .where(and(eq(payments.id, id), eq(payments.status, "settled"), eq(payments.transactionHash, transactionHash))).returning();
+      const row = await this.#move(tx, id, OPEN, {
+        status: "signed", envelope, payload: null, retainUntil: call.expiresAt, failureReason: null,
+        transactionHash: sql`coalesce(${payments.transactionHash}, ${transactionHash})` as never,
+        signedTransactionHash: sql`case when ${payments.transactionHash} <> ${transactionHash} then ${transactionHash} else null end` as never,
+        blockNumber: sql`coalesce(${payments.blockNumber}, ${payments.claimedAtBlock})` as never,
+      });
       if (row) await tx.insert(this.t.calls).values({ ...call, id: randomUUID(), createdAt: Date.now(), paymentId: id });
-      return row ?? null;
+      return row;
     });
     return this.#current(id, moved);
   }
@@ -391,15 +412,19 @@ export class Store {
       .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
-  /** Applies the retention policy. Returns the payments for which a refund has just become due. */
-  async purge(now = Date.now()): Promise<PaymentRow[]> {
-    const { payments } = this.t;
+  /** Applies the retention policy. A signed response is of no use once it has expired. */
+  async purge(now = Date.now()): Promise<void> {
+    const { payments, candidates } = this.t;
     await this.db.update(payments).set({ envelope: null }).where(and(eq(payments.status, "signed"), sql`${payments.envelope} is not null`, lt(payments.retainUntil, now)));
-    return this.db
-      .update(payments)
-      .set({ status: "refund_due", payload: null, failureReason: "not collected within the retention period", updatedAt: now })
+    await this.db.delete(candidates).where(lt(candidates.expiresAt, now));
+  }
+
+  /** Payments that nobody collected in time, or that the operator gave up. Once decided, each is refunded. */
+  async overduePayments(limit: number, now = Date.now()): Promise<PaymentRow[]> {
+    const { payments } = this.t;
+    return this.db.select().from(payments)
       .where(and(eq(payments.status, "settled"), isNotNull(payments.finalizedAt), lt(payments.leaseUntil, now), lt(payments.retainUntil, now)))
-      .returning();
+      .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
   /** Paid but unsigned payments, for the operator. */
@@ -408,12 +433,18 @@ export class Store {
     return this.db.select().from(payments).where(inArray(payments.status, ["settled", "refund_due", "refunded"])).orderBy(asc(payments.createdAt));
   }
 
-  /** Gives up on a response, so it can no longer be signed. Done before a refund is sent, so nobody gets both. */
-  async closeForRefund(id: string, failureReason: string): Promise<PaymentRow | null> {
+  /** The operator gives up on a response. The API then decides for a refund, unless it was signed meanwhile. */
+  async giveUp(id: string, failureReason: string): Promise<PaymentRow | null> {
     const { payments } = this.t;
-    const [row] = await this.db.update(payments).set({ status: "refund_due", payload: null, failureReason, updatedAt: Date.now() })
+    const [row] = await this.db.update(payments).set({ retainUntil: 0, failureReason, updatedAt: Date.now() })
       .where(and(eq(payments.id, id), eq(payments.status, "settled"), isNotNull(payments.finalizedAt))).returning();
     return row ?? null;
+  }
+
+  /** Follows the decision for a refund. */
+  async markRefundDue(id: string): Promise<PaymentRow> {
+    const reason = sql`coalesce(${this.t.payments.failureReason}, 'not collected within the retention period')`;
+    return this.#current(id, await this.#move(this.db, id, OPEN, { status: "refund_due", payload: null, failureReason: reason as never }));
   }
 
   async recordRefund(id: string, refund: { refundTransactionHash: string; refundLogIndex: number }): Promise<PaymentRow | null> {
@@ -540,6 +571,53 @@ export class Store {
       }
       return row;
     });
+  }
+
+  async #generation(db: Pick<Tx, "select"> = this.db): Promise<number> {
+    const { witnessLog: w } = this.t;
+    return (await db.select({ g: w.generation }).from(w).orderBy(desc(w.generation)).limit(1))[0]?.g ?? 0;
+  }
+
+  async #saveWitness(db: Pick<Tx, "insert">, generation: number, entries: WitnessEntry[]): Promise<void> {
+    for (let i = 0; i < entries.length; i += PAGE)
+      await db.insert(this.t.witnessLog).values(entries.slice(i, i + PAGE).map((e) => ({ seq: e.seq, head: e.head, kind: e.kind, key: e.key, data: e.data, actor: e.actor, id: `${generation}:${e.seq}`, generation }))).onConflictDoNothing();
+  }
+
+  /** Copies what the witness acknowledged. Copying it again changes nothing. */
+  async copyWitness(entries: WitnessEntry[]): Promise<void> {
+    if (entries.length) await this.db.transaction(async (tx) => this.#saveWitness(tx, await this.#generation(tx), entries));
+  }
+
+  /** After a loss that operators dealt with: starts a new copy, all of it or nothing, and keeps the old one. */
+  async startWitnessCopy(fill: (save: (entries: WitnessEntry[]) => Promise<void>) => Promise<void>): Promise<void> {
+    await this.db.transaction(async (tx) => {
+      const generation = (await this.#generation(tx)) + 1;
+      await fill((entries) => this.#saveWitness(tx, generation, entries));
+    });
+  }
+
+  /** The newest generation of the copy, in order. */
+  async witnessEntries(after: number, limit: number): Promise<WitnessEntry[]> {
+    const { witnessLog: w } = this.t;
+    return this.db.select({ seq: w.seq, head: w.head, kind: w.kind, key: w.key, data: w.data, actor: w.actor }).from(w)
+      .where(and(eq(w.generation, await this.#generation()), gt(w.seq, after))).orderBy(asc(w.seq)).limit(limit);
+  }
+
+  /** Every payment and decision that was ever copied, oldest first, whatever happened to the witness since. */
+  async witnessedPayments(): Promise<Pick<WitnessEntry, "kind" | "key" | "data">[]> {
+    const { witnessLog: w } = this.t;
+    return this.db.selectDistinct({ kind: w.kind, key: w.key, data: w.data }).from(w).where(inArray(w.kind, ["register", "decide"])).orderBy(desc(w.kind), asc(w.key));
+  }
+
+  /** What was ever copied about one payment. */
+  async witnessedAbout(key: string): Promise<Pick<WitnessEntry, "kind" | "data">[]> {
+    const { witnessLog: w } = this.t;
+    return this.db.select({ kind: w.kind, data: w.data }).from(w).where(eq(w.key, key));
+  }
+
+  async usedWitness(): Promise<boolean> {
+    const { witnessLog: w } = this.t;
+    return (await this.db.select({ id: w.id }).from(w).limit(1)).length > 0;
   }
 
   /** Saves a signed gas transaction before it is sent. False if its nonce, or this attempt with it, is taken. */

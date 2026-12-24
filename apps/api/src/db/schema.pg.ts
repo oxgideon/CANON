@@ -24,6 +24,7 @@ export const payments = pgTable("payments", {
   payload: text("payload"),
   payloadHash: text("payload_hash"),
   responseNonce: text("response_nonce"),
+  readAt: integer("read_at"),
   envelope: text("envelope"),
   retainUntil: integer("retain_until"),
   transactionHash: text("transaction_hash"),
@@ -97,3 +98,23 @@ export const deployment = pgTable("deployment", {
   only: integer("only").notNull().unique(),
   createdAt: integer("created_at").notNull(),
 });
+
+export const witnessLog = pgTable("witness_log", {
+  id: text("id").primaryKey(),
+  generation: integer("generation").notNull(),
+  seq: integer("seq").notNull(),
+  head: text("head").notNull(),
+  kind: text("kind").notNull(),
+  key: text("key").notNull(),
+  data: text("data").notNull(),
+  actor: text("actor").notNull(),
+}, (t) => [index("witness_log_seq_idx").on(t.generation, t.seq), index("witness_log_key_idx").on(t.key)]);
+
+export const candidates = pgTable("candidates", {
+  hash: text("hash").primaryKey(),
+  paymentId: text("payment_id").notNull(),
+  envelope: text("envelope").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [index("candidates_payment_idx").on(t.paymentId)]);

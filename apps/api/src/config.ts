@@ -70,6 +70,8 @@ const schema = z.object({
   OUTBOUND_USE_ENV_PROXY: withDefault(flag, "false"),
   HTTP_TIMEOUT_MS: withDefault(int(500, 60_000), 10_000),
 
+  WITNESS_DATABASE_URL: optional(z.string().regex(/^postgres(ql)?:\/\//, "must start with postgres://")),
+
   X402_ENFORCE: withDefault(flag, "false"),
   X402_PAY_TO: optional(address),
   X402_FACILITATOR_URL: optional(httpUrl),
@@ -109,6 +111,7 @@ export interface Config {
   publicUrl: string;
 }
 
+const sameServer = (a: string, b: string) => URL.canParse(a) && URL.canParse(b) && new URL(a).host === new URL(b).host;
 const USDG_DECIMALS = 6;
 const toUnits = (decimal: string): bigint => {
   const [whole = "0", fraction = ""] = decimal.split(".");
@@ -139,6 +142,9 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
   if (env.TIER_RATE_LIMITS.some((n) => n < 1)) problems.push("TIER_RATE_LIMITS: values must be positive");
   if (env.NODE_ENV === "production") {
     if (!env.ORACLE_PRIVATE_KEY) problems.push("ORACLE_PRIVATE_KEY: required in production");
+    if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) problems.push("WITNESS_DATABASE_URL: required in production when X402_ENFORCE=true");
+    if (env.WITNESS_DATABASE_URL && !env.DATABASE_URL.startsWith("postgres")) problems.push("DATABASE_URL: must be Postgres in production when payments are on");
+    if (env.WITNESS_DATABASE_URL && sameServer(env.WITNESS_DATABASE_URL, env.DATABASE_URL)) problems.push("WITNESS_DATABASE_URL: must not be on the same server as DATABASE_URL, or one failure affects both");
     if (!env.PUBLIC_API_URL?.startsWith("https://")) problems.push("PUBLIC_API_URL: an https URL is required in production");
   }
   if (problems.length) throw new Error(`Invalid configuration:\n${problems.map((p) => `  ${p}`).join("\n")}`);

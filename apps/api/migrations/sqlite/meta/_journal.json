@@ -43,6 +43,13 @@
       "when": 1798139973565,
       "tag": "0005_deployment_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1798140443994,
+      "tag": "0006_witness",
+      "breakpoints": true
     }
   ]
 }

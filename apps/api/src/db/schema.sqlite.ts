@@ -40,6 +40,8 @@ export const payments = sqliteTable("payments", {
   payload: text("payload"),
   payloadHash: text("payload_hash"),
   responseNonce: text("response_nonce"),
+  /** When the saved payload was read, in milliseconds. A response expires a fixed time after this. */
+  readAt: integer("read_at"),
   /** The complete response, kept until it expires. */
   envelope: text("envelope"),
   /** When the stored contents are removed, in milliseconds. */
@@ -134,3 +136,33 @@ export const deployment = sqliteTable("deployment", {
   only: integer("only").notNull().unique(),
   createdAt: integer("created_at").notNull(),
 });
+
+/**
+ * A copy of everything the witness acknowledged, so that each of the two databases can show that the other lost
+ * something. `generation` goes up when operators deal with a loss: only the newest one has to match the witness.
+ */
+export const witnessLog = sqliteTable("witness_log", {
+  /** Generation and sequence number. */
+  id: text("id").primaryKey(),
+  generation: integer("generation").notNull(),
+  seq: integer("seq").notNull(),
+  head: text("head").notNull(),
+  kind: text("kind").notNull(),
+  key: text("key").notNull(),
+  data: text("data").notNull(),
+  actor: text("actor").notNull(),
+}, (t) => [index("witness_log_seq_idx").on(t.generation, t.seq), index("witness_log_key_idx").on(t.key)]);
+
+/**
+ * Signed responses that a payment could be decided for. Saved before the witness is asked, so that a crash after the
+ * decision loses nothing. At most one of them is ever delivered.
+ */
+export const candidates = sqliteTable("candidates", {
+  /** Hash of `envelope`, which is what the witness decides on. */
+  hash: text("hash").primaryKey(),
+  paymentId: text("payment_id").notNull(),
+  envelope: text("envelope").notNull(),
+  transactionHash: text("transaction_hash").notNull(),
+  expiresAt: integer("expires_at").notNull(),
+  createdAt: integer("created_at").notNull(),
+}, (t) => [index("candidates_payment_idx").on(t.paymentId)]);

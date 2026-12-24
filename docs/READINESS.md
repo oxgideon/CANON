@@ -27,13 +27,18 @@ Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no m
 
 A payment through the real USDG contract reached the fee vault, and the paid response verified. The contract's own events tied the signed transaction hash and authorization nonce to that transfer. A retry returned the same bytes with no second charge, and a wrong retrieval nonce or another request got a 403. The vault's `totalFeesCollected` matched our ledger before any routing. The oracle signer committed the checkpoint, and `verifyReceipt` proved the receipt.
 
+Two attacks from the security review were repeated there. A contract wallet whose signature check burns 28 million gas was refused at no cost, and one that burns only outside simulations cost about 108,000 gas. A payment submitted by someone else after a failed request still got its response.
+
 ### Automated tests
 
 | Suite | Tests |
 | --- | --- |
 | Contracts (Foundry) | 38 |
-| Core | 75 |
-| API, on a local chain with a mock USDG and test pools | 115 |
+| Core | 82 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 145 |
+| The same on SQLite | 142 |
+
+The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
 
 `pnpm typecheck` and `pnpm build` also pass. On a local chain with payments on, both demo agents, the payment example shown on the site, and the sandbox in a browser all completed. In the browser, a paid reply was dropped and the page reloaded: the response was recovered with one signature and one charge.
 

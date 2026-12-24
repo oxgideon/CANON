@@ -20,7 +20,8 @@ export function receiptLeaf(receipt: ReceiptLeaf): Hex {
 
 const hashPair = (a: Hex, b: Hex): Hex => keccak256(a < b ? concat([a, b]) : concat([b, a]));
 
-function nextLevel(level: Hex[]): Hex[] {
+/** The level above. A level can be done in parts of even length. */
+export function nextLevel(level: Hex[]): Hex[] {
   const next: Hex[] = [];
   for (let i = 0; i < level.length; i += 2) {
     const [left, right] = [level[i] as Hex, level[i + 1]];
@@ -36,17 +37,19 @@ export function merkleRoot(leaves: Hex[]): Hex {
   return level[0] as Hex;
 }
 
-export function merkleProof(leaves: Hex[], index: number): Hex[] {
-  if (!Number.isInteger(index) || index < 0 || index >= leaves.length) throw new RangeError("leaf index out of range");
-  const proof: Hex[] = [];
-  let level = leaves;
-  for (let i = index; level.length > 1; i >>= 1) {
-    const sibling = level[i ^ 1];
-    if (sibling) proof.push(sibling);
-    level = nextLevel(level);
-  }
-  return proof;
+/** Every level of the tree, from the leaves to the root. */
+export function merkleLevels(leaves: Hex[]): Hex[][] {
+  const levels = [leaves];
+  for (let level = leaves; level.length > 1; levels.push(level)) level = nextLevel(level);
+  return levels;
 }
+
+export function proofFrom(levels: Hex[][], index: number): Hex[] {
+  if (!Number.isInteger(index) || index < 0 || index >= (levels[0]?.length ?? 0)) throw new RangeError("leaf index out of range");
+  return levels.slice(0, -1).flatMap((level, depth) => level[(index >> depth) ^ 1] ?? []);
+}
+
+export const merkleProof = (leaves: Hex[], index: number): Hex[] => proofFrom(merkleLevels(leaves), index);
 
 export function verifyMerkleProof(leaf: Hex, proof: Hex[], root: Hex): boolean {
   return proof.reduce(hashPair, leaf) === root;

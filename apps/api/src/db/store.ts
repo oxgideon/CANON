@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { setImmediate as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { Client, TransactionMode } from "@libsql/client";
-import { type SQL, and, asc, count, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { type SQL, and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
 import type { Pool, PoolClient } from "pg";
 import * as pgSchema from "./schema.pg.js";
@@ -23,6 +24,14 @@ export interface Receipt {
   payment: PaymentRow | null;
   checkpoint: CheckpointRow | null;
 }
+
+/** What a checkpoint needs to know about a call, without its possibly large response. */
+export interface LeafRow {
+  call: Pick<CallRow, "id" | "payloadHash" | "nonce" | "signer" | "issuedAt" | "leafIndex">;
+  payment: Pick<PaymentRow, "id" | "status" | "transactionHash" | "signedTransactionHash"> | null;
+}
+/** Rows read or written at once, so that a full checkpoint does not keep the process from other work. */
+const PAGE = 250;
 
 const folder = (dialect: string) => fileURLToPath(new URL(`../../migrations/${dialect}`, import.meta.url));
 
@@ -456,44 +465,62 @@ export class Store {
     return row ?? null;
   }
 
-  async checkpointCalls(id: string): Promise<Receipt[]> {
-    const { calls, payments, checkpoints } = this.t;
-    return this.db
-      .select({ call: calls, payment: payments, checkpoint: checkpoints })
+  #leaves(db: Pick<Tx, "select">) {
+    const { calls, payments } = this.t;
+    return db
+      .select({
+        call: { id: calls.id, payloadHash: calls.payloadHash, nonce: calls.nonce, signer: calls.signer, issuedAt: calls.issuedAt, leafIndex: calls.leafIndex },
+        payment: { id: payments.id, status: payments.status, transactionHash: payments.transactionHash, signedTransactionHash: payments.signedTransactionHash },
+      })
       .from(calls)
-      .leftJoin(payments, eq(calls.paymentId, payments.id))
-      .leftJoin(checkpoints, eq(calls.checkpointId, checkpoints.id))
-      .where(eq(calls.checkpointId, id))
-      .orderBy(asc(calls.leafIndex));
+      .leftJoin(payments, eq(calls.paymentId, payments.id));
+  }
+
+  /** The calls of a checkpoint, in the order of its leaves. */
+  async checkpointCalls(id: string): Promise<LeafRow[]> {
+    const { calls } = this.t;
+    const rows: LeafRow[] = [];
+    for (;;) {
+      const page = await this.#leaves(this.db).where(and(eq(calls.checkpointId, id), gte(calls.leafIndex, rows.length))).orderBy(asc(calls.leafIndex)).limit(PAGE);
+      rows.push(...page);
+      if (page.length < PAGE) return rows;
+      await pause();
+    }
   }
 
   /** Assigns uncommitted calls to a new checkpoint. `build` computes the root from the chosen calls. */
-  async createCheckpoint(before: number, limit: number, build: (receipts: Receipt[]) => string): Promise<CheckpointRow | null> {
+  async createCheckpoint(before: number, limit: number, build: (rows: LeafRow[]) => string | Promise<string>): Promise<CheckpointRow | null> {
     const { calls, payments, checkpoints } = this.t;
     return this.db.transaction(async (tx: Tx) => {
-      const chosen = (
-        await tx
-          .select({ call: calls, payment: payments })
-          .from(calls)
-          .leftJoin(payments, eq(calls.paymentId, payments.id))
-          // A leaf says what the signed response says, payment included. So a paid call waits until that is final, and
-          // is left out for good if it turned out not to be true.
-          .where(and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), and(eq(payments.status, "signed"), isNotNull(payments.finalizedAt), isNull(payments.signedTransactionHash)))))
-          .orderBy(asc(calls.issuedAt), asc(calls.id))
-          .limit(limit)
-      ).map((row) => ({ ...row, checkpoint: null }));
+      // A leaf says what the signed response says, payment included. So a paid call waits until that is final, and is
+      // left out for good if it turned out not to be true.
+      const due = and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), and(eq(payments.status, "signed"), isNotNull(payments.finalizedAt), isNull(payments.signedTransactionHash))));
+      const chosen: LeafRow[] = [];
+      while (chosen.length < limit) {
+        const last = chosen.at(-1)?.call;
+        const after = last && or(gt(calls.issuedAt, last.issuedAt), and(eq(calls.issuedAt, last.issuedAt), gt(calls.id, last.id)));
+        const size = Math.min(PAGE, limit - chosen.length);
+        const page = await this.#leaves(tx).where(and(due, after)).orderBy(asc(calls.issuedAt), asc(calls.id)).limit(size);
+        chosen.push(...page);
+        if (page.length < size) break;
+        await pause();
+      }
       const [first, last] = [chosen[0], chosen.at(-1)];
       if (!first || !last) return null;
       const [row] = await tx
         .insert(checkpoints)
         .values({
-          id: randomUUID(), root: build(chosen), leafCount: chosen.length, status: "pending", createdAt: Date.now(),
+          id: randomUUID(), root: await build(chosen), leafCount: chosen.length, status: "pending", createdAt: Date.now(),
           periodStart: Math.floor(first.call.issuedAt / 1000), periodEnd: Math.floor(last.call.issuedAt / 1000),
         })
         .returning();
       if (!row) throw new Error("checkpoint insert returned no row");
-      for (const [leafIndex, { call }] of chosen.entries())
-        await tx.update(calls).set({ checkpointId: row.id, leafIndex }).where(eq(calls.id, call.id));
+      for (let from = 0; from < chosen.length; from += PAGE) {
+        const page = chosen.slice(from, from + PAGE);
+        const position = sql.join(page.map(({ call }, i) => sql`when ${call.id} then cast(${from + i} as bigint)`), sql` `);
+        await tx.update(calls).set({ checkpointId: row.id, leafIndex: sql`case ${calls.id} ${position} end` }).where(inArray(calls.id, page.map(({ call }) => call.id)));
+        await pause();
+      }
       return row;
     });
   }

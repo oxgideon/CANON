@@ -1,23 +1,45 @@
-import { type ChainContext, CanonError, merkleProof, merkleRoot, optionalRead, receiptLeaf, rpc, unixSeconds } from "@canon/core";
+import { setImmediate as pause } from "node:timers/promises";
+import { type ChainContext, CanonError, nextLevel, optionalRead, proofFrom, receiptLeaf, rpc, unixSeconds } from "@canon/core";
 import type { FastifyBaseLogger } from "fastify";
 import { BaseError, ContractFunctionRevertedError, type Hex, createWalletClient, http, zeroHash } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { Config } from "./config.js";
 import { registryAbi } from "./contracts.js";
-import type { CheckpointRow, Receipt, Store } from "./db/store.js";
+import type { CheckpointRow, LeafRow, Receipt, Store } from "./db/store.js";
 
 const MAX_LEAVES = 5000;
 
 /** What the signed envelope says, whatever became of its payment, so anyone who has the envelope gets the same leaf. */
-const signedPayment = (payment: Receipt["payment"]) => (payment?.status === "signed" || payment?.status === "reversed" ? (payment.signedTransactionHash ?? payment.transactionHash) : null);
-const leafFields = ({ call, payment }: Pick<Receipt, "call" | "payment">) => ({
+const signedPayment = (payment: LeafRow["payment"]) => (payment?.status === "signed" || payment?.status === "reversed" ? (payment.signedTransactionHash ?? payment.transactionHash) : null);
+const leafFields = ({ call, payment }: LeafRow) => ({
   payloadHash: call.payloadHash as Hex,
   nonce: call.nonce as Hex,
   signer: call.signer as Hex,
   issuedAt: unixSeconds(new Date(call.issuedAt).toISOString()),
   paymentTransaction: (signedPayment(payment) as Hex | null) ?? zeroHash,
 });
-export const leafOf = (receipt: Pick<Receipt, "call" | "payment">): Hex => receiptLeaf(leafFields(receipt));
+export const leafOf = (row: LeafRow): Hex => receiptLeaf(leafFields(row));
+
+/** Hashes this many at a time and then lets other work run. A full checkpoint takes about a quarter of a second in all. */
+const CHUNK = 200;
+
+/** Every level of a checkpoint's tree, from the leaves to the root. */
+async function buildTree(rows: LeafRow[]): Promise<Hex[][]> {
+  const inParts = async <T>(items: T[], work: (part: T[]) => Hex[]): Promise<Hex[]> => {
+    const done: Hex[] = [];
+    for (let i = 0; i < items.length; i += CHUNK) {
+      done.push(...work(items.slice(i, i + CHUNK)));
+      await pause();
+    }
+    return done;
+  };
+  const levels = [await inParts(rows, (part) => part.map(leafOf))];
+  for (let level = levels[0] as Hex[]; level.length > 1; levels.push(level)) level = await inParts(level, nextLevel);
+  return levels;
+}
+
+/** Trees kept in memory. A full one takes about 1 MB. */
+const KEPT_TREES = 50;
 
 export interface OnchainCheckpoint {
   id: string;
@@ -32,6 +54,9 @@ const iso = (seconds: bigint) => new Date(Number(seconds) * 1000).toISOString();
 
 export class Checkpoints {
   #running: Promise<CheckpointRow | null> | null = null;
+  /** Trees of committed checkpoints, which never change. The one used longest ago comes first. */
+  readonly #trees = new Map<string, Promise<Hex[][]>>();
+  #building: Promise<unknown> = Promise.resolve();
   #latest: { value: OnchainCheckpoint | null; until: number } | null = null;
 
   constructor(
@@ -58,7 +83,7 @@ export class Checkpoints {
     // Finish an interrupted checkpoint before starting another. The wait lets the chain clock catch up with ours.
     const checkpoint =
       (await this.store.pendingCheckpoint()) ??
-      (await this.store.createCheckpoint(Date.now() - 5000, MAX_LEAVES, (receipts) => merkleRoot(receipts.map(leafOf))));
+      (await this.store.createCheckpoint(Date.now() - 5000, MAX_LEAVES, async (rows) => (await buildTree(rows)).at(-1)?.[0] as Hex));
     if (!checkpoint) return null;
     const root = checkpoint.root as Hex;
 
@@ -113,15 +138,25 @@ export class Checkpoints {
     return value;
   }
 
+  #tree(id: string): Promise<Hex[][]> {
+    // One at a time, so that asking for many old receipts at once does not add up to a freeze.
+    const tree = this.#trees.get(id) ?? (this.#building = this.#building.then(async () => buildTree(await this.store.checkpointCalls(id)))) as Promise<Hex[][]>;
+    this.#building = this.#building.catch(() => {});
+    this.#trees.delete(id);
+    this.#trees.set(id, tree);
+    tree.catch(() => this.#trees.delete(id));
+    const [oldest] = this.#trees.keys();
+    if (this.#trees.size > KEPT_TREES && oldest) this.#trees.delete(oldest);
+    return tree;
+  }
+
   /** Builds a receipt's inclusion proof and has the registry contract check it. */
   async prove(receipt: Receipt) {
     const { checkpoint, payment } = receipt;
     if (!checkpoint && payment?.status === "reversed") return { status: "excluded" as const, reason: "The payment that the envelope names was undone by a chain reorganization" };
     if (!checkpoint && payment?.signedTransactionHash) return { status: "excluded" as const, reason: "A chain reorganization moved the payment to another transaction than the envelope names" };
     if (!checkpoint || checkpoint.status !== "committed" || !checkpoint.onchainId) return { status: "not_checkpointed" as const };
-    const siblings = await this.store.checkpointCalls(checkpoint.id);
-    const index = siblings.findIndex(({ call }) => call.id === receipt.call.id);
-    const [leaf, proof] = [leafOf(receipt), merkleProof(siblings.map(leafOf), index)];
+    const [leaf, proof] = [leafOf(receipt), proofFrom(await this.#tree(checkpoint.id), receipt.call.leafIndex ?? -1)];
     const base = { checkpointId: checkpoint.onchainId, registry: this.config.env.REGISTRY_ADDRESS ?? null, root: checkpoint.root, leaf, proof, transactionHash: checkpoint.transactionHash };
     if (!base.registry) return { status: "unavailable" as const, ...base };
     try {

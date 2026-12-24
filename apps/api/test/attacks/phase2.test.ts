@@ -4,10 +4,9 @@ import { createServer as createHttpServer } from "node:http";
 import { type AddressInfo, type Server, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { merkleRoot, randomNonce } from "@canon/core";
+import { randomNonce } from "@canon/core";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
-import { leafOf } from "../../src/checkpoints.js";
 import { startFacilitator } from "../facilitator.js";
 import { type Chain, POSTGRES, USDG, accounts, key, startApi, startChain } from "../harness.js";
 import { PRICE, WALLET, authorize, longestFreeze, post, send, sleep, vaultBalance } from "./client.js";
@@ -76,8 +75,8 @@ it("M2: a caller must not escape the limit by changing address within one IPv6 /
   }
 });
 
-openFinding("M3: looking up a receipt in a full checkpoint must not freeze the API", /frozen for \d+ ms/, async () => {
-  const api = await startApi({ RPC_URL: chain.rpcUrl, REGISTRY_ADDRESS: chain.registry });
+it("M3: neither a full checkpoint nor a receipt in it may freeze the API", async () => {
+  const api = await startApi({ RPC_URL: chain.rpcUrl, REGISTRY_ADDRESS: chain.registry, CHECKPOINT_PRIVATE_KEY: key(1) });
   try {
     const at = Date.now() - 60_000;
     const rows = Array.from({ length: 5000 }, (_, i) => ({
@@ -85,11 +84,14 @@ openFinding("M3: looking up a receipt in a full checkpoint must not freeze the A
       signature: `${randomNonce()}00`, issuedAt: at, expiresAt: at + 1, createdAt: at, isStale: false, latencyMs: 1,
     }));
     for (let i = 0; i < rows.length; i += 500) await api.store.db.insert(api.store.t.calls).values(rows.slice(i, i + 500));
-    const checkpoint = await api.store.createCheckpoint(Date.now(), 5000, (receipts) => merkleRoot(receipts.map(leafOf)));
-    await api.store.markCheckpoint(checkpoint!.id, { status: "committed", onchainId: "1", transactionHash: null });
-    let worst = 0;
-    for (let i = 0; i < 3; i++) worst = Math.max(worst, await longestFreeze(async () => (await fetch(`${api.url}/v1/receipts/r7`)).text()));
-    if (worst > 150) throw new Error(`the API was frozen for ${Math.round(worst)} ms`);
+    const committing = await longestFreeze(async () => expect((await api.service.checkpoints.commit())?.leafCount).toBe(5000));
+    const lookups = [];
+    for (const id of ["r7", "r7", "r4999"]) lookups.push(await longestFreeze(async () => expect(((await (await fetch(`${api.url}/v1/receipts/${id}`)).json()) as any).checkpointProof.status).toBe("proven")));
+    expect(Math.max(committing, ...lookups)).toBeLessThan(150);
+    // The tree is kept, so more lookups read nothing.
+    const reads = vi.spyOn(api.store, "checkpointCalls");
+    await Promise.all(Array.from({ length: 20 }, (_, i) => fetch(`${api.url}/v1/receipts/r${i}`)));
+    expect(reads).not.toHaveBeenCalled();
   } finally {
     await api.close();
   }

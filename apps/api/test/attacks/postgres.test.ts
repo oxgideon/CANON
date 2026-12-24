@@ -2,7 +2,7 @@ import { type AddressInfo, connect, createServer } from "node:net";
 import { merkleRoot, randomNonce } from "@canon/core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { leafOf } from "../../src/checkpoints.js";
-import { type Receipt, type Store, openStore } from "../../src/db/store.js";
+import { type LeafRow, type Store, openStore } from "../../src/db/store.js";
 import { type Chain, POSTGRES, accounts, onPostgres, postgresFor, startChain } from "../harness.js";
 import { WALLET, sleep } from "./client.js";
 import { openFinding } from "./finding.js";
@@ -179,7 +179,7 @@ describe.skipIf(!POSTGRES)("on a real Postgres server", () => {
         id: `r${String(i).padStart(3, "0")}`, endpoint: "/v1/quote", transport: "rest" as const, payloadHash: randomNonce(), nonce: randomNonce(), signer: accounts.oracle.address,
         signature: randomNonce(), issuedAt: at, expiresAt: at, createdAt: at, isStale: false, latencyMs: 1,
       })));
-      const root = (receipts: Receipt[]) => merkleRoot(receipts.map(leafOf));
+      const root = (receipts: LeafRow[]) => merkleRoot(receipts.map(leafOf));
       const made = await Promise.all([a.createCheckpoint(Date.now(), 5000, root), b.createCheckpoint(Date.now(), 299, root)]);
       for (const checkpoint of made) {
         if (!checkpoint) continue;

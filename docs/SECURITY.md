@@ -35,7 +35,7 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | --- | --- |
 | M1. One MCP request can carry 100 calls and count as one | Fixed. Batches are refused before any work is done. The current MCP version has none |
 | M2. A caller can escape rate limits by changing address within an IPv6 network | Fixed. An IPv6 /64 is one caller, a /48 together gets the top tier's limit, and a payer can always collect a response already paid for |
-| M3. Looking up a receipt in a full checkpoint freezes the API | Open |
+| M3. Looking up a receipt in a full checkpoint freezes the API | Fixed. The tree is built in small steps and kept, and only the needed columns are read. The same goes for making a checkpoint |
 | M4. Slow websites hold up onchain reads | Fixed. Documents from websites have their own queue, with a limit for each caller |
 | M10. Two deployments that share `X402_PAY_TO` can both serve one payment | Open |
 | M11. Restoring a backup allows a second response, or asks a payer to pay again | Open |

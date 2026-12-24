@@ -99,7 +99,7 @@ describe.skipIf(!POSTGRES)("on a real Postgres server", () => {
         payer: "0xp", authorizationNonce: "0x1", authorizationKey: "key", signatureHash: "0x", requestHash: "0x", retrievalHash: "0x", endpoint: "/v1/quote", network: "eip155:4663",
         asset: "0xa", payTo: "0xt", amountUnits: "1", validBefore: 2_000_000_000, claimedAtBlock: "0",
       }, "lease");
-    const prepare = (store: Store, id: string) => store.preparePayment(id, { payload: "{}", payloadHash: "0x", responseNonce: "0x2", clientNonce: true });
+    const prepare = (store: Store, id: string) => store.preparePayment(id, { payload: "{}", payloadHash: "0x", responseNonce: "0x2", readAt: 1, clientNonce: true });
 
     it("a lock that outlasts it: later writes are durable, and the work can be done again", async () => {
       const { url, name } = await postgresFor(":memory:");

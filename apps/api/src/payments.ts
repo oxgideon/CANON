@@ -11,6 +11,7 @@ import { usdgAbi } from "./contracts.js";
 import { LEASE_MS, type PaymentRow, type Store, type Transfer } from "./db/store.js";
 import { selfHostedFacilitator } from "./facilitator.js";
 import type { GasSender } from "./gas.js";
+import { type Decider, PAYMENT_TIMEOUT_SECONDS, type Registration, type Standing } from "./witness.js";
 
 /** Thrown when a call needs payment. Carries the x402 PaymentRequired object to return to the client. */
 export class PaymentRequiredError extends Error {
@@ -39,13 +40,14 @@ export interface HeldPayment {
   row: PaymentRow;
   payload: PaymentPayload;
   lease: string;
+  /** What was decided about it before, if anything. */
+  standing: Standing | null;
   release(): Promise<void>;
 }
 
 const FACILITATOR_TIMEOUT_MS = 30_000;
 /** How long one request waits for a transfer to be confirmed. */
 const CONFIRMATION_TIMEOUT_MS = 20_000;
-const PAYMENT_TIMEOUT_SECONDS = 120;
 /** Longer authorizations are refused, so that the fate of every payment is known within this time. */
 const MAX_VALIDITY_SECONDS = 900;
 const LOG_WINDOW = 9_000n;
@@ -72,6 +74,10 @@ const authorizationSchema = z.object({
 
 const RETRY = "Retry with the same payment and retrieval nonce; it cannot be charged twice. Do not sign another payment";
 
+export const registration = (row: PaymentRow): Registration => ({ key: row.authorizationKey, validBefore: row.validBefore, payer: row.payer, asset: row.asset, payTo: row.payTo, amountUnits: row.amountUnits });
+export const heldError = (row: Pick<PaymentRow, "authorizationNonce">) =>
+  new CanonError("PAYMENT_HELD", `This payment waits for the operator, who has to make sure that nothing was decided about it before a restart. Do not sign another one. Retry with the same payment later, or ask the operator about authorization nonce ${row.authorizationNonce}`);
+
 type Outcome =
   | ({ status: "paid" } & Transfer)
   /** Decided by a finalized block. */
@@ -96,12 +102,12 @@ export class PaymentGate {
   /** Set if CANON settles with its own gas wallet. */
   readonly #sender: GasSender | null;
   #ready: Promise<void> | null = null;
-  #identity: Promise<{ id: string; epoch: string }> | null = null;
 
   constructor(
     readonly config: Config,
     readonly chain: ChainContext,
     readonly store: Store,
+    readonly decider: Decider,
     readonly log: FastifyBaseLogger,
   ) {
     const { env } = config;
@@ -128,6 +134,7 @@ export class PaymentGate {
 
   async close(): Promise<void> {
     await this.#sender?.close();
+    await this.decider.close();
   }
 
   /** Proves, rather than assumes, that this token and facilitator can take payments on this chain. */
@@ -164,10 +171,7 @@ export class PaymentGate {
 
   /** What a payment has to name to be taken here. */
   async #binding(): Promise<PaymentBinding> {
-    const { id, epoch } = await (this.#identity ??= this.store.deployment().catch((error) => {
-      this.#identity = null;
-      throw error;
-    }));
+    const { id, epoch } = await this.decider.identity();
     return { scheme: PAYMENT_SCHEME, api: this.config.publicUrl, deployment: id, epoch };
   }
 
@@ -272,7 +276,7 @@ export class PaymentGate {
           throw await refuse("Too many payments by this payer are still open for the USDG it holds");
         }
       }
-      if (created) return this.#verified(this.#hold(created, payload, lease), input, false);
+      if (created) return this.#admitted(this.#hold(created, payload, lease), input, false, true);
       row = await this.store.findPayment({ authorizationKey });
       if (!row) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly");
     }
@@ -280,20 +284,47 @@ export class PaymentGate {
     // The payer, nonce and signature are public once settled. Only the retrieval nonce proves who is asking.
     const matches = [same(row.signatureHash, signatureHash), same(row.retrievalHash, retrievalHash)];
     if (matches.includes(false)) throw new CanonError("PAYMENT_MISMATCH", "This payment was made for a different request or with a different retrieval nonce");
-    if (!["claimed", "prepared", "settling", "settled"].includes(row.status)) return { row, payload, lease, release: async () => {} };
+    if (!["claimed", "prepared", "settling", "settled"].includes(row.status)) return { row, payload, lease, standing: null, release: async () => {} };
     const held = await this.store.lease(row.id, lease);
     if (!held) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly with the same payment");
     const session = this.#hold(held, payload, lease);
-    if (!this.enforced && held.status === "claimed") {
-      const spent = await this.#isSpent(held).catch(async (error) => {
+    const isBound = await this.#binding().then((binding) => paymentNonce(binding, retrievalNonce) === nonce).catch(async (error) => {
+      await session.release();
+      throw error;
+    });
+    return this.#admitted(session, input, true, isBound);
+  }
+
+  /** Has the payment registered before any facilitator sees it, and stops here if operators have to look at it. */
+  async #admitted(session: HeldPayment, input: PaidRequest, seenBefore: boolean, isBound: boolean): Promise<HeldPayment> {
+    const { row } = session;
+    try {
+      session.standing = await this.decider.register(registration(row), isBound);
+    } catch (error) {
+      if (!seenBefore && error instanceof CanonError && error.code === "PAYMENT_MISMATCH") await this.store.withdrawClaim(row.id, session.lease);
+      await session.release();
+      throw error;
+    }
+    if (!session.standing) {
+      await session.release();
+      // CANON stopped just after it first saw this payment. No facilitator was shown it, so it is very likely to expire.
+      throw new CanonError("PAYMENT_HELD", `This payment was not processed before CANON restarted, and will not be charged. Do not sign another one before ${new Date(row.validBefore * 1000).toISOString()}, when it expires`);
+    }
+    if (session.standing.held) {
+      await session.release();
+      throw heldError(row);
+    }
+    if (row.status !== "claimed" || session.standing.decision) return session;
+    if (!this.enforced) {
+      const spent = await this.#isSpent(row).catch(async (error) => {
         await session.release();
         throw error;
       });
       if (spent) return session;
       await session.release();
-      throw this.#notCollecting(held);
+      throw this.#notCollecting(row);
     }
-    return held.status === "claimed" ? this.#verified(session, input, true) : session;
+    return this.#verified(session, input, seenBefore);
   }
 
   /** Renews the lease while the request runs, so only a crash lets it lapse. */
@@ -301,7 +332,7 @@ export class PaymentGate {
     const heartbeat = setInterval(() => this.store.lease(row.id, lease).catch((err) => this.log.warn({ err }, "could not renew a payment lease")), LEASE_MS / 3);
     heartbeat.unref();
     return {
-      row, payload, lease,
+      row, payload, lease, standing: null,
       release: async () => {
         clearInterval(heartbeat);
         await this.store.unlease(row.id, lease).catch((err) => this.log.warn({ err }, "could not release a payment lease"));
@@ -396,6 +427,8 @@ export class PaymentGate {
         try {
           await this.ready();
           const [requirements] = await this.#requirements(BigInt(row.amountUnits), row.payTo);
+          // Do not take money while it could not be decided what to give for it.
+          await this.decider.ready();
           const result = await this.#server.settlePayment(payload, requirements as PaymentRequirements);
           if (result.success && /^0x[0-9a-fA-F]{64}$/.test(result.transaction)) hint = result.transaction as Hex;
           else reason = result.errorReason ?? "";
@@ -422,7 +455,11 @@ export class PaymentGate {
     if (outcome.status === "void") {
       const level = row.status === "signed" ? "error" : "info";
       this.log[level]({ payment: row.id, was: row.status, reason: outcome.reason }, row.status === "signed" ? "a delivered response lost its payment in a reorganization" : "payment is void");
-      return this.store.voidPayment(row.id, outcome.reason, row.status);
+      if (row.status === "signed") return this.store.voidPayment(row.id, outcome.reason, row.status);
+      const standing = await this.decider.decide(registration(row), "void", null);
+      if (!standing || standing.decision === "void") return this.store.voidPayment(row.id, outcome.reason, row.status);
+      if (standing.decision === "response") return this.store.reversePayment(row.id, outcome.reason);
+      throw new Error(`payment ${row.id} was never made, but the decision about it is ${standing.decision ?? "open"}`);
     }
     if (outcome.status !== "paid") return null;
     const { status: _, ...transfer } = outcome;
@@ -541,11 +578,8 @@ export class PaymentGate {
       else if (row.status === "claimed") {
         const outcome = await this.#observe(row, finalized);
         if (outcome.status === "void") await this.#apply(row, outcome);
-        if (outcome.status === "paid" && BigInt(outcome.blockNumber) <= finalized.number) {
-          const { status: _, ...transfer } = outcome;
-          if (await this.store.refundUnserved(id, transfer))
-            this.log.error({ payment: id, payer: row.payer, amountUnits: row.amountUnits, transactionHash: transfer.transactionHash }, "refund due: see Refunds in docs/DEPLOYMENT.md");
-        }
+        // Paid although no response was ready. The payer can still ask for one until a refund is due.
+        if (outcome.status === "paid" && BigInt(outcome.blockNumber) <= finalized.number) await this.#apply(row, outcome);
       }
     } finally {
       await this.store.checked(id, lease);

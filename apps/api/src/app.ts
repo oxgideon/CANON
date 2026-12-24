@@ -181,7 +181,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     const [database, rpcStatus, payments] = await Promise.all([
       within(store.ping()).then(() => "ok", () => "unavailable"),
       within(service.chain.assertChain().then(() => service.chain.client.getBlockNumber())).then((block) => ({ status: "ok", blockNumber: block.toString() }), () => ({ status: "unavailable", blockNumber: null })),
-      service.payments.enforced ? within(service.payments.ready()).then(() => "ready", () => "unavailable") : "disabled",
+      service.payments.enforced ? within(service.payments.ready().then(() => service.payments.decider.identity())).then(() => "ready", () => "unavailable") : "disabled",
     ]);
     // Documents can still be normalized and verified without the RPC, so only the database decides the status code.
     const status = database !== "ok" ? "unavailable" : rpcStatus.status !== "ok" || payments === "unavailable" ? "degraded" : "ok";
@@ -195,6 +195,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
   let maintaining: Promise<void> | null = null;
   const maintain = () => (maintaining ??= service.maintain().catch((err) => app.log.error({ err }, "payment housekeeping failed")).finally(() => (maintaining = null)));
   const maintenance = setInterval(maintain, MAINTENANCE_INTERVAL_MS);
+  app.addHook("onReady", async () => service.payments.decider.start());
   app.addHook("onReady", async () => void maintain());
   app.addHook("onClose", async () => {
     clearInterval(maintenance);

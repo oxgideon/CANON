@@ -27,9 +27,9 @@ try {
         refundTransactionHash: p.refundTransactionHash,
       }, null, 2));
   } else if (command === "close") {
-    const row = await store.closeForRefund(id, "closed by the operator");
+    const row = await store.giveUp(id, "closed by the operator");
     if (!row) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
-    console.log(`Payment ${row.id} can no longer be delivered. Send ${amountFromUnits(BigInt(row.amountUnits), 6).decimal} USDG to ${row.payer}, then record the transaction.`);
+    console.log(`Payment ${row.id} is given up. The running API decides this within a minute, unless the response was signed first. Once the list shows refund_due, send ${amountFromUnits(BigInt(row.amountUnits), 6).decimal} USDG to ${row.payer}, then record the transaction.`);
   } else if (command === "record" && /^0x[0-9a-fA-F]{64}$/.test(hash)) {
     const row = await recordRefund(store, createChain(chain), env.X402_CONFIRMATIONS, id, hash as Hex);
     console.log(`Recorded the refund of payment ${row.id} in ${row.refundTransactionHash}`);

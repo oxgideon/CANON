@@ -201,7 +201,7 @@ describe("M5: CANON must not forget an authorization that can still be spent", (
       await api.close();
     }
   });
-  it("a payer who never comes back is owed a refund if it was charged, and is forgotten if not", async () => {
+  it("a payer who never comes back can still get a response if it was charged, and is forgotten if not", async () => {
     const api = await startApi(hosted);
     try {
       const [charged, unspent] = [await failed(api, 8), await failed(api, 8)];
@@ -212,9 +212,11 @@ describe("M5: CANON must not forget an authorization that can still be spent", (
       await expire(unspent);
       await chain.test.mine({ blocks: 2 });
       await api.service.maintain();
-      expect(await find(charged)).toMatchObject({ status: "refund_due", transactionHash: expect.stringMatching(/^0x/) });
+      expect(await find(charged)).toMatchObject({ status: "settled", payload: null, transactionHash: expect.stringMatching(/^0x/) });
       expect(await find(unspent)).toBeNull();
-      expect((await send(api, charged.headers)).body.error.code).toBe("REFUND_DUE");
+      // The payment expired and was finalized, but the money is gone, so the payer still gets what it paid for.
+      const late = await send(api, charged.headers);
+      expect([late.status, Date.parse(late.body.attestation?.expiresAt) > Date.now()]).toEqual([200, true]);
     } finally {
       await api.close();
     }

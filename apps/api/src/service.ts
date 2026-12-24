@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   type AttestationInput, type CanonicalEnvelope, type CanonicalPayload, type ChainContext, CanonError, type EndpointPath, type HandlerResult, type VerificationResult, amountFromUnits, buildPayload,
   canonicalJson, createChain, createParser, createQuoteReader, dexInput, hashPayload, normalize, normalizeInput, quoteInput, randomNonce, readDex, readTransaction, readWallet,
@@ -13,8 +14,9 @@ import { Checkpoints } from "./checkpoints.js";
 import type { Config } from "./config.js";
 import { registryAbi, stakingAbi, vaultAbi } from "./contracts.js";
 import type { NewCall, PaymentRow, Receipt, Store } from "./db/store.js";
-import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError } from "./payments.js";
+import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, registration } from "./payments.js";
 import { PriorityScheduler } from "./scheduler.js";
+import { type Decider, PrimaryDecider, type Standing, Witness } from "./witness.js";
 
 export interface Endpoint {
   method: "GET" | "POST";
@@ -104,7 +106,9 @@ export class CanonService {
     this.chain = createChain(config.chain);
     this.access = new AccessControl(config, this.chain);
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
-    this.payments = new PaymentGate(config, this.chain, store, log);
+    const decider: Decider = env.WITNESS_DATABASE_URL ? new Witness(env.WITNESS_DATABASE_URL, store, log, env.NODE_ENV === "production") : new PrimaryDecider(store);
+    if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) log.warn("WITNESS_DATABASE_URL is not set: restoring the database could undo decisions about payments");
+    this.payments = new PaymentGate(config, this.chain, store, decider, log);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#documents = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_DOCUMENTS, perCaller: env.MAX_DOCUMENTS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#http = { ...DEFAULT_HTTP, timeoutMs: env.HTTP_TIMEOUT_MS, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
@@ -157,8 +161,8 @@ export class CanonService {
   }
 
   /** Never deliver, count as verified or charge for anything a client's own check would reject. */
-  async #signed(payload: CanonicalPayload, nonce: string, payment: AttestationInput["payment"]): Promise<CanonicalEnvelope> {
-    const envelope = await signEnvelope(payload, { chainId: this.config.chain.chainId, ttlSeconds: this.config.env.ENVELOPE_TTL_SECONDS, nonce, payment }, this.signer);
+  async #signed(payload: CanonicalPayload, nonce: string, payment: AttestationInput["payment"], issuedAt = Date.now()): Promise<CanonicalEnvelope> {
+    const envelope = await signEnvelope(payload, { chainId: this.config.chain.chainId, ttlSeconds: this.config.env.ENVELOPE_TTL_SECONDS, nonce, payment, now: new Date(issuedAt) }, this.signer);
     const check = await verifyCanonicalEnvelope(JSON.parse(JSON.stringify(envelope)), this.signer.address);
     if (!check.valid) throw new Error(`self-verification failed: ${check.reason}`);
     return envelope;
@@ -195,29 +199,27 @@ export class CanonService {
   }
 
   /**
-   * A paid call: read, save the exact payload, settle, sign that payload, save the signed response, deliver. It picks up
-   * wherever an earlier attempt stopped. Only a payment that never got as far as a saved payload reads any source. If
-   * that fails, the payment stays on record: the facilitator has seen it and could still submit it.
+   * A paid call: read, save the exact payload, settle, sign that payload, have the response decided on, deliver. It picks
+   * up wherever an earlier attempt stopped. If a source fails, the payment stays on record: the facilitator has seen it
+   * and could still submit it.
    */
   async #paid(gate: PaymentGate, held: HeldPayment, request: PaidRequest, read: () => Promise<CanonicalPayload>, context: CallContext, started: number): Promise<CallResult> {
     let { row } = held;
-    if (row.status === "claimed") {
-      try {
-        const payload = await read();
-        const responseNonce = context.nonce ?? randomNonce();
-        // A trial signature, never saved or sent, finds a signer or format problem while it is still free to fail.
-        await this.#signed(payload, responseNonce, { transactionHash: row.requestHash, authorizationNonce: row.authorizationNonce });
-        const prepared = await this.store.preparePayment(row.id, { payload: canonicalJson(payload), payloadHash: hashPayload(payload), responseNonce, clientNonce: context.nonce !== undefined });
-        if (!prepared) throw new CanonError("NONCE_REUSED", "This nonce was already used");
-        row = prepared;
-      } catch (error) {
-        await held.release();
-        throw error;
-      }
+    const record = { transport: context.transport, started };
+    try {
+      if (held.standing?.decision) row = await this.#follow(row, held.standing, record);
+      if (row.status === "claimed") row = await this.#prepare(row, read, context);
+    } catch (error) {
+      await held.release();
+      throw error;
     }
     try {
       if (["prepared", "settling", "settled"].includes(row.status)) row = await gate.settle({ ...held, row });
-      if (row.status === "settled") row = await this.#signPaid(row, context.transport, started);
+      if (row.status === "settled") {
+        // Reading again happens only if the charge took very long, or was made while CANON could not answer.
+        if (!this.#isFresh(row)) row = await this.#prepare(row, read, context);
+        row = await this.#signPaid(row, record);
+      }
       return await this.#deliver(gate, row, request);
     } catch (error) {
       if (error instanceof CanonError || error instanceof PaymentRequiredError) throw error;
@@ -228,30 +230,64 @@ export class CanonService {
     }
   }
 
-  /** Signs the payload saved before settlement. Nothing is read or rebuilt. Signs again if the payment moves meanwhile. */
-  async #signPaid(settled: PaymentRow, transport: CallContext["transport"], started: number): Promise<PaymentRow> {
-    let row = settled;
-    for (let tries = 0; row.status === "settled" && tries < 3; tries++) row = await this.#signOnce(row, transport, started);
-    return row;
+  async #prepare(row: PaymentRow, read: () => Promise<CanonicalPayload>, context: CallContext): Promise<PaymentRow> {
+    // Before the read, because the data is at least this old.
+    const readAt = Date.now();
+    const payload = await read();
+    const responseNonce = context.nonce ?? row.responseNonce ?? randomNonce();
+    // A trial signature, never saved or sent, finds a signer or format problem while it is still free to fail.
+    await this.#signed(payload, responseNonce, { transactionHash: row.requestHash, authorizationNonce: row.authorizationNonce });
+    const prepared = await this.store.preparePayment(row.id, { payload: canonicalJson(payload), payloadHash: hashPayload(payload), responseNonce, readAt, clientNonce: context.nonce !== undefined });
+    if (!prepared) throw new CanonError("NONCE_REUSED", "This nonce was already used");
+    return prepared;
   }
 
-  async #signOnce(row: PaymentRow, transport: CallContext["transport"], started: number): Promise<PaymentRow> {
-    if (!row.payload || !row.responseNonce || !row.transactionHash) throw new Error("the settled payment has no saved payload");
+  /** A response expires a fixed time after its data was read. Is enough of that left for the client to use it? */
+  #isFresh({ payload, readAt }: PaymentRow): boolean {
+    const ttl = this.config.env.ENVELOPE_TTL_SECONDS * 1000;
+    return payload !== null && readAt !== null && readAt + ttl - Date.now() >= Math.min(30_000, ttl / 2);
+  }
+
+  /**
+   * Signs the saved payload, saves the result, and only then asks for the decision. Whatever was decided first stands. A
+   * payment that a reorganization moves before the decision is signed for again. After it, the receipt is corrected.
+   */
+  async #signPaid(row: PaymentRow, record: { transport: CallContext["transport"]; started: number }, tries = 3): Promise<PaymentRow> {
+    if (!row.payload || !row.responseNonce || !row.transactionHash || !row.readAt) throw new Error("the settled payment has no saved payload");
     const payload = JSON.parse(row.payload);
     if (hashPayload(payload) !== row.payloadHash) throw new Error("the saved payload no longer matches its hash");
-    const envelope = await this.#signed(payload, row.responseNonce, { transactionHash: row.transactionHash, authorizationNonce: row.authorizationNonce });
-    return this.store.recordSigned(row.id, JSON.stringify(envelope), this.#callRecord(envelope, transport, started), row.transactionHash);
+    const signed = await this.#signed(payload, row.responseNonce, { transactionHash: row.transactionHash, authorizationNonce: row.authorizationNonce }, row.readAt);
+    const envelope = JSON.stringify(signed);
+    const hash = createHash("sha256").update(envelope).digest("hex");
+    await this.store.saveCandidate({ hash, paymentId: row.id, envelope, transactionHash: row.transactionHash, expiresAt: Date.parse(signed.attestation.expiresAt) });
+    const now = await this.store.findPayment({ id: row.id });
+    if (now?.status !== "settled" || (now.transactionHash !== row.transactionHash && !tries)) throw new Error("the payment changed while its response was being signed");
+    if (now.transactionHash !== row.transactionHash) return this.#signPaid(now, record, tries - 1);
+    return this.#follow(row, await this.payments.decider.decide(registration(row), "response", hash), record);
+  }
+
+  /** Brings our own records in line with the decision. */
+  async #follow(row: PaymentRow, standing: Standing | null, { transport, started }: { transport: CallContext["transport"]; started: number }): Promise<PaymentRow> {
+    if (!standing || standing.held) throw heldError(row);
+    if (standing.decision === "refund") return this.store.markRefundDue(row.id);
+    if (standing.decision === "void") return (await this.store.voidPayment(row.id, "it was not made before it expired or was cancelled", row.status)) ?? { ...row, status: "void", failureReason: "it expired or was cancelled" };
+    const candidate = standing.contentHash ? await this.store.findCandidate(standing.contentHash) : null;
+    if (!candidate) {
+      this.log.error({ payment: row.id, contentHash: standing.contentHash }, "a response was decided on, and its text is not on record");
+      return this.store.recordLost(row.id);
+    }
+    return this.store.recordSigned(row.id, candidate.envelope, this.#callRecord(JSON.parse(candidate.envelope), transport, started), candidate.transactionHash);
   }
 
   /** Sends only what is stored, so every retry gets the same bytes. */
   async #deliver(gate: PaymentGate, row: PaymentRow, request: PaidRequest): Promise<CallResult> {
     if (row.status === "void") throw await gate.voided(row, request);
-    const where = `Payment ${row.id}, transaction ${row.transactionHash}`;
+    const where = `Payment ${row.id}, authorization nonce ${row.authorizationNonce}, transaction ${row.transactionHash}`;
     if (row.status === "refund_due") throw new CanonError("REFUND_DUE", `This call was paid for but no response was signed, and a refund is due. The operator sends refunds by hand. ${where}`);
     if (row.status === "reversed") throw new CanonError("RESPONSE_EXPIRED", `This response was signed, but a chain reorganization undid its payment. It was not charged. ${where}`);
     if (row.status === "refunded") throw new CanonError("REFUND_DUE", `This payment was refunded in ${row.refundTransactionHash}. ${where}`);
-    if (row.status !== "signed" || !row.transactionHash) throw new Error(`cannot deliver a payment that is ${row.status}`);
-    if (!row.envelope || (row.retainUntil ?? 0) < Date.now()) throw new CanonError("RESPONSE_EXPIRED", `This response was signed and has expired. It was charged once and is not charged again. ${where}`);
+    if (row.status !== "signed") throw new Error(`cannot deliver a payment that is ${row.status}`);
+    if (!row.envelope || !row.transactionHash || (row.retainUntil ?? 0) < Date.now()) throw new CanonError("RESPONSE_EXPIRED", `This response was signed and has expired. It was charged once and is not charged again. ${where}`);
     const receipt = await this.store.findReceipt({ paymentId: row.id });
     if (!receipt) throw new Error("the signed response has no receipt");
     return {
@@ -260,10 +296,18 @@ export class CanonService {
     };
   }
 
-  /** Housekeeping for payments: applies the retention policy and resolves interrupted payments. */
+  /** Housekeeping for payments: applies the retention policy, writes off what nobody collected, resolves interrupted payments. */
   async maintain(): Promise<void> {
-    for (const row of await this.store.purge())
-      this.log.error({ payment: row.id, payer: row.payer, amountUnits: row.amountUnits, transactionHash: row.transactionHash }, "refund due: see Refunds in docs/DEPLOYMENT.md");
+    await this.store.purge();
+    for (const row of await this.store.overduePayments(100)) {
+      try {
+        const after = await this.#follow(row, await this.payments.decider.decide(registration(row), "refund", null), { transport: "rest", started: Date.now() });
+        if (after.status === "refund_due") this.log.error({ payment: row.id, payer: row.payer, amountUnits: row.amountUnits, transactionHash: row.transactionHash }, "refund due: see Refunds in docs/DEPLOYMENT.md");
+      } catch (err) {
+        await this.store.touchPayment(row.id);
+        this.log.warn({ err, payment: row.id }, "a refund could not be decided");
+      }
+    }
     await this.payments.reconcile();
   }
 

@@ -70,7 +70,7 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     endpoint: "/v1/quote", transport: "rest" as const, payloadHash: "same for all", nonce: randomUUID(), signer: "0xs", signature: randomUUID(), issuedAt, expiresAt: issuedAt + 1000,
     isStale: false, latencyMs: 1, paymentId: null,
   });
-  const content = (n = "1") => ({ payload: `{"n":${n}}`, payloadHash: `ph${n}`, responseNonce: `rn${n}`, clientNonce: false });
+  const content = (n = "1") => ({ payload: `{"n":${n}}`, payloadHash: `ph${n}`, responseNonce: `rn${n}`, readAt: 1, clientNonce: false });
   const transfer = (tx = "0x1", transferLogIndex = 1) => ({ transactionHash: tx, transferLogIndex, blockNumber: "9" });
   const claimed = async (store: Store, n = "1") => (await store.claimPayment(payment(n), "L")) as NonNullable<Awaited<ReturnType<Store["claimPayment"]>>>;
   const settled = async (store: Store, n = "1", at = transfer(`0x${n}`)) => {
@@ -149,27 +149,34 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     const [signed, waiting] = [await settled(store, "1"), await settled(store, "2")];
     const at = Date.now();
     await store.recordSigned(signed, "{}", call(at), "0x1");
-    expect(await store.purge()).toEqual([]);
+    await store.saveCandidate({ hash: "c", paymentId: signed, envelope: "{}", transactionHash: "0x1", expiresAt: at + 1000 });
+    await store.purge();
     expect(await store.findPayment({ id: signed })).toMatchObject({ envelope: "{}" });
-    expect(await store.purge(at + 1001)).toEqual([]);
+    expect(await store.findCandidate("c")).toMatchObject({ envelope: "{}" });
+    await store.purge(at + 1001);
+    expect(await store.findCandidate("c")).toBeNull();
     expect(await store.findPayment({ id: signed })).toMatchObject({ status: "signed", envelope: null, payloadHash: "ph1", transactionHash: "0x1" });
-    expect(await store.purge(at + UNSIGNED_RETENTION_MS - 60_000)).toEqual([]);
-    expect(await store.findPayment({ id: waiting })).toMatchObject({ status: "settled", payload: '{"n":2}' });
+    const overdue = async (later: number) => (await store.overduePayments(10, at + later)).map((p) => p.id);
     // Nobody is owed a refund for a payment that a reorganization could still undo.
-    expect(await store.purge(at + UNSIGNED_RETENTION_MS + 60_000)).toEqual([]);
+    expect(await overdue(UNSIGNED_RETENTION_MS + 60_000)).toEqual([]);
     await store.finalizePayment(waiting, transfer("0x2"));
-    expect(await store.purge(at + UNSIGNED_RETENTION_MS + 60_000)).toMatchObject([{ id: waiting, status: "refund_due", payload: null, payloadHash: "ph2", transactionHash: "0x2" }]);
+    expect(await overdue(UNSIGNED_RETENTION_MS - 60_000)).toEqual([]);
+    expect(await overdue(UNSIGNED_RETENTION_MS + 60_000)).toEqual([waiting]);
+    expect(await store.markRefundDue(waiting)).toMatchObject({ status: "refund_due", payload: null, payloadHash: "ph2", transactionHash: "0x2", failureReason: expect.stringMatching(/retention/) });
     expect((await store.recordSigned(waiting, "late", call(at), "0x2")).status).toBe("refund_due");
     await store.close();
   });
-  it("leaves a claimed payment to its payer until it expires, and keeps a paid one that was never served as a refund", async () => {
+  it("leaves a claimed payment to its payer until it expires, and keeps one that was paid but never served for a later retry", async () => {
     const store = await open();
     const { id } = await claimed(store);
     // It is due once a finalized block is past its expiry, whatever our own clock says.
     const due = async (finalizedTime: bigint) => (await store.unresolvedPayments(10, finalizedTime, 3_000_000_000_000)).map((p) => p.id);
     expect(await due(1_999_999_999n)).toEqual([]);
     expect(await due(2_000_000_000n)).toEqual([id]);
-    expect(await store.refundUnserved(id, transfer())).toMatchObject({ status: "refund_due", transactionHash: "0x1", finalizedAt: expect.any(Number) });
+    expect(await store.markSettled(id, transfer())).toMatchObject({ status: "settled", payload: null, transactionHash: "0x1", retainUntil: expect.any(Number) });
+    expect(await store.preparePayment(id, content("1"))).toMatchObject({ status: "settled", payloadHash: "ph1", readAt: 1 });
+    // What was read may grow too old before it is signed.
+    expect(await store.preparePayment(id, { ...content("1"), payloadHash: "newer", readAt: 2 })).toMatchObject({ status: "settled", payloadHash: "newer", readAt: 2 });
     const { id: unspent } = await claimed(store, "2");
     expect(await store.voidPayment(unspent, "expired", "claimed")).toBeNull();
     await store.close();
@@ -221,10 +228,11 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     await store.recordSigned(signed, "{}", call(1000), "0x1");
     await store.finalizePayment(signed, transfer("0xa"));
     expect(await store.findPayment({ id: signed })).toMatchObject({ status: "signed", transactionHash: "0xa", signedTransactionHash: "0x1", finalizedAt: expect.any(Number) });
-    // One that moved before it was signed for cannot be signed for where it was.
+    // The decision for a response stands, even if the payment moved just before that was recorded.
     await store.finalizePayment(waiting, transfer("0xb"));
-    expect(await store.recordSigned(waiting, "{}", call(1000), "0x2")).toMatchObject({ status: "settled", envelope: null, signedTransactionHash: null });
-    expect(await store.recordSigned(waiting, "{}", call(1000), "0xb")).toMatchObject({ status: "signed", transactionHash: "0xb", signedTransactionHash: null });
+    expect(await store.recordSigned(waiting, "{}", call(1000), "0x2")).toMatchObject({ status: "signed", transactionHash: "0xb", signedTransactionHash: "0x2" });
+    await store.finalizePayment(waiting, transfer("0x2"));
+    expect(await store.findPayment({ id: waiting })).toMatchObject({ transactionHash: "0x2", signedTransactionHash: null });
     // Another block is not another transaction.
     await store.recordSigned(still, "{}", call(1000), "0x3");
     await store.finalizePayment(still, { ...transfer("0x3"), blockNumber: "12" });
@@ -238,12 +246,14 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     const store = await open();
     const [a, b] = [await settled(store, "1"), await settled(store, "2")];
     const refund = { refundTransactionHash: "0xr", refundLogIndex: 4 };
-    expect(await store.closeForRefund(a, "x")).toBeNull();
+    expect(await store.giveUp(a, "x")).toBeNull();
     for (const id of [a, b]) await store.finalizePayment(id, transfer(id));
     expect(await store.recordRefund(a, refund)).toBeNull();
-    expect(await store.closeForRefund(a, "x")).toMatchObject({ status: "refund_due", payload: null });
-    expect(await store.closeForRefund(a, "x")).toBeNull();
-    await store.closeForRefund(b, "x");
+    expect(await store.giveUp(a, "x")).toMatchObject({ status: "settled" });
+    expect((await store.overduePayments(10)).map((p) => p.id)).toEqual([a]);
+    expect(await store.markRefundDue(a)).toMatchObject({ status: "refund_due", payload: null, failureReason: "x" });
+    expect(await store.giveUp(a, "x")).toBeNull();
+    await store.markRefundDue(b);
     expect(await store.recordRefund(a, refund)).toMatchObject({ status: "refunded" });
     expect(await store.recordRefund(a, { ...refund, refundLogIndex: 5 })).toBeNull();
     expect(await store.refundTransferUsed("0xr", 4)).toBe(true);

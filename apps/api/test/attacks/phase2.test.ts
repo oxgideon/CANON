@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFileSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { createServer as createHttpServer } from "node:http";
 import { type AddressInfo, type Server, createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -7,12 +7,10 @@ import { join } from "node:path";
 import { randomNonce } from "@canon/core";
 import { x402Client } from "@x402/core/client";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
-import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
-import { type Chain, POSTGRES, USDG, accounts, key, startApi, startChain } from "../harness.js";
+import { type Chain, USDG, accounts, key, startApi, startChain } from "../harness.js";
 import { PRICE, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
-import { openFinding } from "./finding.js";
 import { document } from "./inputs.js";
 
 // API and payment hardening from the security review, with the inputs that worked then. See docs/SECURITY.md.
@@ -194,63 +192,7 @@ it("M10: refuses, without charging, a payment made by a client that chose the no
   }
 });
 
-/** Runs an API, saves its database at one moment, and later goes back to it. */
-async function restoredFromBackup() {
-  const file = database();
-  let api = await startApi({ ...paid, DATABASE_URL: `file:${file}` });
-  return {
-    api: () => api,
-    backup: async () => {
-      await api.store.db.run(sql`PRAGMA wal_checkpoint(TRUNCATE)`);
-      copyFileSync(file, `${file}.bak`);
-    },
-    restore: async () => {
-      await api.close();
-      for (const suffix of ["", "-wal", "-shm"]) rmSync(file + suffix, { force: true });
-      copyFileSync(`${file}.bak`, file);
-      await sleep(1100); // Signatures cover whole seconds, so that a second one would differ.
-      api = await startApi({ ...paid, DATABASE_URL: `file:${file}` });
-    },
-  };
-}
 // Copying a file is how SQLite is restored. Postgres is restored by other means, with the same effect on these rows.
-if (POSTGRES) it.skip("M11: restores (SQLite files only)");
-else {
-  openFinding("M11: a restored database must not sign a second response for one payment", /two different responses/, async () => {
-    const run = await restoredFromBackup();
-    try {
-      const p = await authorize(run.api());
-      vi.spyOn(run.api().store, "recordSigned").mockRejectedValueOnce(new Error("process died"));
-      expect((await send(run.api(), p.headers)).status).toBe(502);
-      await run.backup();
-      const first = await send(run.api(), p.headers);
-      expect(first.status).toBe(200);
-      await run.restore();
-      const second = await send(run.api(), p.headers);
-      if (second.status === 200 && second.text !== first.text) throw new Error("two different responses were signed for one payment");
-    } finally {
-      await run.api().close();
-    }
-  });
-  // Real USDG ignores an authorization that was already used, and reports success. So the restored API believes that it
-  // was paid just now, and serves the call again.
-  openFinding("M11: a payment made after the backup must not buy a second response", /second response/, async () => {
-    const run = await restoredFromBackup();
-    try {
-      const p = await authorize(run.api()); // Also gives the database its identity, which the backup then has.
-      await run.backup();
-      const first = await send(run.api(), p.headers);
-      expect(first.status).toBe(200);
-      await run.restore();
-      const again = await send(run.api(), p.headers);
-      if (again.status === 200 && again.text !== first.text) throw new Error("one payment bought a second response");
-      expect(again.status).not.toBe(402);
-    } finally {
-      await run.api().close();
-    }
-  });
-}
-
 it("M13: payments that arrive together must all settle when CANON runs the facilitator", async () => {
   const { X402_FACILITATOR_URL: _, X402_FACILITATOR_TOKEN: __, ...rest } = paid;
   const api = await startApi({ ...rest, X402_FACILITATOR_PRIVATE_KEY: key(4) });

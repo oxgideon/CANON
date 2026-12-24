@@ -419,7 +419,7 @@ describe("retention and refunds", () => {
       return { p, id: (await row(p)).id };
     };
     const [a, b] = [await pay(), await pay()];
-    expect(await api.store.closeForRefund(b.id, "too early")).toBeNull();
+    expect(await api.store.giveUp(b.id, "too early")).toBeNull();
     await finalize();
     await api.service.maintain();
     const held = async () => (await chain.read("MockUSDG", "MockUSDG", USDG, "balanceOf", [payer.address])) as bigint;
@@ -429,9 +429,10 @@ describe("retention and refunds", () => {
 
     // Thirty days pass for one of them. The operator closes the other early.
     const funds = await held();
-    const due = await api.store.purge(Date.now() + 31 * 86_400_000);
-    expect(due.map((r) => r.id)).toContain(a.id);
-    await api.store.closeForRefund(b.id, "signer lost");
+    const { payments } = api.store.t;
+    await api.store.db.update(payments).set({ retainUntil: Date.now() - 1 }).where(eq(payments.id, a.id));
+    await api.store.giveUp(b.id, "signer lost");
+    await api.service.maintain();
     for (const { p } of [a, b]) {
       expect(await send(p)).toMatchObject({ status: 410, body: { error: { code: "REFUND_DUE", message: expect.stringMatching(/by hand/) } } });
       expect(await row(p)).toMatchObject({ status: "refund_due", payload: null, payloadHash: expect.stringMatching(/^0x/), transactionHash: expect.stringMatching(/^0x/) });

@@ -134,9 +134,9 @@ describe("R2: payments that cannot be taken must not cost CANON lasting work", (
       expect(await rounds(5)).toBeLessThanOrEqual(5); // Only the finalized block itself.
       expect(await rows(api)).toHaveLength(10);
       await chain.test.mine({ blocks: 2 });
-      await rounds(1);
-      // The one that was taken is owed back, and the others are forgotten.
-      expect(await rows(api)).toMatchObject([{ status: "refund_due", payer: accounts.payer.address }]);
+      await rounds(2);
+      // The one that was taken is kept for a retry, and the others are forgotten.
+      expect(await rows(api)).toMatchObject([{ status: "settled", payer: accounts.payer.address }]);
       expect(await rounds(5)).toBeLessThanOrEqual(5);
     } finally {
       await api.close();
@@ -218,13 +218,13 @@ describe("R3: a reorganization must not leave the envelope, receipt and checkpoi
     const api = await startApi(paid);
     try {
       const p = await authorize(api);
-      const recordSigned = api.store.recordSigned.bind(api.store);
+      const saveCandidate = api.store.saveCandidate.bind(api.store);
       const moved = `0x${"cd".repeat(32)}`;
       let signatures = 0;
-      api.store.recordSigned = async (id, ...rest) => {
-        // Housekeeping finds the payment in another transaction just before the signed response is saved.
-        if (!signatures++) await api.store.finalizePayment(id, { transactionHash: moved, transferLogIndex: 0, blockNumber: "1" });
-        return recordSigned(id, ...rest);
+      api.store.saveCandidate = async (candidate) => {
+        // Housekeeping finds the payment in another transaction just before the response is decided on.
+        if (!signatures++) await api.store.finalizePayment(candidate.paymentId, { transactionHash: moved, transferLogIndex: 0, blockNumber: "1" });
+        return saveCandidate(candidate);
       };
       const served = await send(api, p.headers);
       expect(served.status).toBe(200);

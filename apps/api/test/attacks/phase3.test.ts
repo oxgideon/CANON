@@ -129,12 +129,13 @@ openFinding("L3: an unrelated transfer must not be recorded as the refund", /acc
   const api = await startApi(paid);
   try {
     const p = await authorize(api);
-    vi.spyOn(api.store, "recordSigned").mockRejectedValueOnce(new Error("signer lost"));
+    vi.spyOn(api.store, "saveCandidate").mockRejectedValueOnce(new Error("signer lost"));
     await send(api, p.headers);
     const { id } = (await api.store.findPayment({ authorizationKey: p.key }))!;
     await chain.test.mine({ blocks: 3 });
     await api.service.payments?.reconcile();
-    await api.store.closeForRefund(id, "signer lost");
+    await api.store.giveUp(id, "signer lost");
+    await api.service.maintain();
     await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [accounts.stranger.address, PRICE]);
     const { transactionHash } = await chain.send("MockUSDG", "MockUSDG", USDG, "transfer", [accounts.payer.address, PRICE], accounts.stranger);
     const outcome = await recordRefund(api.store, api.service.chain, 1, id, transactionHash).then((row) => row.status, () => "refused");
@@ -164,6 +165,7 @@ openFinding("L6: production must not send tokens or trust data over plain http",
   const production = {
     NODE_ENV: "production", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "https://api.example.com", X402_ENFORCE: "true", X402_PAY_TO: USDG,
     X402_FACILITATOR_TOKEN: "secret", RPC_URL: "https://rpc.example.com", X402_FACILITATOR_URL: "https://facilitator.example.com",
+    DATABASE_URL: "postgres://api@db.example.com/canon", WITNESS_DATABASE_URL: "postgres://api@witness.example.org/canon",
   };
   loadConfig(production);
   for (const name of ["RPC_URL", "X402_FACILITATOR_URL"]) {

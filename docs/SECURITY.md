@@ -37,7 +37,7 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | M2. A caller can escape rate limits by changing address within an IPv6 network | Fixed. An IPv6 /64 is one caller, a /48 together gets the top tier's limit, and a payer can always collect a response already paid for |
 | M3. Looking up a receipt in a full checkpoint freezes the API | Fixed. The tree is built in small steps and kept, and only the needed columns are read. The same goes for making a checkpoint |
 | M4. Slow websites hold up onchain reads | Fixed. Documents from websites have their own queue, with a limit for each caller |
-| M10. Two deployments that share `X402_PAY_TO` can both serve one payment | Open |
+| M10. Two deployments that share `X402_PAY_TO` can both serve one payment | Fixed. The payment nonce names the API address, the deployment and its epoch, and proves who holds the client's secret. Ordinary x402 clients no longer work |
 | M11. Restoring a backup allows a second response, or asks a payer to pay again | Open |
 | M12. Turning payments off strands responses that were paid for | Fixed. Payments on record are always recognised and finished, and nothing new is charged |
 | M13. Payments that arrive together fail at first with self-hosted settlement | Fixed. Each settlement is saved with its own nonce before it is sent, sent again after a crash, and replaced at a higher fee if it gets stuck. A payment that is cancelled on its way counts as failed |

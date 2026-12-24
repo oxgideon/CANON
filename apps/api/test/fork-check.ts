@@ -3,13 +3,11 @@
  * receipt. Reads mainnet but sends nothing to it: every transaction stays in the local copy.
  */
 import { DEFAULT_EQUITIES, createChain, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyEnvelopePayment } from "@canon/core";
-import { x402Client } from "@x402/core/client";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { type Address, createWalletClient, erc20Abi, http } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { loadConfig } from "../src/config.js";
-import { USDG, accounts, key, startApi, startChain } from "./harness.js";
+import { USDG, accounts, key, signPayment, startApi, startChain } from "./harness.js";
 
 const { env, chain: settings } = loadConfig({ ...process.env, X402_ENFORCE: "false" });
 if (env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
@@ -39,8 +37,8 @@ try {
   const unpaid = await fetch(url);
   ensure(unpaid.status === 402, `expected 402, got ${unpaid.status}: ${await unpaid.clone().text()}`);
   const required = decodePaymentRequiredHeader(unpaid.headers.get("payment-required") ?? "");
-  const payment = await new x402Client().register("eip155:4663", new ExactEvmScheme(accounts.payer)).createPaymentPayload(required);
-  const headers = { "payment-signature": encodePaymentSignatureHeader(payment), "x-canon-retrieval-nonce": randomNonce() };
+  const { payload: payment, retrievalNonce } = await signPayment(required);
+  const headers = { "payment-signature": encodePaymentSignatureHeader(payment), "x-canon-retrieval-nonce": retrievalNonce as string };
 
   const paid = await fetch(url, { headers });
   const text = await paid.text();
@@ -72,11 +70,11 @@ try {
   // Attacks from docs/SECURITY.md, which need the real contract to mean anything.
   const pay = async (signature?: { from: Address }, payer = accounts.payer) => {
     const accepted = required.accepts[0]!;
-    const made: any = await new x402Client().register("eip155:4663", new ExactEvmScheme(payer)).createPaymentPayload(required);
+    const { payload: made, retrievalNonce } = await signPayment(required, payer);
     const { authorization } = made.payload;
     // A contract wallet's own code judges the signature, so any bytes will do.
     const payload = signature ? { ...made, accepted, payload: { signature: `0x${"11".repeat(70)}`, authorization: { ...authorization, from: signature.from } } } : made;
-    return { authorization: payload.payload.authorization, signature: payload.payload.signature, headers: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": randomNonce() } };
+    return { authorization: payload.payload.authorization, signature: payload.payload.signature, headers: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": retrievalNonce as string } };
   };
   const contractWallet = async (burn: bigint, onlyWhenReal: boolean) => {
     const from = await chain.deploy("Fixtures", "MockWallet", [burn, onlyWhenReal]);

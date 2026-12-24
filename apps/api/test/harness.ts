@@ -3,8 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
-import { v4PoolId } from "@canon/core";
-import { type Abi, type Address, type Hex, createTestClient, createWalletClient, getAddress, http, publicActions, toHex, zeroAddress } from "viem";
+import { type PaymentTerms, createCanonPayment, v4PoolId } from "@canon/core";
+import { type Abi, type Address, type Hex, type LocalAccount, createTestClient, createWalletClient, getAddress, http, publicActions, toHex, zeroAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import pg from "pg";
 import { buildApp } from "../src/app.js";
@@ -137,6 +137,13 @@ export async function deployMarket(chain: Chain) {
       EQUITY_LISTINGS: JSON.stringify({ AAPL: { token: stock, feed }, OLD: { token: old, feed: staleFeed }, PAUSED: { token: paused, feed: pausedFeed }, WRONG: { token: stock, feed }, EMPTY: { token: stock, feed: accounts.payer.address } }),
     },
   };
+}
+
+/** Signs a payment as a client of CANON should. `seconds` shortens its validity. */
+export async function signPayment(terms: PaymentTerms, payer: LocalAccount = accounts.payer, seconds?: number): Promise<{ payload: any; retrievalNonce: Hex }> {
+  const signing = seconds ? { ...terms, accepts: terms.accepts.map((a) => ({ ...a, maxTimeoutSeconds: seconds })) } : terms;
+  const { payload, retrievalNonce } = await createCanonPayment(signing, payer as never, { chainId: 4663, asset: USDG, maxAmount: 10n ** 9n });
+  return { payload: { ...payload, accepted: terms.accepts[0] }, retrievalNonce };
 }
 
 /** With this set, every API in the tests runs on a real Postgres server instead of SQLite. */

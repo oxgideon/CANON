@@ -1,13 +1,13 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
-import { type CanonicalEnvelope, randomNonce, receiptLeaf, unixSeconds } from "@canon/core";
+import { type CanonicalEnvelope, receiptLeaf, unixSeconds } from "@canon/core";
 import { type Hex, zeroHash } from "viem";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startFacilitator } from "../facilitator.js";
 import { leafOf } from "../../src/checkpoints.js";
 import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "../harness.js";
-import { PRICE, WALLET, authorize, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
+import { PRICE, WALLET, authorize, authorizeAs, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
 
 // Problems that the review of phase 1 found in its fixes, with the inputs that worked then. See docs/SECURITY.md.
 let chain: Chain;
@@ -241,16 +241,13 @@ describe("R4: what a settlement can cost the gas wallet, as docs/SECURITY.md sta
     const { X402_FACILITATOR_URL: _, X402_FACILITATOR_TOKEN: __, ...rest } = paid;
     const api = await startApi({ ...rest, X402_FACILITATOR_PRIVATE_KEY: key(4) });
     try {
-      const terms = await termsOf(api);
-      const { amount, payTo } = terms.accepts[0]!;
       /** Gas used by each settlement for a contract wallet that openly burns `burn`. */
       const settle = async (burn: bigint, times: number) => {
         const from = await chain.deploy("Fixtures", "MockWallet", [burn, false]);
         await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [from, BigInt(times) * PRICE]);
         const used: bigint[] = [];
         for (let i = 0; i < times; i++) {
-          const authorization = { from, to: payTo, value: amount, validAfter: "0", validBefore: String(now() + 100), nonce: randomNonce() };
-          const { status, body } = await send(api, present({ x402Version: 2, resource: terms.resource, accepted: terms.accepts[0], payload: { signature: `0x${"11".repeat(70)}`, authorization } }).headers);
+          const { status, body } = await send(api, (await authorizeAs(from, api)).headers);
           expect(status).toBe(200);
           used.push((await chain.test.getTransactionReceipt({ hash: body.attestation.paymentTransactionHash })).gasUsed);
         }

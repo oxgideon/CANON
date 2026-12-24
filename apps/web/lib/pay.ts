@@ -1,10 +1,8 @@
 "use client";
-import { x402Client } from "@x402/core/client";
-import { encodePaymentSignatureHeader } from "@x402/core/http";
+import { createCanonPayment } from "@canon/core/pay";
 import type { PaymentRequired } from "@x402/core/types";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
 import type { Payment } from "./api";
-import { type EIP1193Provider, createWalletClient, custom, defineChain, toHex } from "viem";
+import { type EIP1193Provider, createWalletClient, custom, defineChain } from "viem";
 
 declare global {
   interface Window {
@@ -37,6 +35,8 @@ export async function signPayment(required: PaymentRequired, explorerUrl: string
     }
   }
   const signer = { address, signTypedData: (message: Record<string, unknown>) => wallet.signTypedData({ account: address, ...message } as never) };
-  const payload = await new x402Client().register(network as `eip155:${number}`, new ExactEvmScheme(signer as never)).createPaymentPayload(required);
-  return { header: encodePaymentSignatureHeader(payload), retrievalNonce: toHex(crypto.getRandomValues(new Uint8Array(32))) };
+  // The visitor sees the token and the amount in the wallet before signing.
+  const terms = required.accepts[0] as { asset: `0x${string}`; amount: string };
+  const { headers, retrievalNonce } = await createCanonPayment(required, signer as never, { chainId: id, asset: terms.asset, maxAmount: BigInt(terms.amount) });
+  return { header: headers["PAYMENT-SIGNATURE"], retrievalNonce };
 }

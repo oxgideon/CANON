@@ -84,9 +84,6 @@ importers:
       '@x402/core':
         specifier: ^2.35.0
         version: 2.35.0
-      '@x402/evm':
-        specifier: ^2.35.0
-        version: 2.35.0(typescript@7.1.2)
       geist:
         specifier: ^1.10.0
         version: 1.10.0(next@16.5.3(@types/node@22.20.8)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
@@ -154,9 +151,6 @@ importers:
       '@x402/core':
         specifier: ^2.35.0
         version: 2.35.0
-      '@x402/evm':
-        specifier: ^2.35.0
-        version: 2.35.0(typescript@7.1.2)
       viem:
         specifier: ^2.58.15
         version: 2.58.15(typescript@7.1.2)(zod@4.6.7)

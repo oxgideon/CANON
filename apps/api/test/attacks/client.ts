@@ -1,10 +1,8 @@
 import { randomNonce } from "@canon/core";
-import { x402Client } from "@x402/core/client";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
 import type { LocalAccount } from "viem";
 import { ACCESS_TYPES } from "../../src/access.js";
-import { type Chain, USDG, accounts } from "../harness.js";
+import { type Chain, USDG, accounts, signPayment } from "../harness.js";
 
 /** A caller of the API who pays with real signatures on the local chain. */
 export const WALLET = `/v1/wallet/state?address=${USDG}`;
@@ -20,7 +18,7 @@ type Base = { url: string };
 
 export const post = (body: string): RequestInit => ({ method: "POST", headers: JSON_HEADERS, body });
 
-export function present(payload: any, retrievalNonce = randomNonce()): Payment {
+export function present(payload: any, retrievalNonce: string = randomNonce()): Payment {
   const { from, nonce } = payload.payload.authorization;
   return {
     payload, key: `eip155:4663:${USDG}:${from}:${nonce}`.toLowerCase(),
@@ -34,9 +32,14 @@ export const termsOf = async (api: Base, path = WALLET, init?: RequestInit) =>
 /** Signs a payment for a request without sending it. `seconds` shortens its validity. */
 export async function authorize(api: Base, path = WALLET, init?: RequestInit, seconds?: number, payer = accounts.payer): Promise<Payment> {
   const terms = await termsOf(api, path, init);
-  const signing = seconds ? { ...terms, accepts: terms.accepts.map((a) => ({ ...a, maxTimeoutSeconds: seconds })) } : terms;
-  const payload = await new x402Client().register("eip155:4663", new ExactEvmScheme(payer)).createPaymentPayload(signing);
-  return present({ ...payload, accepted: terms.accepts[0] });
+  const { payload, retrievalNonce } = await signPayment(terms, payer, seconds);
+  return present(payload, retrievalNonce);
+}
+
+/** A payment from a contract wallet, whose own code judges the signature, so any bytes will do. */
+export async function authorizeAs(from: `0x${string}`, api: Base, path = WALLET): Promise<Payment> {
+  const { payload, retrievalNonce } = await signPayment(await termsOf(api, path), { address: from, signTypedData: async () => `0x${"11".repeat(70)}` } as never);
+  return present(payload, retrievalNonce);
 }
 
 export async function send(api: Base, headers: Record<string, string> = {}, path = WALLET) {

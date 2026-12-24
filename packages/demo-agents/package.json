@@ -14,7 +14,6 @@
     "@canon/core": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@x402/core": "^2.35.0",
-    "@x402/evm": "^2.35.0",
     "viem": "^2.58.15"
   },
   "devDependencies": {

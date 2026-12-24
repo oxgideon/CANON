@@ -1,6 +1,5 @@
 /** Agent 2, over REST: reads a treasury's balances, then checks CANON's newest paid receipt against the chain. */
 import { type Amount, type EndpointPath, ROBINHOOD_DEFAULTS } from "@canon/core";
-import { encodePaymentSignatureHeader } from "@x402/core/http";
 import type { PaymentRequired } from "@x402/core/types";
 import { getAddress, isAddressEqual } from "viem";
 import { API_URL, type Payment, accept, collect, log, main, pay, trustedSigner } from "./shared.js";
@@ -15,7 +14,7 @@ await main(`Treasury auditor (REST): ${treasury}`, async () => {
     let payment: Payment | null = null;
     if (response.status === 402) {
       payment = await pay((await response.json()) as PaymentRequired);
-      const headers = { "PAYMENT-SIGNATURE": encodePaymentSignatureHeader(payment.payload), "X-Canon-Retrieval-Nonce": payment.retrievalNonce };
+      const { headers } = payment;
       response = await collect(async () => {
         const answer = await fetch(url, { headers }).catch(() => null);
         return answer && ![409, 502].includes(answer.status) ? answer : null;

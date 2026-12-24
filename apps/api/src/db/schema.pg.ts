@@ -90,3 +90,10 @@ export const gasTransactions = pgTable("gas_transactions", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 }, (t) => [uniqueIndex("gas_transactions_nonce_unique").on(t.wallet, t.nonce, t.attempt), index("gas_transactions_status_idx").on(t.wallet, t.status)]);
+
+export const deployment = pgTable("deployment", {
+  id: text("id").primaryKey(),
+  epoch: text("epoch").notNull(),
+  only: integer("only").notNull().unique(),
+  createdAt: integer("created_at").notNull(),
+});

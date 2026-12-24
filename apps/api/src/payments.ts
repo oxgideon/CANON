@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { type ChainContext, CanonError, type EndpointPath, amountFromUnits, matchPayment, rpc } from "@canon/core";
+import { type ChainContext, CanonError, type EndpointPath, PAYMENT_SCHEME, type PaymentBinding, TRANSFER_WITH_AUTHORIZATION, amountFromUnits, matchPayment, paymentNonce, rpc } from "@canon/core";
 import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError } from "@x402/core/types";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
@@ -49,6 +49,8 @@ const PAYMENT_TIMEOUT_SECONDS = 120;
 /** Longer authorizations are refused, so that the fate of every payment is known within this time. */
 const MAX_VALIDITY_SECONDS = 900;
 const LOG_WINDOW = 9_000n;
+/** How far back to look for a payment that was taken before CANON first saw it. About 3.5 hours at 0.12 seconds a block. */
+const MAX_LOOKBACK = 12n * LOG_WINDOW;
 /** How many payments one payer can have open without holding enough USDG for all of them. */
 const MAX_UNCOVERED = 10;
 
@@ -82,12 +84,6 @@ type Outcome =
   | { status: "unused" };
 
 type Finalized = Pick<Block, "timestamp"> & { number: bigint };
-const TRANSFER_TYPES = {
-  TransferWithAuthorization: [
-    { name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" },
-    { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" },
-  ],
-} as const;
 /** Open payments looked at together, and at most in one round. */
 const [RECONCILE_WIDTH, RECONCILE_BATCH, RECONCILE_ROUNDS] = [10, 100, 10];
 
@@ -100,6 +96,7 @@ export class PaymentGate {
   /** Set if CANON settles with its own gas wallet. */
   readonly #sender: GasSender | null;
   #ready: Promise<void> | null = null;
+  #identity: Promise<{ id: string; epoch: string }> | null = null;
 
   constructor(
     readonly config: Config,
@@ -165,7 +162,17 @@ export class PaymentGate {
     }
   }
 
-  #requirements(units: bigint, payTo: string): Promise<PaymentRequirements[]> {
+  /** What a payment has to name to be taken here. */
+  async #binding(): Promise<PaymentBinding> {
+    const { id, epoch } = await (this.#identity ??= this.store.deployment().catch((error) => {
+      this.#identity = null;
+      throw error;
+    }));
+    return { scheme: PAYMENT_SCHEME, api: this.config.publicUrl, deployment: id, epoch };
+  }
+
+  async #requirements(units: bigint, payTo: string): Promise<PaymentRequirements[]> {
+    const canon = await this.#binding();
     return this.#server.buildPaymentRequirements({
       scheme: "exact",
       network: this.network,
@@ -173,7 +180,7 @@ export class PaymentGate {
       price: {
         amount: units.toString(),
         asset: this.config.chain.usdg,
-        extra: { name: this.config.env.X402_ASSET_NAME, version: this.config.env.X402_ASSET_VERSION },
+        extra: { name: this.config.env.X402_ASSET_NAME, version: this.config.env.X402_ASSET_VERSION, canon },
       },
       maxTimeoutSeconds: PAYMENT_TIMEOUT_SECONDS,
     });
@@ -202,7 +209,7 @@ export class PaymentGate {
   async open(input: PaidRequest): Promise<HeldPayment | null> {
     if (input.payment === undefined) {
       if (input.units === 0n) return null;
-      throw await this.#demand(input, `This call costs ${amountFromUnits(input.units, 6).decimal} USDG. Send a secret retrieval nonce of your own with the payment (X-Canon-Retrieval-Nonce over REST, _meta["canon/retrieval-nonce"] over MCP)`);
+      throw await this.#demand(input, `This call costs ${amountFromUnits(input.units, 6).decimal} USDG. The payment nonce must be made from a secret retrieval nonce of your own, which you send with the payment. createCanonPayment in @canon/core does this; see ${this.config.publicUrl}/llms.txt`);
     }
     if (!this.enforced && !(await this.store.findPayment({ authorizationKey: this.keyOf(input.payment) ?? "" }))) return null;
     const payload = input.payment as PaymentPayload;
@@ -226,22 +233,35 @@ export class PaymentGate {
       if (input.units === 0n) return null;
       const refuse = (reason: string) => this.#demand(input, reason);
       await this.ready();
-      const requirements = this.#server.findMatchingRequirements(await this.#requirements(input.units, this.#payTo), payload);
-      if (!requirements || !isAddressEqual(authorization.to, this.#payTo) || authorization.value !== input.units) throw await refuse("The payment does not match the current terms");
+      if (!isAddressEqual(authorization.to, this.#payTo)) throw await refuse("The payment does not match the current terms");
       if (!(await this.#genuine(signature as Hex, authorization))) throw await refuse("The payment signature is not valid");
+      const binding = await this.#binding();
+      const requirements = this.#server.findMatchingRequirements(await this.#requirements(input.units, this.#payTo), payload);
+      const bound = paymentNonce(binding, retrievalNonce) === nonce;
+      if (!bound || !requirements || authorization.value !== input.units) {
+        // It was taken, by another deployment or by this one before it lost its records. Asking for another payment
+        // would be wrong, and so would serving it.
+        if (await this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })) {
+          this.log.warn({ payer, authorizationNonce: nonce }, "someone presented a payment that was taken but is not on record here");
+          throw new CanonError("PAYMENT_HELD", `This payment was already taken, but it is not on record here for this request. Do not sign another one. If it was yours, ask the operator to look into authorization nonce ${nonce}`);
+        }
+        throw await refuse(bound ? "The payment does not match the current terms" : "The payment nonce was not made from these terms and your retrieval nonce. It was not charged");
+      }
       if (authorization.validBefore > BigInt(Math.floor(Date.now() / 1000) + MAX_VALIDITY_SECONDS)) throw await refuse(`The authorization must expire within ${MAX_VALIDITY_SECONDS} seconds`);
       // A payment is kept until the chain has decided it, so one that cannot be taken now is not accepted at all. No
       // facilitator has seen it yet. One that was taken already has to be looked into, whatever is left in the wallet.
       const [head, balance, spent] = await Promise.all([rpc(this.chain.client.getBlockNumber({ cacheTime: 0 })), this.#balance(payer), this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })]);
       if (!spent && authorization.validBefore <= BigInt(Math.floor(Date.now() / 1000))) throw await refuse("The authorization has expired");
       if (!spent && balance < authorization.value) throw await refuse("The payer does not hold enough USDG");
+      const from = spent ? await this.#spentIn(payer, nonce, head) : head;
+      if (from === null) throw new CanonError("PAYMENT_HELD", `This payment was taken too long ago to be served now. Do not sign another one. Ask the operator to look into authorization nonce ${nonce}`);
       const created = await this.store.claimPayment(
         {
           payer, authorizationNonce: nonce, authorizationKey, signatureHash, requestHash: input.requestHash, retrievalHash,
           endpoint: input.endpoint, network: requirements.network, asset: requirements.asset, payTo: requirements.payTo, amountUnits: requirements.amount,
           validBefore: Number(authorization.validBefore),
           // A margin, because another RPC node may be a few blocks behind this one.
-          claimedAtBlock: (head > 100n ? head - 100n : 0n).toString(),
+          claimedAtBlock: (from > 100n ? from - 100n : 0n).toString(),
         },
         lease,
       );
@@ -294,7 +314,7 @@ export class PaymentGate {
     const { env, chain } = this.config;
     const typed = {
       domain: { name: env.X402_ASSET_NAME, version: env.X402_ASSET_VERSION, chainId: chain.chainId, verifyingContract: chain.usdg },
-      types: TRANSFER_TYPES, primaryType: "TransferWithAuthorization" as const, message, signature,
+      types: TRANSFER_WITH_AUTHORIZATION, primaryType: "TransferWithAuthorization" as const, message, signature,
     };
     if (signature.length === 132 && isAddressEqual(await recoverTypedDataAddress(typed).catch(() => zeroAddress), message.from)) return true;
     // Otherwise only a contract wallet can say.
@@ -324,6 +344,18 @@ export class PaymentGate {
     }
     await held.release();
     throw await this.#demand(input, `Payment verification failed: ${reason}`);
+  }
+
+  /** The block in which an authorization was used or cancelled before CANON first saw it. Null if that is too long ago. */
+  async #spentIn(authorizer: Address, nonce: Hex, head: bigint): Promise<bigint | null> {
+    const { client } = this.chain;
+    for (let to = head; to >= 0n && head - to < MAX_LOOKBACK; to -= LOG_WINDOW) {
+      const range = { address: this.config.chain.usdg, abi: usdgAbi, args: { authorizer, nonce }, fromBlock: to >= LOG_WINDOW ? to - LOG_WINDOW + 1n : 0n, toBlock: to } as const;
+      const [used, cancelled] = await rpc(Promise.all([client.getContractEvents({ ...range, eventName: "AuthorizationUsed" }), client.getContractEvents({ ...range, eventName: "AuthorizationCanceled" })]));
+      const event = used[0] ?? cancelled[0];
+      if (event) return event.blockNumber;
+    }
+    return null;
   }
 
   #balance(payer: Address): Promise<bigint> {

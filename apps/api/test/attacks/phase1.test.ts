@@ -2,12 +2,11 @@ import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_PARSER_LIMITS, createParser, randomNonce } from "@canon/core";
-import type { Address } from "viem";
+import { DEFAULT_PARSER_LIMITS, createParser } from "@canon/core";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
 import { type Api, type Chain, USDG, accounts, deployMarket, key, startApi, startChain } from "../harness.js";
-import { PRICE, type Payment, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
+import { PRICE, type Payment, WALLET, authorize, authorizeAs, longestFreeze, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
 import { boot } from "./process.js";
 import { SLOW_DOCUMENTS, WIDE_JSON } from "./inputs.js";
 
@@ -85,17 +84,12 @@ describe("H2: small documents must not freeze the API", () => {
 
 describe("H4: a payer must not be able to drain the gas wallet", () => {
   /** A payment from a contract wallet, whose signature can be anything because its own code checks it. */
-  async function fromContract(api: { url: string }, burn: bigint, hide = false) {
-    const from = await chain.deploy("Fixtures", "MockWallet", [burn, hide]);
-    await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [from, 100_000n]);
-    const terms = await termsOf(api);
-    const now = Math.floor(Date.now() / 1000);
-    const { amount, payTo } = terms.accepts[0]!;
-    return present({
-      x402Version: 2, resource: terms.resource, accepted: terms.accepts[0],
-      payload: { signature: `0x${"11".repeat(70)}`, authorization: { from, to: payTo as Address, value: amount, validAfter: "0", validBefore: String(now + 100), nonce: randomNonce() } },
-    });
+  async function contractWallet(burn: bigint, onlyWhenReal = false) {
+    const from = await chain.deploy("Fixtures", "MockWallet", [burn, onlyWhenReal]);
+    await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [from, 1_000_000n]);
+    return from;
   }
+  const fromContract = async (api: { url: string }, burn: bigint) => authorizeAs(await contractWallet(burn), api);
   const spentOnGas = async (work: () => Promise<unknown>) => {
     const wallet = { address: accounts.facilitator.address };
     const before = await chain.test.getBalance(wallet);
@@ -116,11 +110,17 @@ describe("H4: a payer must not be able to drain the gas wallet", () => {
   it("a contract wallet that behaves only in simulations costs about one transfer a time, and is soon refused", async () => {
     const api = await startApi(selfHosted);
     try {
-      const p = await fromContract(api, 28_000_000n, true);
+      const wallet = await contractWallet(28_000_000n, true);
       const costs: bigint[] = [];
-      for (let i = 0; i < 6; i++) costs.push(await spentOnGas(() => send(api, p.headers)));
-      for (const gas of costs.slice(0, 3)) expect(gas).toBeLessThan(120_000n);
-      expect(costs[0]).toBeGreaterThan(0n);
+      for (let i = 0; i < 6; i++) {
+        const p = await authorizeAs(wallet, api);
+        // Asking again with the same payment does not send it again.
+        costs.push(await spentOnGas(async () => (await send(api, p.headers), await send(api, p.headers))));
+      }
+      for (const gas of costs.slice(0, 3)) {
+        expect(gas).toBeGreaterThan(0n);
+        expect(gas).toBeLessThan(120_000n);
+      }
       expect(costs.slice(3)).toEqual([0n, 0n, 0n]);
     } finally {
       await api.close();

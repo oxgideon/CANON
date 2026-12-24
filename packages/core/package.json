@@ -11,6 +11,10 @@
     "./verify": {
       "types": "./dist/verify.d.ts",
       "default": "./dist/verify.js"
+    },
+    "./pay": {
+      "types": "./dist/chain/x402.d.ts",
+      "default": "./dist/chain/x402.js"
     }
   },
   "scripts": {

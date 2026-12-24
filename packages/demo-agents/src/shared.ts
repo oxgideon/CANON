@@ -1,7 +1,5 @@
-import { type CanonicalEnvelope, type EndpointPath, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, randomNonce, useEnvironmentProxy, verifyCanonicalEnvelope } from "@canon/core";
-import { x402Client } from "@x402/core/client";
-import type { PaymentPayload, PaymentRequired } from "@x402/core/types";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
+import { type CanonPayment as Payment, type CanonicalEnvelope, type EndpointPath, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, createCanonPayment, useEnvironmentProxy, verifyCanonicalEnvelope } from "@canon/core";
+import type { PaymentRequired } from "@x402/core/types";
 import { type Hex, isAddressEqual } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
@@ -12,6 +10,7 @@ const NETWORK = `eip155:${ROBINHOOD_CHAIN_ID}` as const;
 const account = env("AGENT_PRIVATE_KEY") ? privateKeyToAccount(env("AGENT_PRIVATE_KEY") as Hex) : null;
 const maxPerCall = BigInt(amountFromDecimal(env("AGENT_MAX_USDG_PER_CALL") ?? "0.05", 6).units);
 const guard = new ReplayGuard();
+export type { Payment };
 
 export const log = (step: string, detail: string) => console.log(`  ${step.padEnd(12)} ${detail}`);
 
@@ -26,13 +25,10 @@ export async function trustedSigner(): Promise<string> {
   return signer.address;
 }
 
-export interface Payment {
-  payload: PaymentPayload;
-  /** Secret. Whoever has it and the payment can fetch the response, so a real agent saves both before sending them. */
-  retrievalNonce: string;
-}
-
-/** Signs a payment only if it is USDG on the expected chain and within the agent's own limit. */
+/**
+ * Signs a payment only if it is USDG on the expected chain and within the agent's own limit. The result holds a secret:
+ * whoever has it can fetch the response. So a real agent saves it before sending it, and shows it to nobody.
+ */
 export async function pay(required: PaymentRequired): Promise<Payment> {
   if (!account) throw new Error("This API requires payment. Set AGENT_PRIVATE_KEY to a wallet that holds USDG.");
   const terms = required.accepts.find((t) => t.network === NETWORK && t.scheme === "exact" && isAddressEqual(t.asset as Hex, ROBINHOOD_DEFAULTS.usdg));
@@ -40,8 +36,7 @@ export async function pay(required: PaymentRequired): Promise<Payment> {
   const price = amountFromUnits(BigInt(terms.amount), 6).decimal;
   if (BigInt(terms.amount) > maxPerCall) throw new Error(`Price ${price} USDG is over this agent's limit per call`);
   log("payment", `authorizing ${price} USDG from ${account.address}`);
-  const payload = await new x402Client().register(NETWORK, new ExactEvmScheme(account)).createPaymentPayload({ ...required, accepts: [terms] });
-  return { payload, retrievalNonce: randomNonce() };
+  return createCanonPayment(required, account, { chainId: ROBINHOOD_CHAIN_ID, asset: ROBINHOOD_DEFAULTS.usdg, maxAmount: maxPerCall });
 }
 
 /**
@@ -64,7 +59,7 @@ export async function accept(value: unknown, signer: string, expected: { endpoin
   if (!check.valid) throw new Error(`Rejected response: ${check.reason}`);
   const envelope = value as CanonicalEnvelope;
   if (envelope.endpoint !== expected.endpoint) throw new Error(`Rejected response: expected ${expected.endpoint}, got ${envelope.endpoint}`);
-  const paidWith = (expected.payment?.payload.payload.authorization as { nonce: string } | undefined)?.nonce ?? null;
+  const paidWith = expected.payment?.payload.payload.authorization.nonce ?? null;
   if (envelope.attestation.paymentAuthorizationNonce !== paidWith) throw new Error("Rejected response: it names a different payment");
   for (const [name, wanted] of Object.entries(expected.request))
     if (envelope.request[name] !== wanted) throw new Error(`Rejected response: it answers a different ${name}`);

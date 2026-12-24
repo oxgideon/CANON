@@ -173,6 +173,15 @@ export class Store {
     await this.db.select({ n: count() }).from(this.t.checkpoints);
   }
 
+  /** Which deployment this database belongs to. Made up once, when it is first used for payments. */
+  async deployment(): Promise<{ id: string; epoch: string }> {
+    const { deployment } = this.t;
+    await this.db.insert(deployment).values({ id: randomUUID(), epoch: randomUUID(), only: 1, createdAt: Date.now() }).onConflictDoNothing();
+    const [row] = await this.db.select().from(deployment);
+    if (!row) throw new Error("the deployment has no identity");
+    return row;
+  }
+
   /** Returns false if the nonce was ever used. */
   async claimNonce(nonce: string): Promise<boolean> {
     const rows = await this.db.insert(this.t.nonces).values({ nonce, createdAt: Date.now() }).onConflictDoNothing().returning();

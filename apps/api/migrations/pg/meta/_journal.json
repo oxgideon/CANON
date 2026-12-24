@@ -36,6 +36,13 @@
       "when": 1798139495871,
       "tag": "0004_gas_transactions",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798139974028,
+      "tag": "0005_deployment_identity",
+      "breakpoints": true
     }
   ]
 }

@@ -1,14 +1,12 @@
 import { randomNonce, verifyCanonicalEnvelope, verifyMerkleProof } from "@canon/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { x402Client } from "@x402/core/client";
 import { decodePaymentRequiredHeader, decodePaymentResponseHeader, encodePaymentSignatureHeader } from "@x402/core/http";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
 import type { Hex, LocalAccount } from "viem";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ACCESS_TYPES } from "../src/access.js";
 import { startFacilitator } from "./facilitator.js";
-import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "./harness.js";
+import { type Api, type Chain, USDG, accounts, key, signPayment, startApi, startChain } from "./harness.js";
 
 let chain: Chain;
 let api: Api;
@@ -27,14 +25,13 @@ afterAll(async () => {
 });
 
 const path = `/v1/wallet/state?address=${USDG}`;
-const payerClient = (account: LocalAccount = accounts.payer) => new x402Client().register("eip155:4663", new ExactEvmScheme(account));
 const balance = (address: string) => chain.read("MockUSDG", "MockUSDG", USDG, "balanceOf", [address]) as Promise<bigint>;
 const stats = async () => (await (await fetch(`${api.url}/v1/stats`)).json()) as any;
 const get = (headers: Record<string, string> = {}, target = path, base = api.url) => fetch(base + target, { headers });
 async function authorize(target = path, account?: LocalAccount, base = api.url) {
   const terms = decodePaymentRequiredHeader((await get({}, target, base)).headers.get("payment-required") as string);
-  const payload = await payerClient(account).createPaymentPayload(terms);
-  return { terms, payload, header: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": randomNonce() } };
+  const { payload, retrievalNonce } = await signPayment(terms, account);
+  return { terms, payload, header: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": retrievalNonce as string } };
 }
 const authorizationKey = (payload: any) => `eip155:4663:${USDG}:${payload.payload.authorization.from}:${payload.payload.authorization.nonce}`.toLowerCase();
 
@@ -75,8 +72,8 @@ describe("x402 over REST", () => {
   });
   it("rejects altered terms, forged signatures, poor payers and junk", async () => {
     const before = await balance(chain.vault);
-    const { payload } = await authorize();
-    const send = (p: object) => get({ "payment-signature": encodePaymentSignatureHeader(p as typeof payload), "x-canon-retrieval-nonce": `0x${"5e".repeat(32)}` });
+    const { payload, header } = await authorize();
+    const send = (p: object) => get({ ...header, "payment-signature": encodePaymentSignatureHeader(p as typeof payload) });
     expect((await send({ ...payload, accepted: { ...payload.accepted, amount: "1" } })).status).toBe(402);
     const inner = payload.payload as { signature: string; authorization: Record<string, string> };
     // Terms claim the full price while the signed authorization is changed underneath them.
@@ -312,10 +309,10 @@ describe("mcp", () => {
     const call = { name: "canon_wallet_state", arguments: { address: accounts.payer.address, tokens: [USDG] } };
     const unpaid = await client.callTool(call);
     expect(unpaid).toMatchObject({ isError: true, structuredContent: { x402Version: 2 } });
-    const payment = await payerClient().createPaymentPayload(unpaid.structuredContent as any);
+    const { payload: payment, retrievalNonce } = await signPayment(unpaid.structuredContent as any);
     const open = await client.callTool({ ...call, _meta: { "x402/payment": payment } });
     expect(open).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/retrieval nonce/) }] });
-    const _meta = { "x402/payment": payment, "canon/retrieval-nonce": randomNonce() };
+    const _meta = { "x402/payment": payment, "canon/retrieval-nonce": retrievalNonce as string };
     const paid = await client.callTool({ ...call, _meta });
     expect((await client.callTool({ ...call, _meta })).structuredContent).toEqual(paid.structuredContent);
     const wrong = await client.callTool({ ...call, _meta: { ..._meta, "canon/retrieval-nonce": randomNonce() } });

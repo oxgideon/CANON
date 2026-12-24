@@ -4,23 +4,17 @@ import { Code } from "./code";
 
 export const mcpConfig = JSON.stringify({ mcpServers: { canon: { type: "http", url: `${API_URL}/mcp` } } }, null, 2);
 export const cliConfig = `claude mcp add --transport http canon ${API_URL}/mcp`;
-export const x402Example = `import { randomBytes } from "node:crypto";
-import { x402Client } from "@x402/core/client";
-import { encodePaymentSignatureHeader } from "@x402/core/http";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
+export const x402Example = `import { createCanonPayment } from "@canon/core/pay";
 import { verifyCanonicalEnvelope } from "@canon/core/verify";
 import { privateKeyToAccount } from "viem/accounts";
 
 const account = privateKeyToAccount(process.env.AGENT_PRIVATE_KEY);
-const client = new x402Client().register("eip155:4663", new ExactEvmScheme(account));
 const url = "${API_URL}/v1/quote?symbol=AAPL";
 
-const terms = await (await fetch(url)).json(); // the 402 response: check the price before you sign
-const payment = await client.createPaymentPayload(terms);
-const headers = {
-  "PAYMENT-SIGNATURE": encodePaymentSignatureHeader(payment),
-  "X-Canon-Retrieval-Nonce": "0x" + randomBytes(32).toString("hex"), // your secret
-};
+const terms = await (await fetch(url)).json(); // the 402 response
+const usdg = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
+// Signs only for this token and chain, and at most 0.01 USDG. The headers hold your secret retrieval nonce.
+const { headers } = await createCanonPayment(terms, account, { chainId: 4663, asset: usdg, maxAmount: 10_000n });
 // Save url and headers here. Repeating them returns the same response and is never charged twice.
 let response;
 for (let tries = 0; tries < 20; tries++) {
@@ -49,7 +43,7 @@ export function Integration() {
       </div>
       <div className="stack">
         <h3>Pay per call with x402</h3>
-        <p>Sign one USDG authorization, then repeat the same request until it is answered. Clients that sign a new payment on each retry can pay twice.</p>
+        <p>Sign one USDG authorization, then repeat the same request until it is answered. Clients that sign a new payment on each retry can pay twice. An ordinary x402 client does not work here, because the payment nonce has to name this deployment.</p>
         <Code text={x402Example} label="x402 example" />
       </div>
     </div>

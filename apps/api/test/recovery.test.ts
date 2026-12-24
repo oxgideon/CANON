@@ -5,16 +5,14 @@ import { join } from "node:path";
 import { type CanonicalEnvelope, randomNonce, verifyCanonicalEnvelope, verifyEnvelopePayment } from "@canon/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { x402Client } from "@x402/core/client";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
-import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { eq } from "drizzle-orm";
 import { type Address, type Hex, encodeFunctionData, erc20Abi, parseAbi, parseSignature } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { PaymentRow, Store } from "../src/db/store.js";
 import { recordRefund } from "../src/refunds.js";
 import { startFacilitator } from "./facilitator.js";
-import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "./harness.js";
+import { type Api, type Chain, USDG, accounts, key, signPayment, startApi, startChain } from "./harness.js";
 
 // Everything that can go wrong between asking and receiving. The chain, signatures and settlements are real, on a local chain.
 const PRICE = 2000n;
@@ -61,9 +59,7 @@ interface Payment {
 }
 async function authorize(path = walletPath(), base = api, seconds?: number): Promise<Payment> {
   const terms = decodePaymentRequiredHeader((await fetch(base.url + path)).headers.get("payment-required") as string);
-  const signing = seconds ? { ...terms, accepts: terms.accepts.map((a) => ({ ...a, maxTimeoutSeconds: seconds })) } : terms;
-  const payload: any = { ...(await new x402Client().register("eip155:4663", new ExactEvmScheme(payer)).createPaymentPayload(signing)), accepted: terms.accepts[0] };
-  const secret = randomNonce();
+  const { payload, retrievalNonce: secret } = await signPayment(terms, payer, seconds);
   const { nonce, from } = payload.payload.authorization;
   return { path, payload, secret, nonce, headers: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": secret }, key: `eip155:4663:${USDG}:${from}:${nonce}`.toLowerCase() };
 }

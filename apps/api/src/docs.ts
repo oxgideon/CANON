@@ -46,7 +46,7 @@ export function openApi(config: Config): Json {
           200: { description: "Signed envelope. X-Canon-Receipt holds the receipt id; PAYMENT-RESPONSE describes the settlement if the call was paid.", content: content({ allOf: [ref("CanonicalEnvelope"), { type: "object", properties: { endpoint: { const: endpoint.path }, data: jsonSchema(DATA_SCHEMAS[endpoint.path]) } }] }) },
           402: { description: "Payment required. The PAYMENT-REQUIRED header and the body hold the x402 terms.", content: content({ type: "object" }) },
           403: { description: "This payment was made for a different request or with a different retrieval nonce", content: content(ref("Error")) },
-          409: { description: "This payment is still being processed. Retry it after Retry-After seconds", content: content(ref("Error")) },
+          409: { description: "This payment is still being processed: retry it after Retry-After seconds. Or (PAYMENT_HELD) it waits for the operator: do not sign another", content: content(ref("Error")) },
           410: { description: "Paid, but no longer retrievable: the response expired (RESPONSE_EXPIRED) or a refund is due (REFUND_DUE). Never charged again", content: content(ref("Error")) },
           502: { description: "A source returned something unusable, or (PAYMENT_ERROR) the payment could not be completed yet: retry the same payment, do not sign another", content: content(ref("Error")) },
           ...errors,
@@ -128,6 +128,8 @@ ${config.env.X402_ENFORCE ? "Payment is required." : "Payment is currently not r
 
 Every paid request also needs a retrieval nonce: a random 32-byte secret of your own (0x and 64 lowercase hex digits), in the X-Canon-Retrieval-Nonce header or \`_meta["canon/retrieval-nonce"]\`. Make a new one for each payment and store both before you send them.
 
-If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repeat the same request with the same payment and the same retrieval nonce. You get the same response and are not charged again. Sign a new payment only after a 402. An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
+The payment must commit to that secret and to this deployment, so that nobody else can use it. The 402 terms hold \`extra.canon\` with \`api\`, \`deployment\` and \`epoch\`. The EIP-3009 nonce must be keccak256(abi.encode("CANON payment/1", api, deployment, epoch, retrievalNonce)), with the types (string, string, string, string, bytes32). \`createCanonPayment\` in @canon/core/pay does this. An ordinary x402 client picks a random nonce, which is refused without a charge.
+
+If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repeat the same request with the same payment and the same retrieval nonce. You get the same response and are not charged again. Sign a new payment only after a 402. PAYMENT_HELD means that the payment waits for the operator: do not sign another. An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
 `;
 }

@@ -5,11 +5,13 @@ import { type AddressInfo, type Server, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomNonce } from "@canon/core";
+import { x402Client } from "@x402/core/client";
+import { ExactEvmScheme } from "@x402/evm/exact/client";
 import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
 import { type Chain, POSTGRES, USDG, accounts, key, startApi, startChain } from "../harness.js";
-import { PRICE, WALLET, authorize, longestFreeze, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
+import { PRICE, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
 import { openFinding } from "./finding.js";
 import { document } from "./inputs.js";
 
@@ -133,18 +135,62 @@ it("M4: slow documents must not hold up onchain reads", async () => {
   }
 }, 30_000);
 
-openFinding("M10: one payment must not be served by two deployments that share an address", /served by both/, async () => {
+it("M10: one payment must not be served by two deployments that share an address", async () => {
   const [a, b] = [await startApi(paid), await startApi(paid)];
   try {
     const before = await vaultBalance(chain);
     for (let i = 0; i < 5; i++) {
       const p = await authorize(a);
-      const answers = await Promise.all([send(a, p.headers), send(b, { ...p.headers, "x-canon-retrieval-nonce": randomNonce() })]);
-      if (answers.every((r) => r.status === 200)) throw new Error(`${(await vaultBalance(chain)) - before} units were charged and the call was served by both`);
+      const stolen = { ...p.headers, "x-canon-retrieval-nonce": randomNonce() };
+      // Neither the payer nor a stranger gets anything from the other deployment, before or after it is taken.
+      const [own, theirs, others] = await Promise.all([send(a, p.headers), send(b, p.headers), send(b, stolen)]);
+      expect([own.status, [402, 409].includes(theirs.status), [402, 409].includes(others.status)]).toEqual([200, true, true]);
+      for (const headers of [p.headers, stolen]) {
+        const late = await send(b, headers);
+        // Asking for another payment would make the payer pay twice.
+        expect([late.status, late.body.error.code, late.body.error.message]).toEqual([409, "PAYMENT_HELD", expect.stringMatching(/Do not sign another/)]);
+      }
     }
+    expect((await vaultBalance(chain)) - before).toBe(5n * PRICE);
+    expect(await b.store.db.select().from(b.store.t.payments)).toHaveLength(0);
   } finally {
     await a.close();
     await b.close();
+  }
+});
+
+it("M10: a payment that CANON first sees after it was taken needs the payer's secret, and is found however it is old", async () => {
+  const api = await startApi(paid);
+  try {
+    const [p, old] = [await authorize(api), await authorize(api)];
+    const { transactionHash } = await submitDirectly(chain, p);
+    // Everything about the payment is public now, except the secret.
+    expect((await send(api, { ...p.headers, "x-canon-retrieval-nonce": randomNonce() })).body.error.code).toBe("PAYMENT_HELD");
+    await chain.test.mine({ blocks: 300 });
+    const answer = await send(api, p.headers);
+    expect([answer.status, answer.body.attestation?.paymentTransactionHash]).toEqual([200, transactionHash]);
+    // Beyond the blocks that are searched, it is refused at once and leaves nothing behind that is checked for ever.
+    // Stands in for 108,000 more blocks: the search ends without having found the event.
+    await submitDirectly(chain, old);
+    vi.spyOn(api.service.chain.client, "getContractEvents").mockResolvedValue([] as never);
+    expect((await send(api, old.headers)).body.error).toMatchObject({ code: "PAYMENT_HELD", message: expect.stringMatching(/too long ago/) });
+    expect(await api.store.findPayment({ authorizationKey: old.key })).toBeNull();
+  } finally {
+    await api.close();
+  }
+}, 60_000);
+
+it("M10: refuses, without charging, a payment made by a client that chose the nonce itself", async () => {
+  const api = await startApi(paid);
+  try {
+    const terms = await termsOf(api);
+    const payload = await new x402Client().register("eip155:4663", new ExactEvmScheme(accounts.payer)).createPaymentPayload(terms);
+    const before = await vaultBalance(chain);
+    const answer = await send(api, present(payload).headers);
+    expect([answer.status, answer.body.error]).toEqual([402, expect.stringMatching(/nonce was not made from these terms/)]);
+    expect(await vaultBalance(chain)).toBe(before);
+  } finally {
+    await api.close();
   }
 });
 
@@ -191,8 +237,8 @@ else {
   openFinding("M11: a payment made after the backup must not buy a second response", /second response/, async () => {
     const run = await restoredFromBackup();
     try {
+      const p = await authorize(run.api()); // Also gives the database its identity, which the backup then has.
       await run.backup();
-      const p = await authorize(run.api());
       const first = await send(run.api(), p.headers);
       expect(first.status).toBe(200);
       await run.restore();

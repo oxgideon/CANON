@@ -67,9 +67,9 @@ export default function Page() {
           </section>
           <section id="payment" className="stack">
             <h2>Payment</h2>
-            <p>Paid calls use x402 version 2 with the <code>exact</code> scheme and USDG. An unpaid request gets a 402 response with terms in the <code>PAYMENT-REQUIRED</code> header. Sign them and retry with <code>PAYMENT-SIGNATURE</code> and <code>X-Canon-Retrieval-Nonce</code>. The response then includes <code>PAYMENT-RESPONSE</code> with the transaction hash.</p>
-            <p>The retrieval nonce is a random 32-byte secret that you make for each payment: <code>0x</code> and 64 lowercase hex digits. Over MCP it goes in <code>_meta["canon/retrieval-nonce"]</code>. Without one, a paid request is refused and not charged. Payments are public onchain, so this secret is what proves that a response is yours.</p>
-            <p>You are charged only after the exact response has been saved. If the reply is lost, repeat the same request with the same payment and nonce until the response expires. You get the same bytes and are not charged again. Sign a new payment only after another 402.</p>
+            <p>Paid calls use x402 version 2 with the <code>exact</code> scheme and USDG. An unpaid request gets a 402 response with terms in the <code>PAYMENT-REQUIRED</code> header. Sign them with <code>createCanonPayment</code> from <code>@canon/core/pay</code>, and retry with <code>PAYMENT-SIGNATURE</code> and <code>X-Canon-Retrieval-Nonce</code>. The response then includes <code>PAYMENT-RESPONSE</code> with the transaction hash.</p>
+            <p>The retrieval nonce is a random 32-byte secret that you make for each payment: <code>0x</code> and 64 lowercase hex digits. Over MCP it goes in <code>_meta["canon/retrieval-nonce"]</code>. The nonce of the payment itself is made from this secret and from the deployment named in the terms, so an ordinary x402 client, which picks a random one, is refused and not charged. Payments are public onchain, so this secret is what proves that a response is yours.</p>
+            <p>You are charged only after the exact response has been saved. If the reply is lost, repeat the same request with the same payment and nonce until the response expires. You get the same bytes and are not charged again. Sign a new payment only after another 402. If the error is <code>PAYMENT_HELD</code>, the payment waits for the operator: do not sign another.</p>
           </section>
           <section id="access" className="stack">
             <h2>Access tiers</h2>

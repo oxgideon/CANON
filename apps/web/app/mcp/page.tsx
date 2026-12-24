@@ -10,8 +10,9 @@ let result = await mcp.callTool(call);
 
 if (result.isError && result.structuredContent?.x402Version) {
   // structuredContent holds the same terms as a REST 402 response.
-  const payment = await x402.createPaymentPayload(result.structuredContent);
-  result = await mcp.callTool({ ...call, _meta: { "x402/payment": payment } });
+  // createCanonPayment is in @canon/core/pay. limits: the chain, the token and the most you will pay.
+  const { payload, retrievalNonce } = await createCanonPayment(result.structuredContent, account, limits);
+  result = await mcp.callTool({ ...call, _meta: { "x402/payment": payload, "canon/retrieval-nonce": retrievalNonce } });
 }
 const envelope = result.structuredContent;`;
 

@@ -4,7 +4,7 @@ import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError } from "@x402/core/types";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
 import type { FastifyBaseLogger } from "fastify";
-import { type Address, type Hex, domainSeparator, getAddress, isAddressEqual, keccak256, stringToHex, zeroHash } from "viem";
+import { type Address, type Block, type Hex, domainSeparator, getAddress, isAddressEqual, keccak256, recoverTypedDataAddress, stringToHex, zeroAddress, zeroHash } from "viem";
 import { z } from "zod";
 import type { Config } from "./config.js";
 import { usdgAbi } from "./contracts.js";
@@ -57,6 +57,7 @@ const authorizationSchema = z.object({
     from: z.string().regex(/^0x[0-9a-fA-F]{40}$/).transform((v) => getAddress(v)),
     to: z.string().regex(/^0x[0-9a-fA-F]{40}$/).transform((v) => getAddress(v)),
     value: uint,
+    validAfter: uint,
     validBefore: uint,
     nonce: z.string().regex(/^0x[0-9a-fA-F]{64}$/).transform((v) => v.toLowerCase() as Hex),
   }),
@@ -66,11 +67,24 @@ const RETRY = "Retry with the same payment and retrieval nonce; it cannot be cha
 
 type Outcome =
   | ({ status: "paid" } & Transfer)
+  /** Decided by a finalized block. */
   | { status: "void"; reason: string }
+  /** It looks as if it will be void, but the block that says so could still be replaced. */
+  | { status: "doomed"; reason: string }
   /** Seen, but not yet deep enough. */
   | { status: "confirming" }
   /** Unspent, and can still be spent. */
   | { status: "unused" };
+
+type Finalized = Pick<Block, "timestamp"> & { number: bigint };
+const TRANSFER_TYPES = {
+  TransferWithAuthorization: [
+    { name: "from", type: "address" }, { name: "to", type: "address" }, { name: "value", type: "uint256" }, { name: "validAfter", type: "uint256" },
+    { name: "validBefore", type: "uint256" }, { name: "nonce", type: "bytes32" },
+  ],
+} as const;
+/** Open payments looked at together, and at most in one round. */
+const [RECONCILE_WIDTH, RECONCILE_BATCH, RECONCILE_ROUNDS] = [10, 100, 10];
 
 export class PaymentGate {
   readonly network: `eip155:${number}`;
@@ -122,6 +136,8 @@ export class PaymentGate {
         read({ address: chain.usdg, abi: usdgAbi, functionName: "DOMAIN_SEPARATOR" }),
         // Reverts if the token has no EIP-3009 support.
         read({ address: chain.usdg, abi: usdgAbi, functionName: "authorizationState", args: [chain.usdg, zeroHash] }),
+        // Without finalized blocks no payment could ever be written off.
+        this.#finalized(),
       ]),
     );
     if (actual !== expected) throw new CanonError("PAYMENT_ERROR", "USDG signing domain does not match X402_ASSET_NAME and X402_ASSET_VERSION");
@@ -186,6 +202,7 @@ export class PaymentGate {
       await this.ready();
       const requirements = this.#server.findMatchingRequirements(await this.#requirements(input.units, this.#payTo), payload);
       if (!requirements || !isAddressEqual(authorization.to, this.#payTo) || authorization.value !== input.units) throw await refuse("The payment does not match the current terms");
+      if (!(await this.#genuine(signature as Hex, authorization))) throw await refuse("The payment signature is not valid");
       if (authorization.validBefore > BigInt(Math.floor(Date.now() / 1000) + MAX_VALIDITY_SECONDS)) throw await refuse(`The authorization must expire within ${MAX_VALIDITY_SECONDS} seconds`);
       const head = await rpc(this.chain.client.getBlockNumber({ cacheTime: 0 }));
       const created = await this.store.claimPayment(
@@ -198,7 +215,7 @@ export class PaymentGate {
         },
         lease,
       );
-      if (created) return this.#verified(this.#hold(created, payload, lease), input);
+      if (created) return this.#verified(this.#hold(created, payload, lease), input, false);
       row = await this.store.findPayment({ authorizationKey });
       if (!row) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly");
     }
@@ -210,7 +227,7 @@ export class PaymentGate {
     const held = await this.store.lease(row.id, lease);
     if (!held) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly with the same payment");
     const session = this.#hold(held, payload, lease);
-    return held.status === "claimed" ? this.#verified(session, input) : session;
+    return held.status === "claimed" ? this.#verified(session, input, true) : session;
   }
 
   /** Renews the lease while the request runs, so only a crash lets it lapse. */
@@ -226,30 +243,45 @@ export class PaymentGate {
     };
   }
 
-  /** Has the facilitator check the signature and balance. Nothing has been charged at this point. */
-  async #verified(held: HeldPayment, input: PaidRequest): Promise<HeldPayment> {
+  /** Whether the payer made this authorization. Checked before anything is stored or shown to a facilitator. */
+  async #genuine(signature: Hex, message: z.infer<typeof authorizationSchema>["authorization"]): Promise<boolean> {
+    const { env, chain } = this.config;
+    const typed = {
+      domain: { name: env.X402_ASSET_NAME, version: env.X402_ASSET_VERSION, chainId: chain.chainId, verifyingContract: chain.usdg },
+      types: TRANSFER_TYPES, primaryType: "TransferWithAuthorization" as const, message, signature,
+    };
+    if (signature.length === 132 && isAddressEqual(await recoverTypedDataAddress(typed).catch(() => zeroAddress), message.from)) return true;
+    // Otherwise only a contract wallet can say.
+    if ((await rpc(this.chain.client.getCode({ address: message.from }))) === undefined) return false;
+    return rpc(this.chain.client.verifyTypedData({ ...typed, address: message.from }));
+  }
+
+  /**
+   * Has the facilitator check the signature and balance. CANON has not asked for a charge at this point, but whoever has
+   * seen an authorization can submit it. So whatever the answer, the payment stays on record until it cannot be spent.
+   */
+  async #verified(held: HeldPayment, input: PaidRequest, seenBefore: boolean): Promise<HeldPayment> {
     const { row, payload } = held;
     let reason: string | undefined;
-    let failure: unknown;
     try {
+      // Then a facilitator would call it used, but it was used to pay for this call.
+      if (seenBefore && (await this.#isSpent(row))) return held;
       await this.ready();
       const [requirements] = await this.#requirements(BigInt(row.amountUnits), row.payTo);
       const result = await this.#server.verifyPayment(payload, requirements as PaymentRequirements);
-      if (!result.isValid || !result.payer || !isAddressEqual(result.payer as Address, row.payer as Address)) reason = result.invalidReason ?? "invalid payment";
+      if (result.isValid && result.payer && isAddressEqual(result.payer as Address, row.payer as Address)) return held;
+      reason = result.invalidReason ?? "invalid payment";
     } catch (error) {
-      failure = error;
+      await held.release();
+      this.log.warn({ err: error }, "facilitator verify failed");
+      throw new CanonError("UPSTREAM_UNAVAILABLE", `The x402 facilitator could not verify the payment. ${RETRY}`, { cause: error });
     }
-    if (!failure && !reason) return held;
-    await this.abandon(held);
-    if (reason) throw await this.#demand(input, `Payment verification failed: ${reason}`);
-    this.log.warn({ err: failure }, "facilitator verify failed");
-    throw new CanonError("UPSTREAM_UNAVAILABLE", "The x402 facilitator could not verify the payment; it was not charged", { cause: failure });
+    await held.release();
+    throw await this.#demand(input, `Payment verification failed: ${reason}`);
   }
 
-  /** For when no response could be produced. The payer is not charged and can use the authorization again. */
-  async abandon(held: HeldPayment): Promise<void> {
-    await this.store.releasePayment(held.row.id, held.lease);
-    await held.release();
+  #isSpent(row: PaymentRow): Promise<boolean> {
+    return rpc(this.chain.client.readContract({ address: row.asset as Address, abi: usdgAbi, functionName: "authorizationState", args: [row.payer as Address, row.authorizationNonce as Hex] }));
   }
 
   /** The error for a payment that will never happen. This is the only case in which signing a new one is right. */
@@ -262,7 +294,8 @@ export class PaymentGate {
    * because the token accepts it once. Returns the row as settled, signed or void, and throws while that is unknown.
    */
   async settle({ row: held, payload }: HeldPayment): Promise<PaymentRow> {
-    let row = held;
+    let row = held.status === "settled" ? await this.#recheck(held) : held;
+    if (!["prepared", "settling"].includes(row.status)) return row;
     let reason = "";
     let outcome: Outcome = { status: "unused" };
     try {
@@ -290,18 +323,34 @@ export class PaymentGate {
     }
     const resolved = await this.#apply(row, outcome);
     if (resolved) return resolved;
+    if (outcome.status === "doomed")
+      throw new CanonError("PAYMENT_ERROR", `The payment was not taken: ${outcome.reason}. This is certain only once the chain has finalized it, which can take 20 minutes or more. A retry with the same payment then says so, or delivers the response if the payment did arrive`);
     if (outcome.status === "confirming") throw new CanonError("PAYMENT_ERROR", `The payment is waiting for confirmations. ${RETRY}.`);
     throw new CanonError("PAYMENT_ERROR", `The payment has not settled${reason && ` (${reason})`}. ${RETRY} before ${new Date(row.validBefore * 1000).toISOString()}.`);
   }
 
   async #apply(row: PaymentRow, outcome: Outcome): Promise<PaymentRow | null> {
     if (outcome.status === "void") {
-      this.log.info({ payment: row.id, reason: outcome.reason }, "payment is void");
-      return this.store.voidPayment(row.id, outcome.reason);
+      const level = row.status === "signed" ? "error" : "info";
+      this.log[level]({ payment: row.id, was: row.status, reason: outcome.reason }, row.status === "signed" ? "a delivered response lost its payment in a reorganization" : "payment is void");
+      return this.store.voidPayment(row.id, outcome.reason, row.status);
     }
     if (outcome.status !== "paid") return null;
     const { status: _, ...transfer } = outcome;
     return this.store.markSettled(row.id, transfer);
+  }
+
+  /** Before a payment that settled a while ago is signed for: is it still there? */
+  async #recheck(row: PaymentRow): Promise<PaymentRow> {
+    if (row.finalizedAt !== null) return row;
+    try {
+      const outcome = await this.#observe(row);
+      if (outcome.status === "paid" && outcome.transactionHash === row.transactionHash) return row;
+      return await this.store.unsettle(row.id);
+    } catch (error) {
+      if (!(error instanceof CanonError)) throw error;
+      throw new CanonError("PAYMENT_ERROR", `The payment could not be checked onchain. ${RETRY}.`, { cause: error });
+    }
   }
 
   /** Observes until the outcome is final or time runs out. `hint` is the transaction the facilitator named, if any. */
@@ -309,7 +358,7 @@ export class PaymentGate {
     const deadline = Date.now() + CONFIRMATION_TIMEOUT_MS;
     for (;;) {
       const outcome = await this.#observe(row);
-      if (outcome.status === "paid" || outcome.status === "void" || Date.now() > deadline) return outcome;
+      if (["paid", "void", "doomed"].includes(outcome.status) || Date.now() > deadline) return outcome;
       // Unspent although the named transaction is mined means that it was some other transaction.
       if (outcome.status === "unused" && !(hint && (await this.#isPending(hint)))) return outcome;
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -324,11 +373,17 @@ export class PaymentGate {
     return (await rpc(this.chain.client.getTransactionReceipt({ hash }).catch(missing))) === null;
   }
 
+  async #finalized(): Promise<Finalized> {
+    const { number, timestamp } = await rpc(this.chain.client.getBlock({ blockTag: "finalized" }));
+    return { number, timestamp };
+  }
+
   /**
-   * What the chain says about an authorization, read at the required depth. Sends nothing. A payment counts only if
-   * the transfer made by this exact authorization has the agreed payer, recipient and amount.
+   * What the chain says about an authorization. Sends nothing. A payment counts at the required depth, and only if the
+   * transfer made by this exact authorization has the agreed payer, recipient and amount. That it can never count takes
+   * a finalized block, because it cannot be taken back once the payer has been told.
    */
-  async #observe(row: PaymentRow): Promise<Outcome> {
+  async #observe(row: PaymentRow, known?: Finalized): Promise<Outcome> {
     const { client } = this.chain;
     await this.chain.assertChain();
     const [address, authorizer, nonce] = [row.asset as Address, row.payer as Address, row.authorizationNonce as Hex];
@@ -336,11 +391,14 @@ export class PaymentGate {
     const margin = BigInt(this.config.env.X402_CONFIRMATIONS - 1);
     const depth = head > margin ? head - margin : 0n;
     const spentAt = (blockNumber: bigint) => rpc(client.readContract({ address, abi: usdgAbi, functionName: "authorizationState", args: [authorizer, nonce], blockNumber }));
+    const never = async (reason: string, isFinal: (finalized: Finalized) => boolean): Promise<Outcome> =>
+      ({ status: isFinal(known ?? (await this.#finalized())) ? "void" : "doomed", reason });
     const [spent, spentNow, block] = await Promise.all([spentAt(depth), spentAt(head), rpc(client.getBlock({ blockNumber: depth }))]);
     if (!spent) {
       if (spentNow) return { status: "confirming" };
-      // Block times only increase, so from here on the token refuses it.
-      return block.timestamp >= BigInt(row.validBefore) ? { status: "void", reason: "the authorization expired unused" } : { status: "unused" };
+      const expired = ({ timestamp }: Pick<Block, "timestamp">) => timestamp >= BigInt(row.validBefore);
+      // Block times only increase, so after a finalized one the token refuses it for ever.
+      return expired(block) ? never("the authorization expired unused", (finalized) => finalized.number <= depth && expired(finalized)) : { status: "unused" };
     }
     for (let from = BigInt(row.claimedAtBlock); from <= depth; from += LOG_WINDOW) {
       const to = from + LOG_WINDOW - 1n;
@@ -348,30 +406,68 @@ export class PaymentGate {
       const [[used], [cancelled]] = await rpc(
         Promise.all([client.getContractEvents({ ...range, eventName: "AuthorizationUsed" }), client.getContractEvents({ ...range, eventName: "AuthorizationCanceled" })]),
       );
-      if (cancelled) return { status: "void", reason: "the payer cancelled the authorization" };
+      if (cancelled) return never("the payer cancelled the authorization", (finalized) => cancelled.blockNumber <= finalized.number);
       if (!used) continue;
       const receipt = await rpc(client.getTransactionReceipt({ hash: used.transactionHash }));
       const match = matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: row.payTo as Address, amount: BigInt(row.amountUnits), authorizationNonce: nonce });
       if (match) return { status: "paid", transactionHash: receipt.transactionHash, transferLogIndex: match.logIndex, blockNumber: receipt.blockNumber.toString() };
-      return { status: "void", reason: `the payer's nonce was spent on something else, in ${receipt.transactionHash}` };
+      return never(`the payer's nonce was spent on something else, in ${receipt.transactionHash}`, (finalized) => receipt.blockNumber <= finalized.number);
     }
     // Spent, but the event is not visible yet, for example on a lagging RPC node.
     return { status: "confirming" };
   }
 
-  /** Settles the books of interrupted payments by watching the chain. Never submits a payment. */
-  async reconcile(): Promise<void> {
-    for (const { id } of await this.store.unresolvedPayments(50)) {
-      const lease = randomUUID();
-      const row = await this.store.lease(id, lease);
-      if (!row) continue;
-      try {
-        if (row.status === "prepared" || row.status === "settling") await this.#apply(row, await this.#observe(row));
-      } catch (err) {
-        this.log.warn({ err, payment: id }, "could not check an unresolved payment");
-      } finally {
-        await this.store.unlease(id, lease);
-      }
+  /** Runs `check` on every row that `next` finds, several at a time. Each row is due once a round. */
+  async #each(next: () => Promise<PaymentRow[]>, check: (row: PaymentRow) => Promise<void>): Promise<void> {
+    for (let round = 0; round < RECONCILE_ROUNDS; round++) {
+      const rows = await next();
+      const queue = [...rows];
+      const worker = async () => {
+        for (let row = queue.shift(); row; row = queue.shift()) await check(row).catch((err) => this.log.warn({ err, payment: row?.id }, "could not check a payment"));
+      };
+      await Promise.all(Array.from({ length: RECONCILE_WIDTH }, worker));
+      if (rows.length < RECONCILE_BATCH) return;
     }
+  }
+
+  /**
+   * Settles the books by watching the chain: first payments that were interrupted, then, once their blocks are
+   * finalized, those already counted. Never submits a payment.
+   */
+  async reconcile(): Promise<void> {
+    const started = Date.now();
+    const finalized = await this.#finalized();
+    await this.#each(async () => (await this.store.unresolvedPayments(RECONCILE_BATCH)).filter((row) => row.updatedAt <= started), (row) => this.#resolve(row.id, finalized));
+    await this.#each(() => this.store.unfinalPayments(finalized.number, started, RECONCILE_BATCH), (row) => this.#finalize(row, finalized));
+  }
+
+  async #resolve(id: string, finalized: Finalized): Promise<void> {
+    const lease = randomUUID();
+    const row = await this.store.lease(id, lease);
+    if (!row) return;
+    try {
+      if (row.status === "prepared" || row.status === "settling") await this.#apply(row, await this.#observe(row, finalized));
+      else if (row.status === "claimed") {
+        const outcome = await this.#observe(row, finalized);
+        if (outcome.status === "void") await this.#apply(row, outcome);
+        if (outcome.status === "paid" && BigInt(outcome.blockNumber) <= finalized.number) {
+          const { status: _, ...transfer } = outcome;
+          if (await this.store.refundUnserved(id, transfer))
+            this.log.error({ payment: id, payer: row.payer, amountUnits: row.amountUnits, transactionHash: transfer.transactionHash }, "refund due: see Refunds in docs/DEPLOYMENT.md");
+        }
+      }
+    } finally {
+      await this.store.checked(id, lease);
+    }
+  }
+
+  async #finalize(row: PaymentRow, finalized: Finalized): Promise<void> {
+    await this.store.touchPayment(row.id);
+    const outcome = await this.#observe(row, finalized);
+    if (outcome.status === "void") return void (await this.#apply(row, outcome));
+    if (outcome.status !== "paid" || BigInt(outcome.blockNumber) > finalized.number) return void this.log.warn({ payment: row.id, status: outcome.status }, "a payment is no longer where it was confirmed");
+    const { status: _, ...transfer } = outcome;
+    if (transfer.transactionHash !== row.transactionHash) this.log.error({ payment: row.id, signed: row.transactionHash, now: transfer.transactionHash }, "a reorganization moved a payment to another transaction");
+    await this.store.finalizePayment(row.id, transfer);
   }
 }

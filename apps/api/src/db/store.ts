@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import type { Client, TransactionMode } from "@libsql/client";
-import { type SQL, and, asc, count, desc, eq, inArray, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { type SQL, and, asc, count, desc, eq, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
 import * as pgSchema from "./schema.pg.js";
 import * as sqliteSchema from "./schema.sqlite.js";
@@ -182,10 +182,10 @@ export class Store {
     await this.db.update(this.t.payments).set({ lease: null, leaseUntil: 0 }).where(and(eq(this.t.payments.id, id), eq(this.t.payments.lease, lease)));
   }
 
-  /** Forgets an authorization that was never submitted, so the payer can use it again. */
-  async releasePayment(id: string, lease: string): Promise<void> {
+  /** Ends a look at an open payment. It goes to the back of the queue, so one that stays open does not hold up others. */
+  async checked(id: string, lease: string): Promise<void> {
     const { payments } = this.t;
-    await this.db.delete(payments).where(and(eq(payments.id, id), eq(payments.lease, lease), eq(payments.status, "claimed")));
+    await this.db.update(payments).set({ lease: null, leaseUntil: 0, updatedAt: Date.now() }).where(and(eq(payments.id, id), eq(payments.lease, lease)));
   }
 
   async #move(db: Pick<Tx, "update">, id: string, from: PaymentRow["status"][], change: Partial<PaymentRow>): Promise<PaymentRow | null> {
@@ -234,14 +234,43 @@ export class Store {
     return this.#current(id, moved);
   }
 
-  /** Ends a payment that the chain shows can no longer happen. Frees the client's nonce, which was never delivered. */
-  async voidPayment(id: string, failureReason: string): Promise<PaymentRow> {
-    const moved = await this.db.transaction(async (tx) => {
-      const row = await this.#move(tx, id, ["prepared", "settling"], { status: "void", failureReason, payload: null });
-      if (row?.responseNonce) await tx.delete(this.t.nonces).where(eq(this.t.nonces.nonce, row.responseNonce));
-      return row;
-    });
-    return this.#current(id, moved);
+  /**
+   * Ends a payment, last seen as `was`, that a finalized block shows can no longer happen. Null if nothing was ever
+   * prepared, because then there is nothing to remember.
+   */
+  async voidPayment(id: string, failureReason: string, was: PaymentRow["status"]): Promise<PaymentRow | null> {
+    const { payments, nonces } = this.t;
+    const finalizedAt = Date.now();
+    if (was === "claimed") await this.db.delete(payments).where(and(eq(payments.id, id), eq(payments.status, was)));
+    else if (was === "signed") await this.#move(this.db, id, [was], { status: "reversed", failureReason, envelope: null, finalizedAt });
+    else
+      await this.db.transaction(async (tx) => {
+        const row = await this.#move(tx, id, was === "settled" ? [was] : ["prepared", "settling"], {
+          status: "void", failureReason, payload: null, finalizedAt, transactionHash: null, transferLogIndex: null, blockNumber: null,
+        });
+        // The client's nonce was never delivered, so it is free again.
+        if (row?.responseNonce) await tx.delete(nonces).where(eq(nonces.nonce, row.responseNonce));
+      });
+    return this.findPayment({ id });
+  }
+
+  /** The payment was taken although no response was ever prepared. The payer had until it expired to ask again. */
+  async refundUnserved(id: string, transfer: Transfer): Promise<PaymentRow | null> {
+    return this.#move(this.db, id, ["claimed"], { ...transfer, status: "refund_due", finalizedAt: Date.now(), failureReason: "paid, but no response could be produced" });
+  }
+
+  /** A reorganization undid a payment that was not signed yet, so it has to settle again. */
+  async unsettle(id: string): Promise<PaymentRow> {
+    return this.#current(id, await this.#move(this.db, id, ["settled"], { status: "settling", transactionHash: null, transferLogIndex: null, blockNumber: null, retainUntil: null }));
+  }
+
+  /** Records where a settled payment ended up. A reorganization can move it to another block or transaction. */
+  async finalizePayment(id: string, transfer: Transfer): Promise<void> {
+    await this.#move(this.db, id, ["settled", "signed"], { ...transfer, finalizedAt: Date.now() });
+  }
+
+  async touchPayment(id: string): Promise<void> {
+    await this.db.update(this.t.payments).set({ updatedAt: Date.now() }).where(eq(this.t.payments.id, id));
   }
 
   /** Saves the signed response and its receipt together. If another request signed first, its response stands. */
@@ -260,22 +289,31 @@ export class Store {
     return id;
   }
 
-  /** Payments that no request is working on and whose fate the chain has to decide. */
-  async unresolvedPayments(limit: number): Promise<PaymentRow[]> {
+  /** Open payments that no request is working on, longest unchecked first. A claimed one is left to its payer until it expires. */
+  async unresolvedPayments(limit: number, now = Date.now()): Promise<PaymentRow[]> {
     const { payments } = this.t;
-    return this.db.select().from(payments).where(and(inArray(payments.status, ["prepared", "settling"]), lt(payments.leaseUntil, Date.now()))).orderBy(asc(payments.updatedAt)).limit(limit);
+    const expired = and(eq(payments.status, "claimed"), lt(payments.validBefore, Math.floor(now / 1000)));
+    return this.db.select().from(payments)
+      .where(and(or(inArray(payments.status, ["prepared", "settling"]), expired), lt(payments.leaseUntil, now)))
+      .orderBy(asc(payments.updatedAt)).limit(limit);
+  }
+
+  /** Taken payments, last checked before `now`, whose block is finalized but which have not been checked since. */
+  async unfinalPayments(finalized: bigint, now: number, limit: number): Promise<PaymentRow[]> {
+    const { payments } = this.t;
+    return this.db.select().from(payments)
+      .where(and(inArray(payments.status, ["settled", "signed"]), isNull(payments.finalizedAt), lte(payments.updatedAt, now), sql`cast(${payments.blockNumber} as bigint) <= ${Number(finalized)}`))
+      .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
   /** Applies the retention policy. Returns the payments for which a refund has just become due. */
   async purge(now = Date.now()): Promise<PaymentRow[]> {
     const { payments } = this.t;
     await this.db.update(payments).set({ envelope: null }).where(and(eq(payments.status, "signed"), sql`${payments.envelope} is not null`, lt(payments.retainUntil, now)));
-    // Never submitted, so nothing was charged.
-    await this.db.delete(payments).where(and(eq(payments.status, "claimed"), lt(payments.leaseUntil, now), lt(payments.validBefore, Math.floor(now / 1000))));
     return this.db
       .update(payments)
       .set({ status: "refund_due", payload: null, failureReason: "not collected within the retention period", updatedAt: now })
-      .where(and(eq(payments.status, "settled"), lt(payments.leaseUntil, now), lt(payments.retainUntil, now)))
+      .where(and(eq(payments.status, "settled"), isNotNull(payments.finalizedAt), lt(payments.leaseUntil, now), lt(payments.retainUntil, now)))
       .returning();
   }
 
@@ -287,7 +325,10 @@ export class Store {
 
   /** Gives up on a response, so it can no longer be signed. Done before a refund is sent, so nobody gets both. */
   async closeForRefund(id: string, failureReason: string): Promise<PaymentRow | null> {
-    return this.#move(this.db, id, ["settled"], { status: "refund_due", payload: null, failureReason });
+    const { payments } = this.t;
+    const [row] = await this.db.update(payments).set({ status: "refund_due", payload: null, failureReason, updatedAt: Date.now() })
+      .where(and(eq(payments.id, id), eq(payments.status, "settled"), isNotNull(payments.finalizedAt))).returning();
+    return row ?? null;
   }
 
   async recordRefund(id: string, refund: { refundTransactionHash: string; refundLogIndex: number }): Promise<PaymentRow | null> {
@@ -376,7 +417,8 @@ export class Store {
           .select({ call: calls, payment: payments })
           .from(calls)
           .leftJoin(payments, eq(calls.paymentId, payments.id))
-          .where(and(isNull(calls.checkpointId), lte(calls.issuedAt, before)))
+          // A leaf names its payment, so it must not change afterwards.
+          .where(and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), isNotNull(payments.finalizedAt))))
           .orderBy(asc(calls.issuedAt), asc(calls.id))
           .limit(limit)
       ).map((row) => ({ ...row, checkpoint: null }));

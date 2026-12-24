@@ -101,7 +101,7 @@ openFinding("L1: a rewritten signature must get the same answer offchain and onc
   if (offchain !== contract) throw new Error(`a rewritten signature is valid offchain ${offchain}, onchain ${contract}`);
 });
 
-openFinding("L2: payments that cannot be resolved must not hold up the others", /still settling/, async () => {
+it("L2: payments that cannot be resolved must not hold up the others", async () => {
   const api = await startApi(paid);
   try {
     const { store, service } = api;

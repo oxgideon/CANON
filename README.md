@@ -66,4 +66,5 @@ Send your own random secret in `X-Canon-Retrieval-Nonce` with every payment. If 
 - [Architecture](docs/ARCHITECTURE.md): envelope, payment flow, trust model and design decisions
 - [Canonical envelope](docs/ENVELOPE.md): exact format, rationale and test vector
 - [Deployment](docs/DEPLOYMENT.md): contracts, API, web app, refunds and Postgres
+- [Security findings](docs/SECURITY.md): the review of this code, and the status of each finding
 - [Readiness](docs/READINESS.md): what has been verified, what has not, and what needs credentials

@@ -178,7 +178,8 @@ export class CanonService {
 
   /**
    * A paid call: read, save the exact payload, settle, sign that payload, save the signed response, deliver. It picks up
-   * wherever an earlier attempt stopped. Only a payment that never got as far as a saved payload reads any source.
+   * wherever an earlier attempt stopped. Only a payment that never got as far as a saved payload reads any source. If
+   * that fails, the payment stays on record: the facilitator has seen it and could still submit it.
    */
   async #paid(gate: PaymentGate, held: HeldPayment, request: PaidRequest, read: () => Promise<CanonicalPayload>, context: CallContext, started: number): Promise<CallResult> {
     let { row } = held;
@@ -192,12 +193,12 @@ export class CanonService {
         if (!prepared) throw new CanonError("NONCE_REUSED", "This nonce was already used");
         row = prepared;
       } catch (error) {
-        await gate.abandon(held);
+        await held.release();
         throw error;
       }
     }
     try {
-      if (row.status === "prepared" || row.status === "settling") row = await gate.settle({ ...held, row });
+      if (["prepared", "settling", "settled"].includes(row.status)) row = await gate.settle({ ...held, row });
       if (row.status === "settled") row = await this.#signPaid(row, context.transport, started);
       return await this.#deliver(gate, row, request);
     } catch (error) {
@@ -223,6 +224,7 @@ export class CanonService {
     if (row.status === "void") throw await gate.voided(row, request);
     const where = `Payment ${row.id}, transaction ${row.transactionHash}`;
     if (row.status === "refund_due") throw new CanonError("REFUND_DUE", `This call was paid for but no response was signed, and a refund is due. The operator sends refunds by hand. ${where}`);
+    if (row.status === "reversed") throw new CanonError("RESPONSE_EXPIRED", `This response was signed, but a chain reorganization undid its payment. It was not charged. ${where}`);
     if (row.status === "refunded") throw new CanonError("REFUND_DUE", `This payment was refunded in ${row.refundTransactionHash}. ${where}`);
     if (row.status !== "signed" || !row.transactionHash) throw new Error(`cannot deliver a payment that is ${row.status}`);
     if (!row.envelope || (row.retainUntil ?? 0) < Date.now()) throw new CanonError("RESPONSE_EXPIRED", `This response was signed and has expired. It was charged once and is not charged again. ${where}`);
@@ -256,9 +258,11 @@ export class CanonService {
   }
 
   #payment({ payment }: Receipt) {
+    if (payment?.status === "reversed") return { status: "reversed" as const, reason: "A chain reorganization undid this payment", transactionHash: payment.transactionHash };
     if (payment?.status !== "signed" || !payment.transactionHash) return { status: "not_paid" as const };
     return {
-      status: "paid" as const, amount: amountFromUnits(BigInt(payment.amountUnits), 6), asset: payment.asset, payer: payment.payer, payTo: payment.payTo,
+      /** `final`: the payment is in a finalized block, so no reorganization can undo it. */
+      status: "paid" as const, final: payment.finalizedAt !== null, amount: amountFromUnits(BigInt(payment.amountUnits), 6), asset: payment.asset, payer: payment.payer, payTo: payment.payTo,
       transactionHash: payment.transactionHash, authorizationNonce: payment.authorizationNonce, blockNumber: payment.blockNumber, explorerUrl: `${this.config.chain.explorerUrl}/tx/${payment.transactionHash}`,
     };
   }

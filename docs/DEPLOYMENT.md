@@ -20,7 +20,7 @@ Use a separate key for each role.
 | Contract owner | Nothing | Use a multisig. Can change signers, fee shares and tiers |
 | Deployer | ETH | Needed once |
 | Oracle signer | A little ETH | `ORACLE_PRIVATE_KEY`. Signs responses and sends checkpoints |
-| Facilitator | A little ETH | `X402_FACILITATOR_PRIVATE_KEY`, only if self-hosted |
+| Facilitator | A little ETH | `X402_FACILITATOR_PRIVATE_KEY`, only if self-hosted. Payers can waste some of it, so keep little there and alert on the balance |
 
 ## 3. Deploy the contracts
 
@@ -138,7 +138,7 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 
 **This is a policy that a person carries out. CANON has no automated refunds.** No key it holds can send one: x402 payments go straight to `X402_PAY_TO`, and `CanonFeeVault` can only route USDG to its configured shares. The software detects that a refund is due, keeps the evidence, stops the response from also being delivered, and checks onchain that the refund was sent.
 
-**When one is due.** Only if a call was paid for and no response was ever signed. That should be rare: the payload is saved and a trial signature made before any money moves, and a retry signs as soon as the fault is fixed. It is not due if a response was signed but not collected before it expired. The error then says so, and the response's hash and signature are in its receipt.
+**When one is due.** Only if a call was paid for and no response was ever signed. That should be rare: the payload is saved and a trial signature made before CANON submits a payment, and a retry signs as soon as the fault is fixed. It can also happen if a facilitator submits a payment for a request that failed, and the payer does not retry before it expires. It is not due if a response was signed but not collected before it expired. The error then says so, and the response's hash and signature are in its receipt.
 
 **Who owes it.** The operator of the API that took the payment, from their own funds, normally the multisig behind `FEE_TREASURY`. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it to another address, whoever asks: the payer's address is the only proven identity.
 
@@ -159,7 +159,7 @@ The 30 days start when CANON confirms the payment. The row itself is never delet
 
 1. Alert on the log message `refund due`, and run `refunds` weekly. A `settled` row more than a few minutes old means that the payer has not come back, or that signing fails. Look for `a paid call was interrupted` in the log.
 2. If signing can be repaired, repair it. The payer's next retry then succeeds. A new signer key can sign old payloads.
-3. If it cannot, for example because the signer is lost for good, run `refunds close <payment id>`. This is final: the payload is deleted, so the payer cannot get both a response and a refund.
+3. If it cannot, for example because the signer is lost for good, run `refunds close <payment id>`. It needs a payment that is `final`. This is final: the payload is deleted, so the payer cannot get both a response and a refund.
 4. Check the payment on the explorer: the transaction, the log index, the payer and the amount.
 5. Send the exact amount from the treasury to the payer. **This is a mainnet transaction, sent by you and not by CANON.**
 6. Run `refunds record <payment id> <transaction hash>`. It confirms onchain that the USDG arrived, and accepts each transfer for one payment only.
@@ -175,6 +175,10 @@ Do not restore an old backup over a live database. Payments made since would be 
 ## Upgrading from canon/1
 
 The migration runs at startup and keeps old rows. Back up the database first, because it is not reversible. Old paid receipts stay, but their responses cannot be fetched. Any payment that was interrupted is checked against the chain again, and becomes a refund that is due if it was paid. An earlier `CanonRegistry` cannot verify `canon/2`, so deploy the new one. Clients must send a retrieval nonce with every payment.
+
+## Upgrading to finality checks
+
+The migration `0002_finality` adds one column at startup. Older paid receipts are then checked once against the chain, in batches of up to 1,000 every 30 seconds. The RPC must support the `finalized` block tag.
 
 ## Moving from SQLite to Postgres
 

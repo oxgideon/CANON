@@ -21,14 +21,14 @@ try {
     if (!rows.length) console.log("Every settled payment was signed.");
     for (const p of rows)
       console.log(JSON.stringify({
-        id: p.id, status: p.status, reason: p.failureReason, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
+        id: p.id, status: p.status, final: p.finalizedAt !== null, reason: p.failureReason, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
         transactionHash: p.transactionHash, transferLogIndex: p.transferLogIndex, blockNumber: p.blockNumber, authorizationNonce: p.authorizationNonce,
         endpoint: p.endpoint, payloadHash: p.payloadHash, paidAt: new Date(p.createdAt).toISOString(), keptUntil: p.retainUntil && new Date(p.retainUntil).toISOString(),
         refundTransactionHash: p.refundTransactionHash,
       }, null, 2));
   } else if (command === "close") {
     const row = await store.closeForRefund(id, "closed by the operator");
-    if (!row) throw new Error("Only a payment that is settled can be closed");
+    if (!row) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
     console.log(`Payment ${row.id} can no longer be delivered. Send ${amountFromUnits(BigInt(row.amountUnits), 6).decimal} USDG to ${row.payer}, then record the transaction.`);
   } else if (command === "record" && /^0x[0-9a-fA-F]{64}$/.test(hash)) {
     const row = await recordRefund(store, createChain(chain), env.X402_CONFIRMATIONS, id, hash as Hex);

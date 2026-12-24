@@ -6,10 +6,9 @@ import { DEFAULT_PARSER_LIMITS, createParser, randomNonce } from "@canon/core";
 import type { Address } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
-import { type Chain, USDG, accounts, deployMarket, key, startApi, startChain } from "../harness.js";
-import { PRICE, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
+import { type Api, type Chain, USDG, accounts, deployMarket, key, startApi, startChain } from "../harness.js";
+import { PRICE, type Payment, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
 import { boot } from "./process.js";
-import { openFinding } from "./finding.js";
 import { SLOW_DOCUMENTS, WIDE_JSON } from "./inputs.js";
 
 // Launch blockers from the security review, with the inputs that worked then. See docs/SECURITY.md.
@@ -75,9 +74,9 @@ describe("H2: small documents must not freeze the API", () => {
       }
     }, 60_000);
   it("stops a document that is too slow or too large for a worker, and keeps answering", async () => {
-    const parser = createParser({ ...DEFAULT_PARSER_LIMITS, workers: 1, timeoutMs: 400, memoryMb: 48 });
+    const parser = createParser({ ...DEFAULT_PARSER_LIMITS, workers: 1, timeoutMs: 300, memoryMb: 64 });
     const options = { format: "json" as const, limit: 1000 };
-    const wide = `[${"{},".repeat(330_000)}{}]`;
+    const wide = `[${"{},".repeat(1_500_000)}{}]`;
     await expect(parser.parse(wide, options)).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE", message: expect.stringMatching(/memory|seconds/) });
     expect((await parser.parse("[1]", options)).data.records).toEqual([{ value: "1" }]);
     await parser.close();
@@ -160,26 +159,70 @@ describe("H5: a pool anyone can create must not set the signed reference price",
   }, 60_000);
 });
 
+/** Waits until the authorization has expired, by our clock and by the chain's, which reorganizations can set back. */
+async function expire({ payload }: Payment) {
+  const validBefore = Number(payload.payload.authorization.validBefore);
+  await sleep(Math.max(0, validBefore * 1000 - Date.now()) + 1100);
+  await chain.test.setNextBlockTimestamp({ timestamp: BigInt(Math.floor(Date.now() / 1000)) }).catch(() => {}); // Refused if it is later already.
+  await chain.test.mine({ blocks: 1 });
+}
+
 describe("M5: CANON must not forget an authorization that can still be spent", () => {
-  openFinding("the facilitator settles after CANON gave up", /charged 2000 units and got HTTP 402/, async () => {
+  /** A paid call whose data cannot be read, so that nothing is submitted. */
+  const failed = async (api: Api, seconds?: number) => {
+    const p = await authorize(api, WALLET, undefined, seconds);
+    vi.spyOn(api.service.chain.client, "getBalance").mockRejectedValueOnce(new Error("source down"));
+    expect((await send(api, p.headers)).status).toBeGreaterThanOrEqual(500);
+    return p;
+  };
+  it("the facilitator settles after CANON gave up, and the payer still gets the response", async () => {
     const api = await startApi(hosted);
     try {
-      const [p, before] = [await authorize(api), await vaultBalance(chain)];
-      vi.spyOn(api.service.chain.client, "getBalance").mockRejectedValueOnce(new Error("source down"));
-      expect((await send(api, p.headers)).status).toBeGreaterThanOrEqual(500);
+      const before = await vaultBalance(chain);
+      const p = await failed(api);
       await submitDirectly(chain, p);
-      const { status } = await send(api, p.headers);
-      const charged = (await vaultBalance(chain)) - before;
-      if (status !== 200) throw new Error(`the payer was charged ${charged} units and got HTTP ${status}`);
-      expect(charged).toBe(PRICE);
+      const { status, body } = await send(api, p.headers);
+      expect(status).toBe(200);
+      expect(body.attestation.paymentAuthorizationNonce).toBe(p.payload.payload.authorization.nonce);
+      expect((await vaultBalance(chain)) - before).toBe(PRICE);
     } finally {
       await api.close();
     }
   });
+  it("the same, when the facilitator's check fails instead", async () => {
+    const api = await startApi(hosted);
+    try {
+      const p = await authorize(api);
+      facilitator.failNext("verify", 500);
+      expect((await send(api, p.headers)).status).toBe(503);
+      await submitDirectly(chain, p);
+      expect((await send(api, p.headers)).status).toBe(200);
+    } finally {
+      await api.close();
+    }
+  });
+  it("a payer who never comes back is owed a refund if it was charged, and is forgotten if not", async () => {
+    const api = await startApi(hosted);
+    try {
+      const [charged, unspent] = [await failed(api, 8), await failed(api, 8)];
+      await submitDirectly(chain, charged);
+      const find = (p: typeof charged) => api.store.findPayment({ authorizationKey: p.key });
+      await api.service.maintain();
+      expect([(await find(charged))?.status, (await find(unspent))?.status]).toEqual(["claimed", "claimed"]);
+      await expire(unspent);
+      await chain.test.mine({ blocks: 2 });
+      await api.service.maintain();
+      expect(await find(charged)).toMatchObject({ status: "refund_due", transactionHash: expect.stringMatching(/^0x/) });
+      expect(await find(unspent)).toBeNull();
+      expect((await send(api, charged.headers)).body.error.code).toBe("REFUND_DUE");
+    } finally {
+      await api.close();
+    }
+  }, 40_000);
 });
 
-describe("M8: a payment must not be written off before the chain is final", () => {
-  openFinding("the block that proved an expiry disappears, and the payment then lands", /charged 2000 units, got HTTP 402 and the row says void/, async () => {
+describe("M8: a payment must not be decided before the chain is final", () => {
+  it("the block that proved an expiry disappears, and the payment then lands", async () => {
     const api = await startApi(hosted);
     try {
       const p = await authorize(api, WALLET, undefined, 8);
@@ -187,20 +230,60 @@ describe("M8: a payment must not be written off before the chain is final", () =
       expect((await send(api, p.headers)).status).toBe(502);
       const [snapshot, before] = [await chain.test.snapshot(), await vaultBalance(chain)];
       const validBefore = Number(p.payload.payload.authorization.validBefore);
-      await sleep(Math.max(0, validBefore * 1000 - Date.now()) + 1100);
-      await chain.test.mine({ blocks: 1 });
+      await expire(p);
       await api.service.payments?.reconcile();
       // A reorganization replaces that block with one that has the payment, before it expired.
       await chain.test.revert({ id: snapshot });
       await chain.test.setNextBlockTimestamp({ timestamp: BigInt(validBefore - 2) });
       await submitDirectly(chain, p);
-      const { status } = await send(api, p.headers);
-      const row = await api.store.findPayment({ authorizationKey: p.key });
-      const charged = (await vaultBalance(chain)) - before;
-      if (status !== 200) throw new Error(`the payer was charged ${charged} units, got HTTP ${status} and the row says ${row?.status}`);
-      expect(charged).toBe(PRICE);
+      expect((await send(api, p.headers)).status).toBe(200);
+      expect((await vaultBalance(chain)) - before).toBe(PRICE);
     } finally {
       await api.close();
     }
   }, 40_000);
+  it("a reorganization undoes a payment that was already served, or already counted", async () => {
+    const file = `file:${join(tmpdir(), `canon-${randomUUID()}.db`)}`;
+    const api = await startApi({ ...hosted, DATABASE_URL: file });
+    try {
+      const [served, counted] = [await authorize(api, WALLET, undefined, 10), await authorize(api, WALLET, undefined, 10)];
+      const snapshot = await chain.test.snapshot();
+      const first = await send(api, served.headers);
+      vi.spyOn(api.store, "recordSigned").mockRejectedValueOnce(new Error("process died"));
+      expect((await send(api, counted.headers)).status).toBe(502);
+      const find = (p: typeof served) => api.store.findPayment({ authorizationKey: p.key });
+      const receipt = async () => (await send(api, {}, `/v1/receipts/${first.headers.get("x-canon-receipt")}`)).body.payment;
+      expect([(await find(served))?.status, (await find(counted))?.status]).toEqual(["signed", "settled"]);
+      expect(await receipt()).toMatchObject({ status: "paid", final: false });
+
+      await chain.test.revert({ id: snapshot }); // Both payments are gone.
+      // A payment that vanished is not signed for. It settles again first.
+      const again = await send(api, counted.headers);
+      expect(again.status).toBe(200);
+      const landed = await find(counted);
+      expect(landed?.transactionHash).toBe(again.body.attestation.paymentTransactionHash);
+      expect(await chain.test.getTransactionReceipt({ hash: landed?.transactionHash as `0x${string}` })).toMatchObject({ status: "success" });
+
+      await expire(served);
+      await chain.test.mine({ blocks: 2 });
+      await api.service.payments?.reconcile();
+      expect(await find(served)).toMatchObject({ status: "reversed", envelope: null });
+      expect(await find(counted)).toMatchObject({ status: "signed", finalizedAt: expect.any(Number) });
+      expect(await receipt()).toMatchObject({ status: "reversed" });
+      expect((await api.store.stats()).paidCalls).toBe(1);
+      expect(await send(api, served.headers)).toMatchObject({ status: 410, body: { error: { message: expect.stringMatching(/undid its payment/) } } });
+    } finally {
+      await api.close();
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(file.slice(5) + suffix, { force: true });
+    }
+  }, 40_000);
+  it("nothing can be written off through a node that knows no finalized blocks", async () => {
+    const api = await startApi(hosted);
+    const { client } = api.service.chain;
+    const getBlock = client.getBlock;
+    vi.spyOn(client, "getBlock").mockImplementation((async (args: any) => (args.blockTag === "finalized" ? Promise.reject(new Error("unsupported tag")) : getBlock(args))) as never);
+    await expect(api.service.payments?.ready()).rejects.toThrow();
+    expect((await fetch(api.url + WALLET)).status).toBe(503);
+    await api.close();
+  });
 });

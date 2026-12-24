@@ -7,10 +7,15 @@ import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqli
  * finished without reading any source again or charging again:
  *
  *   claimed -> prepared -> settling -> settled -> signed
- *   prepared or settling -> void          the authorization can no longer be spent on this call
- *   settling or settled -> refund_due -> refunded     paid, but never signed
+ *
+ * The other endings are decided only by finalized blocks, because what they say cannot be taken back:
+ *
+ *   prepared, settling or settled -> void      the authorization can no longer be spent on this call
+ *   claimed -> removed                         the same, and nothing was ever prepared
+ *   claimed or settled -> refund_due -> refunded     paid, but never signed
+ *   signed -> reversed                         delivered, but a reorganization undid the payment for good
  */
-export const PAYMENT_STATUSES = ["claimed", "prepared", "settling", "settled", "signed", "void", "refund_due", "refunded"] as const;
+export const PAYMENT_STATUSES = ["claimed", "prepared", "settling", "settled", "signed", "void", "refund_due", "refunded", "reversed"] as const;
 
 export const payments = sqliteTable("payments", {
   id: text("id").primaryKey(),
@@ -43,6 +48,8 @@ export const payments = sqliteTable("payments", {
   /** Several payments can share a transaction, so a payment is identified by its transfer. */
   transferLogIndex: integer("transfer_log_index"),
   blockNumber: text("block_number"),
+  /** When the transfer was seen in a finalized block. Until then a reorganization could still undo it. */
+  finalizedAt: integer("finalized_at"),
   claimedAtBlock: text("claimed_at_block").notNull(),
   failureReason: text("failure_reason"),
   refundTransactionHash: text("refund_transaction_hash"),
@@ -51,9 +58,10 @@ export const payments = sqliteTable("payments", {
   lease: text("lease"),
   leaseUntil: integer("lease_until").notNull(),
   createdAt: integer("created_at").notNull(),
+  /** The last change, or the last look at the chain while the outcome is open. */
   updatedAt: integer("updated_at").notNull(),
 }, (t) => [
-  index("payments_status_idx").on(t.status),
+  index("payments_status_idx").on(t.status, t.finalizedAt),
   uniqueIndex("payments_transfer_unique").on(t.transactionHash, t.transferLogIndex),
   uniqueIndex("payments_refund_unique").on(t.refundTransactionHash, t.refundLogIndex),
 ]);

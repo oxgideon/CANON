@@ -342,9 +342,15 @@ describe("mcp", () => {
 });
 
 describe("checkpoints", () => {
+  /** A paid receipt waits for its payment's block to be finalized, which takes two more here. */
+  const finalize = async () => {
+    await chain.test.mine({ blocks: 2 });
+    await api.service.payments?.reconcile();
+  };
   it("anchors receipts and proves inclusion onchain", async () => {
     expect((await stats()).checkpoint).toEqual({ status: "ok", latest: null });
     await new Promise((r) => setTimeout(r, 5100)); // receipts must be five seconds old
+    await finalize();
     const checkpoint = await api.service.checkpoints.commit();
     expect(checkpoint).toMatchObject({ status: "committed", onchainId: "1" });
     expect(await api.service.checkpoints.commit()).toBeNull();
@@ -360,6 +366,7 @@ describe("checkpoints", () => {
   it("finishes a checkpoint whose transaction landed before a crash", async () => {
     await get((await authorize()).header);
     await new Promise((r) => setTimeout(r, 5100));
+    await finalize();
     const done = await api.service.checkpoints.commit();
     await api.store.markCheckpoint(done?.id ?? "", { status: "pending", onchainId: null, transactionHash: null });
     expect(await api.service.checkpoints.commit()).toMatchObject({ onchainId: "2", transactionHash: done?.transactionHash });

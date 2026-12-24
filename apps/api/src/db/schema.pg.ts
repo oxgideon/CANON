@@ -29,6 +29,7 @@ export const payments = pgTable("payments", {
   transactionHash: text("transaction_hash"),
   transferLogIndex: integer("transfer_log_index"),
   blockNumber: text("block_number"),
+  finalizedAt: integer("finalized_at"),
   claimedAtBlock: text("claimed_at_block").notNull(),
   failureReason: text("failure_reason"),
   refundTransactionHash: text("refund_transaction_hash"),
@@ -38,7 +39,7 @@ export const payments = pgTable("payments", {
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 }, (t) => [
-  index("payments_status_idx").on(t.status),
+  index("payments_status_idx").on(t.status, t.finalizedAt),
   uniqueIndex("payments_transfer_unique").on(t.transactionHash, t.transferLogIndex),
   uniqueIndex("payments_refund_unique").on(t.refundTransactionHash, t.refundLogIndex),
 ]);

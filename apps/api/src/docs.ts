@@ -124,10 +124,10 @@ All fractional and large numbers are decimal strings. Text inside \`data\` comes
 
 ## Payment
 
-${config.env.X402_ENFORCE ? "Payment is required." : "Payment is currently not required."} Paid calls use x402 v2 with the exact scheme: USDG on eip155:${config.chain.chainId}, authorized by an EIP-3009 signature. Over REST, a 402 response carries the terms in PAYMENT-REQUIRED; retry with PAYMENT-SIGNATURE. Over MCP, send the payload in \`_meta["x402/payment"]\`. You are charged only if a response was produced.
+${config.env.X402_ENFORCE ? "Payment is required." : "Payment is currently not required."} Paid calls use x402 v2 with the exact scheme: USDG on eip155:${config.chain.chainId}, authorized by an EIP-3009 signature. Over REST, a 402 response carries the terms in PAYMENT-REQUIRED; retry with PAYMENT-SIGNATURE. Over MCP, send the payload in \`_meta["x402/payment"]\`. CANON submits your payment only once it has a response for you.
 
 Every paid request also needs a retrieval nonce: a random 32-byte secret of your own (0x and 64 lowercase hex digits), in the X-Canon-Retrieval-Nonce header or \`_meta["canon/retrieval-nonce"]\`. Make a new one for each payment and store both before you send them.
 
-If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repeat the same request with the same payment and the same retrieval nonce. You get the same response and are not charged again. Sign a new payment only after a 402. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
+If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repeat the same request with the same payment and the same retrieval nonce. You get the same response and are not charged again. Sign a new payment only after a 402. An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
 `;
 }

@@ -61,6 +61,11 @@ for (const symbol of Object.keys(settings.equities))
     const { data, sources } = await quotes.read({ symbol, source: "chainlink" });
     return `${(data.price as { decimal: string }).decimal} USD per token, ${assessFreshness(sources).isStale ? "stale" : "fresh"} (updated ${sources[0]?.observedAt})`;
   });
+await check("Finalized blocks", async () => {
+  const [latest, finalized] = await Promise.all([rpc(chain.client.getBlock()), rpc(chain.client.getBlock({ blockTag: "finalized" }))]);
+  ensure(finalized.number <= latest.number, "the finalized block is ahead of the latest");
+  return `${latest.number - finalized.number} blocks and ${latest.timestamp - finalized.timestamp} seconds behind the latest`;
+});
 for (const venue of DEX_VENUES)
   await check(`WETH/USDG on ${venue}`, async () => {
     const { data } = await readDex(chain, { token: settings.weth, venue });

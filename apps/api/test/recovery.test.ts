@@ -96,6 +96,10 @@ async function signedTransfer(to: Address, value: bigint, nonce = randomNonce() 
 const genuine = ({ payload: { payload: { authorization: a, signature } } }: Payment): Hex =>
   transferCall(a.from, a.to, BigInt(a.value), BigInt(a.validAfter), BigInt(a.validBefore), a.nonce, signature);
 const batch = (...calls: Hex[]) => chain.send("Fixtures", "MockBatcher", batcher, "run", [calls.map(() => USDG), calls]);
+/** The chain finalizes a block once two more follow it. */
+const finalize = () => chain.test.mine({ blocks: 2 });
+/** Not decided yet, and the payer is not told to pay again. */
+const undecided = { status: 502, body: { error: { code: "PAYMENT_ERROR", message: expect.stringMatching(/certain only once the chain has finalized/) } } };
 const verified = async (envelope: CanonicalEnvelope, signer = accounts.oracle.address) => expect((await verifyCanonicalEnvelope(envelope, signer)).reason).toBeNull();
 
 describe("attributing payments inside shared transactions", () => {
@@ -133,6 +137,8 @@ describe("attributing payments inside shared transactions", () => {
     const before = await vault();
     // The payer spends the nonce shown to CANON on a transfer to self, beside one genuine payment.
     await batch(await signedTransfer(payer.address, 0n, cheat.nonce), genuine(honest));
+    expect(await send(cheat)).toMatchObject(undecided);
+    await finalize();
     expect(await send(cheat)).toMatchObject({ status: 402, body: { error: expect.stringMatching(/spent on something else/) } });
     expect((await send(honest)).status).toBe(200);
     expect(await row(cheat)).toMatchObject({ status: "void", payload: null });
@@ -142,6 +148,8 @@ describe("attributing payments inside shared transactions", () => {
     "refuses an authorization that was spent on %s", async (_, to, value) => {
       const p = await unanswered(await authorize());
       await batch(await signedTransfer(to(), value, p.nonce), await signedTransfer(chain.vault, PRICE));
+      expect(await send(p)).toMatchObject(undecided);
+      await finalize();
       expect((await send(p)).status).toBe(402);
       expect((await row(p)).status).toBe("void");
     });
@@ -164,6 +172,8 @@ describe("a payment that never happens", () => {
       types: { CancelAuthorization: [{ name: "authorizer", type: "address" }, { name: "nonce", type: "bytes32" }] },
     }));
     await batch(encodeFunctionData({ abi: tokenAbi, functionName: "cancelAuthorization", args: [payer.address, p.nonce, Number(v), r, s] }));
+    expect(await send(p)).toMatchObject(undecided);
+    await finalize();
     expect(await send(p)).toMatchObject({ status: 402, body: { error: expect.stringMatching(/cancelled/) } });
     expect(await send(p)).toMatchObject({ status: 402 });
   });
@@ -176,6 +186,10 @@ describe("a payment that never happens", () => {
     expect((await row(p)).status).toBe("settling");
     await new Promise((r) => setTimeout(r, Math.max(0, p.payload.payload.authorization.validBefore * 1000 - Date.now()) + 1100));
     await chain.test.mine({ blocks: 1 });
+    await api.service.payments?.reconcile();
+    expect((await row(p)).status).toBe("settling");
+    expect(await send(p, api, mine)).toMatchObject(undecided);
+    await finalize();
     const settles = facilitator.calls.filter((c) => c === "settle").length;
     await api.service.payments?.reconcile();
     expect(await row(p)).toMatchObject({ status: "void", failureReason: "the authorization expired unused", payload: null });
@@ -220,7 +234,6 @@ describe("recovery after a crash", () => {
     }) as never);
     // A dead process cleans up nothing.
     vi.spyOn(store, "unlease").mockResolvedValue();
-    vi.spyOn(store, "releasePayment").mockResolvedValue();
   };
   it.each([
     ["claimed", "preparePayment", "before", 1],
@@ -251,7 +264,9 @@ describe("recovery after a crash", () => {
       expect(await send(p, second)).toMatchObject({ status: 409, body: { error: { code: "PAYMENT_IN_PROGRESS" } } });
       await second.store.db.update(second.store.t.payments).set({ leaseUntil: 0 }).where(eq(second.store.t.payments.id, left.id)); // The lease lapses.
     }
-    const recovered = await send(p, second);
+    let recovered = await send(p, second);
+    // The housekeeping done at startup may be looking at it.
+    for (let i = 0; i < 20 && recovered.status === 409; i++) recovered = await new Promise((r) => setTimeout(r, 50)).then(() => send(p, second));
     expect(recovered.status).toBe(200);
     await verified(recovered.body);
     expect(sources).toHaveBeenCalledTimes(reads);
@@ -291,7 +306,7 @@ describe("recovery after a crash", () => {
     const spy = vi.spyOn(signer, "signTypedData").mockRejectedValueOnce(new Error("no key"));
     expect((await send(p)).status).toBe(500);
     expect(await vault()).toBe(before);
-    expect(await row(p)).toBeNull();
+    expect((await row(p)).status).toBe("claimed");
     // The trial signature works, the real one does not.
     spy.mockImplementationOnce(original as never).mockRejectedValueOnce(new Error("no key"));
     expect(await send(p)).toMatchObject({ status: 502, body: { error: { code: "PAYMENT_ERROR", message: expect.stringMatching(/cannot be charged twice/) } } });
@@ -382,7 +397,7 @@ describe("the retrieval nonce", () => {
     const [p, before] = [await authorize(), await vault()];
     expect(await send(p, api, mine)).toMatchObject({ status: 409, body: { error: { code: "NONCE_REUSED" } } });
     expect(await vault()).toBe(before);
-    expect(await row(p)).toBeNull();
+    expect((await row(p)).status).toBe("claimed");
   });
 });
 
@@ -408,6 +423,9 @@ describe("retention and refunds", () => {
       return { p, id: (await row(p)).id };
     };
     const [a, b] = [await pay(), await pay()];
+    expect(await api.store.closeForRefund(b.id, "too early")).toBeNull();
+    await finalize();
+    await api.service.maintain();
     const held = async () => (await chain.read("MockUSDG", "MockUSDG", USDG, "balanceOf", [payer.address])) as bigint;
     await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [stranger.address, 100_000n]);
     const refund = (value: bigint, to = payer.address) => chain.send("MockUSDG", "MockUSDG", USDG, "transfer", [to, value], stranger);

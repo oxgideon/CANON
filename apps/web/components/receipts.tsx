@@ -59,7 +59,7 @@ export function Receipts({ full = false }: { full?: boolean }) {
                 <td>{ENDPOINT_LABEL[r.endpoint] ?? r.endpoint}</td>
                 <td className="mono" title={r.payloadHash}>{short(r.payloadHash, 8, 6)}</td>
                 <td><Freshness stale={r.isStale} /></td>
-                <td>{r.payment.status === "paid" ? <a className="link" href={r.payment.explorerUrl} target="_blank" rel="noreferrer">{r.payment.amount.decimal} USDG</a> : <span className="muted">Not paid</span>}</td>
+                <td>{r.payment.status === "paid" ? <a className="link" href={r.payment.explorerUrl} target="_blank" rel="noreferrer">{r.payment.amount.decimal} USDG</a> : <span className="muted">{r.payment.status === "reversed" ? "Undone by the chain" : "Not paid"}</span>}</td>
                 <td>{r.checkpoint ? `#${r.checkpoint.id}` : <span className="muted">Waiting</span>}</td>
                 <td className="num" title={r.issuedAt}>{ago(r.issuedAt)}</td>
                 {full && <td><button type="button" className="button small" aria-expanded={selected === r.id} onClick={() => setSelected(selected === r.id ? null : r.id)}>{selected === r.id ? "Hide" : "View"}</button></td>}

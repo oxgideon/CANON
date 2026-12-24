@@ -99,14 +99,10 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     const { id, lease } = mine!;
     expect(await store.lease(id, "other")).toBeNull();
     expect((await store.lease(id, lease as string))?.id).toBe(id);
-    await store.releasePayment(id, "other");
-    expect(await store.findPayment({ id })).not.toBeNull();
     // A crash: nothing renews the lease, so it lapses.
     vi.useFakeTimers({ now: Date.now() + LEASE_MS + 1000, toFake: ["Date"] });
     expect((await store.lease(id, "other"))?.id).toBe(id);
     vi.useRealTimers();
-    await store.releasePayment(id, "other");
-    expect(await store.findPayment({ id })).toBeNull();
     await store.close();
   });
   it("keeps the first payload, the first settlement and the first signature", async () => {
@@ -114,11 +110,11 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     const { id } = await claimed(store);
     expect(await store.preparePayment(id, content("1"))).toMatchObject({ status: "prepared", payloadHash: "ph1" });
     expect(await store.preparePayment(id, content("2"))).toMatchObject({ status: "prepared", payloadHash: "ph1", payload: '{"n":1}' });
-    await store.releasePayment(id, "L"); // Only a claim can be forgotten.
+    await store.voidPayment(id, "too late", "claimed"); // Only a claim can be forgotten.
     expect((await store.markSettling(id)).status).toBe("settling");
     expect(await store.markSettled(id, transfer("0xa"))).toMatchObject({ status: "settled", transactionHash: "0xa" });
     expect(await store.markSettled(id, transfer("0xb"))).toMatchObject({ status: "settled", transactionHash: "0xa" });
-    expect((await store.voidPayment(id, "too late")).status).toBe("settled");
+    expect((await store.voidPayment(id, "too late", "settling"))?.status).toBe("settled");
     const results = await Promise.all(["first", "second"].map((e) => store.recordSigned(id, e, call(Date.now()))));
     expect(new Set(results.map((r) => r.envelope)).size).toBe(1);
     expect(results[0]).toMatchObject({ status: "signed", payload: null, payloadHash: "ph1" });
@@ -142,7 +138,7 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     expect(await store.preparePayment(b.id, same)).toBe(false);
     expect(await store.findPayment({ id: b.id })).toMatchObject({ status: "claimed", payload: null });
     expect(await store.claimNonce("n")).toBe(false);
-    expect(await store.voidPayment(a.id, "expired")).toMatchObject({ status: "void", payload: null });
+    expect(await store.voidPayment(a.id, "expired", "prepared")).toMatchObject({ status: "void", payload: null });
     expect(await store.claimNonce("n")).toBe(true);
     await store.close();
   });
@@ -151,24 +147,59 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     const [signed, waiting] = [await settled(store, "1"), await settled(store, "2")];
     const at = Date.now();
     await store.recordSigned(signed, "{}", call(at));
-    const { id: abandoned } = await claimed(store, "3");
     expect(await store.purge()).toEqual([]);
     expect(await store.findPayment({ id: signed })).toMatchObject({ envelope: "{}" });
     expect(await store.purge(at + 1001)).toEqual([]);
     expect(await store.findPayment({ id: signed })).toMatchObject({ status: "signed", envelope: null, payloadHash: "ph1", transactionHash: "0x1" });
     expect(await store.purge(at + UNSIGNED_RETENTION_MS - 60_000)).toEqual([]);
     expect(await store.findPayment({ id: waiting })).toMatchObject({ status: "settled", payload: '{"n":2}' });
+    // Nobody is owed a refund for a payment that a reorganization could still undo.
+    expect(await store.purge(at + UNSIGNED_RETENTION_MS + 60_000)).toEqual([]);
+    await store.finalizePayment(waiting, transfer("0x2"));
     expect(await store.purge(at + UNSIGNED_RETENTION_MS + 60_000)).toMatchObject([{ id: waiting, status: "refund_due", payload: null, payloadHash: "ph2", transactionHash: "0x2" }]);
     expect((await store.recordSigned(waiting, "late", call(at))).status).toBe("refund_due");
-    expect(await store.findPayment({ id: abandoned })).not.toBeNull();
-    await store.purge(2_000_000_001_000);
-    expect(await store.findPayment({ id: abandoned })).toBeNull();
+    await store.close();
+  });
+  it("leaves a claimed payment to its payer until it expires, and keeps a paid one that was never served as a refund", async () => {
+    const store = await open();
+    const { id } = await claimed(store);
+    const due = async (now: number) => (await store.unresolvedPayments(10, now)).map((p) => p.id);
+    expect(await due(Date.now() + LEASE_MS + 1000)).toEqual([]);
+    expect(await due(2_000_000_001_000)).toEqual([id]);
+    expect(await store.refundUnserved(id, transfer())).toMatchObject({ status: "refund_due", transactionHash: "0x1", finalizedAt: expect.any(Number) });
+    const { id: unspent } = await claimed(store, "2");
+    expect(await store.voidPayment(unspent, "expired", "claimed")).toBeNull();
+    await store.close();
+  });
+  it("checks each payment once its block is finalized, and undoes one that is gone", async () => {
+    const store = await open();
+    const [a, b] = [await settled(store, "1", { ...transfer("0x1"), blockNumber: "9" }), await settled(store, "2", { ...transfer("0x2"), blockNumber: "10" })];
+    const due = async (block: bigint) => (await store.unfinalPayments(block, Date.now(), 10)).map((p) => p.id);
+    expect(await due(9n)).toEqual([a]);
+    expect(await due(10n)).toEqual([a, b]);
+    await store.recordSigned(a, "{}", call(1000));
+    await store.recordSigned(b, "{}", call(2000));
+    await store.recordCall(call(3000));
+    const leaves = async () => {
+      const checkpoint = await store.createCheckpoint(4000, 10, () => randomUUID());
+      return checkpoint?.leafCount ?? 0;
+    };
+    // A leaf names its payment, so a call waits until that is settled for good. Free calls do not.
+    expect(await leaves()).toBe(1);
+    await store.finalizePayment(a, { ...transfer("0x1"), blockNumber: "8" });
+    expect(await leaves()).toBe(1);
+    expect(await store.voidPayment(b, "gone", "signed")).toMatchObject({ status: "reversed", envelope: null, transactionHash: "0x2" });
+    expect(await leaves()).toBe(1);
+    expect(await due(10n)).toEqual([]);
+    expect((await store.stats()).paidCalls).toBe(1);
     await store.close();
   });
   it("records a refund once, and only after delivery was ruled out", async () => {
     const store = await open();
     const [a, b] = [await settled(store, "1"), await settled(store, "2")];
     const refund = { refundTransactionHash: "0xr", refundLogIndex: 4 };
+    expect(await store.closeForRefund(a, "x")).toBeNull();
+    for (const id of [a, b]) await store.finalizePayment(id, transfer(id));
     expect(await store.recordRefund(a, refund)).toBeNull();
     expect(await store.closeForRefund(a, "x")).toMatchObject({ status: "refund_due", payload: null });
     expect(await store.closeForRefund(a, "x")).toBeNull();

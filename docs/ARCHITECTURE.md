@@ -40,7 +40,7 @@ A checkpoint leaf is `keccak256(keccak256(abi.encode(payloadHash, nonce, signer,
 
 CANON uses the official `@x402/core` and `@x402/evm` packages, x402 version 2, the `exact` scheme, and EIP-3009 on USDG. Before taking any payment, the API checks onchain that USDG's `DOMAIN_SEPARATOR` matches the configuration and that `authorizationState` exists, and that the facilitator reports support for the network.
 
-A facilitator's word is not enough in either direction. Only the chain decides whether a payment happened, at a depth of `X402_CONFIRMATIONS` blocks (10 by default, a little over a second).
+A facilitator's word is not enough in either direction. Only the chain decides whether a payment happened, at a depth of `X402_CONFIRMATIONS` blocks (10 by default, a little over a second). That is enough to serve a response, and not to decide for good: only a finalized block can say that a payment will never happen, or that one already served is beyond a reorganization.
 
 ### Which transfer paid for which response
 
@@ -66,15 +66,20 @@ Steps 2 to 5 are database constraints or conditional updates, so they hold acros
 
 | State | Meaning | What a retry does |
 | --- | --- | --- |
-| `claimed` | Seen, not submitted. No payload yet | Reads the source |
+| `claimed` | Seen and genuine. No payload yet | Reads the source. If the payment was taken meanwhile, it is not taken again |
 | `prepared` | Exact payload saved | Settles, then signs the saved payload |
 | `settling` | May have been submitted | Asks the chain first, and submits again only if the authorization is unspent |
 | `settled` | Paid and confirmed | Signs the saved payload |
 | `signed` | Response saved | Returns the saved response |
-| `void` | The chain shows it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment |
+| `void` | A finalized block shows that it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment |
 | `refund_due`, `refunded` | Paid but never signed; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
+| `reversed` | Response delivered, but a reorganization undid the payment | 410 |
 
-Sources are read only in `claimed`. From `prepared` on, nothing is read or rebuilt. Every 30 seconds the API also checks interrupted payments against the chain. That check never submits anything.
+Sources are read only in `claimed`. From `prepared` on, nothing is read or rebuilt. CANON never forgets an authorization that can still be spent, even if the request failed, because the facilitator has seen it and could submit it. Every 30 seconds the API checks these against the chain, without submitting anything:
+
+- Interrupted payments become `settled`, or `void` once a finalized block allows it. A `claimed` payment is left to its payer until it expires. Then it is removed if it was not taken, and becomes `refund_due` if it was.
+- Payments that were counted are checked again when their block is finalized, which sets `finalized_at`. A receipt reports this as `payment.final`. If a payment is gone and has expired, its row becomes `void`, or `reversed` if the response was delivered.
+- Receipts of paid calls enter a checkpoint only after `finalized_at`, because a leaf names its payment.
 
 ### Retrieving a paid response
 
@@ -104,7 +109,7 @@ Two facilitator modes:
 
 | Source | Notes |
 | --- | --- |
-| Documents | JSON, CSV, XML, RSS and Atom, inline or by URL. A column is converted only if every value agrees; otherwise it stays text with a warning |
+| Documents | JSON, CSV, XML, RSS and Atom, inline or by URL. A column is converted only if every value agrees; otherwise it stays text with a warning. Parsed in worker threads with memory and time limits. At most 500 fields and 2 MB of output |
 | SEC EDGAR | Filings and XBRL facts. Needs `SEC_USER_AGENT` |
 | Chainlink feeds | The feed's `description()` and the token's `symbol()` must match the requested ticker |
 | Finnhub, Twelve Data | Each needs an API key |

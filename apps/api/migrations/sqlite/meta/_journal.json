@@ -15,6 +15,13 @@
       "when": 1798112182664,
       "tag": "0001_canon2",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "6",
+      "when": 1798120115888,
+      "tag": "0002_finality",
+      "breakpoints": true
     }
   ]
 }

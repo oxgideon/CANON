@@ -4,7 +4,7 @@ Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no m
 
 ## Verdict
 
-The code is ready for a small, supervised launch once the items under [Before launch](#before-launch) are done. It is not ready to hold significant value, because the contracts have not been audited.
+**Not ready to launch.** A security review of commit `a244437` found launch blockers. Those are fixed and have regression tests, but other findings are still open, and the contracts have not been audited. [Security findings](SECURITY.md) lists each one with its status.
 
 ## Verified
 
@@ -51,7 +51,7 @@ What the payment tests cover:
 - **Payments on mainnet.** Only on local chains and the private copy.
 - **Any hosted facilitator.** Hosted mode is not ready to rely on. Our HTTP client and failure handling are tested against the official facilitator code on a local server, which does not show that any hosted service supports USDG on this chain. An earlier version of this page claimed such a local test before one existed. Self-hosted settlement is tested.
 - **SEC EDGAR, Finnhub and Twelve Data live.** Their parsers are tested on sample documents.
-- **A real Postgres server.** The queries are tested on PGlite, which is Postgres compiled to WebAssembly.
+- **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections and a server that stops answering. Failover, replicas and connection poolers are not tested.
 - **Load.** The public RPC is rate-limited, tightly enough that `check:live` has to pause between checks, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
 - **The Chainlink feed addresses against Chainlink's own list.** They come from third-party references. Each read checks the feed's description.
 
@@ -69,7 +69,7 @@ What the payment tests cover:
 
 ## Before launch
 
-1. Have the contracts audited.
+1. Fix the open [security findings](SECURITY.md), and have the contracts audited.
 2. Provide the credentials above and use a multisig as contract owner.
 3. Deploy, then follow [Confirm](DEPLOYMENT.md#6-confirm), including one real payment of a small amount.
 4. Check the data providers' terms. Some restrict reselling their data.
@@ -88,7 +88,8 @@ What the payment tests cover:
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.
 - **Refunds are manual.** CANON detects and records them but cannot send one. See [Refunds](DEPLOYMENT.md#refunds).
-- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain.
+- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized, and marks the receipt `reversed`.
+- **An expired or cancelled payment** is confirmed as such only by a finalized block, about 18 minutes later when measured.
 - **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
 - **x402 clients that do not know the retrieval nonce** get a 400 when they pay. They are not charged. Clients that sign a new payment on every retry can pay twice.
 - **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.

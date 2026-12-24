@@ -67,10 +67,60 @@ try {
   ensure((await vaultBalance()) === received, "a retry was charged");
   console.log("ok    Retry: the same bytes and no second charge. A wrong retrieval nonce or another request gets HTTP 403");
 
+  // Attacks from docs/SECURITY.md, which need the real contract to mean anything.
+  const pay = async (signature?: { from: Address }) => {
+    const accepted = required.accepts[0]!;
+    const made: any = await new x402Client().register("eip155:4663", new ExactEvmScheme(accounts.payer)).createPaymentPayload(required);
+    const { authorization } = made.payload;
+    // A contract wallet's own code judges the signature, so any bytes will do.
+    const payload = signature ? { ...made, accepted, payload: { signature: `0x${"11".repeat(70)}`, authorization: { ...authorization, from: signature.from } } } : made;
+    return { authorization: payload.payload.authorization, signature: payload.payload.signature, headers: { "payment-signature": encodePaymentSignatureHeader(payload), "x-canon-retrieval-nonce": randomNonce() } };
+  };
+  const contractWallet = async (burn: bigint, onlyWhenReal: boolean) => {
+    const from = await chain.deploy("Fixtures", "MockWallet", [burn, onlyWhenReal]);
+    await chain.test.waitForTransactionReceipt({ hash: await wallet.writeContract({ address: USDG, abi: erc20Abi, functionName: "transfer", args: [from, 100_000n] }) });
+    return pay({ from });
+  };
+  /** Gas used by every transaction of the facilitator's wallet since a block. */
+  const facilitatorGas = async (after: bigint) => {
+    let gas = 0n;
+    for (let blockNumber = after + 1n; blockNumber <= (await chain.test.getBlockNumber({ cacheTime: 0 })); blockNumber++)
+      for (const hash of (await chain.test.getBlock({ blockNumber })).transactions) {
+        const receipt = await chain.test.getTransactionReceipt({ hash });
+        if (receipt.from.toLowerCase() === accounts.facilitator.address.toLowerCase()) gas += receipt.gasUsed;
+      }
+    return gas;
+  };
+  const outcomes: string[] = [];
+  for (const [name, burn, hides, status, limit] of [["honest", 0n, false, 200, 150_000n], ["burning", 28_000_000n, false, 402, 0n], ["burning only outside simulations", 28_000_000n, true, 502, 150_000n]] as const) {
+    const payment = await contractWallet(burn, hides);
+    const before = await chain.test.getBlockNumber({ cacheTime: 0 });
+    const response = await fetch(url, { headers: payment.headers });
+    const spent = await facilitatorGas(before);
+    ensure(response.status === status, `a contract wallet that is ${name} got ${response.status}: ${await response.text()}`);
+    ensure(spent <= limit, `a contract wallet that is ${name} made the facilitator use ${spent} gas`);
+    outcomes.push(`${name} ${status}, ${spent} gas`);
+  }
+  console.log(`ok    Gas (H4): contract wallets on the real contract got: ${outcomes.join("; ")}`);
+
+  const early = await pay();
+  const read = api.service.chain.client.readContract;
+  api.service.chain.client.readContract = ((call: { functionName: string }) => (call.functionName === "latestRoundData" ? Promise.reject(new Error("source down")) : read(call as never))) as never;
+  const unserved = await fetch(url, { headers: early.headers });
+  ensure(unserved.status >= 500, `expected a failed read, got ${unserved.status}`);
+  api.service.chain.client.readContract = read;
+  const { from, to, value, validAfter, validBefore, nonce } = early.authorization;
+  await chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [from, to, BigInt(value), BigInt(validAfter), BigInt(validBefore), nonce, early.signature]);
+  const beforeRetry = await vaultBalance();
+  const recovered = await fetch(url, { headers: early.headers });
+  ensure(recovered.status === 200 && (await vaultBalance()) === beforeRetry, `a payment taken after a failed request was not honoured: ${recovered.status}`);
+  console.log("ok    Late settlement (M5): a payment submitted by someone else after a failed request still got its response, with one charge");
+
   await new Promise((r) => setTimeout(r, 5100)); // receipts must be five seconds old
-  await chain.test.mine({ blocks: 1 }); // an idle copy has no new blocks, so its clock stands still
+  await chain.test.mine({ blocks: 3 }); // an idle copy has no new blocks, so its clock stands still and nothing is finalized
+  await api.service.payments?.reconcile();
   const checkpoint = await api.service.checkpoints.commit();
-  ensure(checkpoint?.leafCount === 1, "the receipt was not checkpointed");
+  ensure(checkpoint?.leafCount === 3, `expected the 3 paid receipts in the checkpoint, got ${checkpoint?.leafCount}`);
   const { receipts } = (await (await fetch(`${api.url}/v1/receipts`)).json()) as { receipts: { id: string }[] };
   const { checkpointProof } = (await (await fetch(`${api.url}/v1/receipts/${receipts[0]!.id}`)).json()) as { checkpointProof: { status: string } };
   ensure(checkpointProof.status === "proven", `verifyReceipt says ${checkpointProof.status}`);

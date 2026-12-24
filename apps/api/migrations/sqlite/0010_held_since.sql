@@ -1,0 +1,1 @@
+ALTER TABLE `payments` ADD `held_since` integer;

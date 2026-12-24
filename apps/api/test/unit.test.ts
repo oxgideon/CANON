@@ -36,9 +36,14 @@ describe("configuration", () => {
     [{ CHECKPOINT_INTERVAL_SECONDS: "60" }, /REGISTRY_ADDRESS/],
     [{ CORS_ORIGINS: "*" }, /CORS_ORIGINS/],
     [{ EQUITY_LISTINGS: "{" }, /EQUITY_LISTINGS/],
+    [{ RPC_URL: "https://a.example/one", RPC_URL_SECOND: "https://a.example/two" }, /RPC_URL_SECOND: must be another provider/],
+    [{ NODE_ENV: "production", RPC_URL: "https://one.provider.example/k", RPC_URL_SECOND: "https://two.provider.example/k" }, /RPC_URL_SECOND: must be another provider/],
+    [{ NODE_ENV: "production", RPC_URL: "http://10.0.0.5:1", RPC_URL_SECOND: "http://10.0.0.5:2" }, /RPC_URL_SECOND: must be another provider/],
   ])("rejects %o", (env, message) => expect(() => loadConfig(env as Record<string, string>)).toThrow(message));
   it("lets the oracle key send checkpoints when no separate key is set", () => {
     const env = { CHECKPOINT_INTERVAL_SECONDS: "60", REGISTRY_ADDRESS: A };
+    expect(() => loadConfig({ ...env, ORACLE_PRIVATE_KEY: KEY, RPC_URL: "https://rpc.one.example", RPC_URL_SECOND: "https://rpc.other-one.test" })).not.toThrow();
+    expect(() => loadConfig({ ...env, ORACLE_PRIVATE_KEY: KEY, RPC_URL: "http://10.0.0.5:1", RPC_URL_SECOND: "http://11.0.0.5:1" })).not.toThrow();
     expect(() => loadConfig(env)).toThrow(/ORACLE_PRIVATE_KEY/);
     expect(() => loadConfig({ ...env, ORACLE_PRIVATE_KEY: KEY })).not.toThrow();
     expect(() => loadConfig({ ...env, CHECKPOINT_PRIVATE_KEY: KEY })).not.toThrow();

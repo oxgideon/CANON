@@ -7,6 +7,7 @@ import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402
 import { type Address, type Hex, concat, createWalletClient, erc20Abi, http, toEventSelector } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { loadConfig } from "../src/config.js";
+import { proveTaken } from "../src/late.js";
 import { Refunds } from "../src/refunds.js";
 import { USDG, accounts, key, signPayment, startApi, startChain } from "./harness.js";
 
@@ -55,6 +56,15 @@ try {
   const proof = await verifyEnvelopePayment(body, chain.test as never, { asset: USDG, payTo: chain.vault as Address, payer: accounts.payer.address, amount: received });
   ensure(proof.status === "confirmed", `the payment named in the envelope does not check out: ${JSON.stringify(proof.status)}`);
   console.log("ok    Attribution: the real contract's events tie the signed transaction hash and authorization nonce to that transfer");
+
+  await chain.test.mine({ blocks: 3 });
+  const claimed = (await api.store.findPayment({ authorizationKey: `eip155:4663:${USDG}:${accounts.payer.address}:${payment.payload.authorization.nonce}`.toLowerCase() }))!;
+  // The same node twice: this checks the real contract's events, and not that two providers agree.
+  const both = [0, 1].map(() => createChain({ ...settings, rpcUrl: chain.rpcUrl }));
+  const late = await proveTaken(both, claimed);
+  ensure(late.status === "proven" && late.evidence.transactionHash === body.attestation.paymentTransactionHash && late.evidence.logIndex === claimed.transferLogIndex, `the payment cannot be proven afterwards: ${JSON.stringify(late)}`);
+  ensure((await proveTaken(both, { ...claimed, amountUnits: "1" })).status === "elsewhere", "another amount was proven as well");
+  console.log("ok    Late registration: the real contract's events are the evidence that it needs");
 
   const { feeVault, usdgFees } = (await (await fetch(`${api.url}/v1/stats`)).json()) as { feeVault: { status: string; collected: { units: string }; unrouted: { units: string } }; usdgFees: { units: string } };
   ensure(feeVault.status === "ok" && feeVault.collected.units === usdgFees.units && feeVault.unrouted.units === usdgFees.units, `fee accounting does not match: ${JSON.stringify({ feeVault, usdgFees })}`);

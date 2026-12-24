@@ -36,6 +36,15 @@ const query = async <T,>(text: string, values: unknown[] = []): Promise<T[]> => 
   }
   return (await witness.query(text, values)).rows as T[];
 };
+/** Why the witness holds a payment, if it does. Only operators can ask it. */
+const heldFor = async (key: string): Promise<string | null> => {
+  if (!process.env.WITNESS_OPERATOR_URL) return "not known: set WITNESS_OPERATOR_URL to see it";
+  try {
+    return (await query<{ held: string | null }>("SELECT held FROM canon_witness.payment($1)", [key]))[0]?.held ?? null;
+  } catch {
+    return "not known: the witness did not answer";
+  }
+};
 // The stand-in for USDG on a local test chain has other code. Outside one, refunds are refused before this is looked at.
 const refunds = new Refunds(config, createChain(config.chain), store, query, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
 try {
@@ -45,7 +54,7 @@ try {
     for (const p of rows) {
       const refund = await store.findRefund(p.id);
       print({
-        id: p.id, status: p.status, final: p.finalizedAt !== null, reason: p.failureReason, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
+        id: p.id, status: p.status, final: p.finalizedAt !== null, reason: p.failureReason, held: p.status === "settled" ? await heldFor(p.authorizationKey) : null, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
         transactionHash: p.transactionHash, transferLogIndex: p.transferLogIndex, blockNumber: p.blockNumber, authorizationNonce: p.authorizationNonce, witnessKey: p.authorizationKey,
         endpoint: p.endpoint, payloadHash: p.payloadHash, paidAt: new Date(p.createdAt).toISOString(), keptUntil: p.retainUntil && new Date(p.retainUntil).toISOString(),
         refund: refund && { status: refund.status, wallet: refund.wallet, nonce: refund.nonce, requestedBy: refund.requestedBy, approvedBy: refund.approvedBy, validBefore: refund.validBefore, reportedHash: refund.reportedHash, note: refund.note },
@@ -55,7 +64,9 @@ try {
   } else if (command === "close") {
     const row = await store.giveUp(id, "closed by the operator");
     if (!row) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
-    console.log(`Payment ${row.id} is given up. The running API decides this within a minute, unless the response was signed first. Once the list shows refund_due, request the refund.`);
+    const held = await heldFor(row.authorizationKey);
+    if (held) console.log(`Payment ${row.id} is given up. It is held by the witness: ${held}. While it is, nothing is decided. First one operator has to run \`witness release ${row.authorizationKey}\`, and another has to approve it. Look into it first: a refund for a payment that was already answered or refunded cannot be taken back.`);
+    else console.log(`Payment ${row.id} is given up. The running API decides this within a minute, unless the response was signed first. Once the list shows refund_due, request the refund.`);
   } else if (command === "request") console.log(`Another person now has to look at the payment and run: witness approve ${await refunds.request(id)}`);
   else if (command === "prepare") print((await refunds.prepare(id)).typed);
   else if (command === "sign" && isHex(value)) print({ to: config.chain.usdg, value: "0", data: await refunds.sign(id, value) });

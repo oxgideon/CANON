@@ -287,12 +287,17 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     await expect(approve(sql, stale)).rejects.toThrow(/changed since the request/);
     await confirm(sql);
     await until(() => api.status === "active");
-    const about = (key: string) => api.register({ key, validBefore: 1, payer: "", asset: "", payTo: "", amountUnits: "" }, false);
+    const about = async (key: string) => {
+      const [on = { valid_before: "1", terms: ",,," }] = await sql("SELECT valid_before, terms FROM canon_witness.payments WHERE key = $1", [key]);
+      const [payer, asset, payTo, amountUnits] = on.terms.split(",") as [string, string, string, string];
+      return api.register({ key, validBefore: Number(on.valid_before), payer, asset, payTo, amountUnits }, false);
+    };
     expect(await about("response")).toEqual({ decision: "response", contentHash: "hash-1", held: null });
     expect(await about("refund")).toMatchObject({ decision: "refund" });
     expect(await about("quarantined")).toMatchObject({ decision: null, held: "quarantine" });
     expect(await about("free")).toMatchObject({ decision: null, held: "cold start" });
     expect(await about("unknown")).toBeNull();
+    await expect(api.register({ key: "response", validBefore: 1, payer: "", asset: "", payTo: "", amountUnits: "" }, false)).rejects.toMatchObject({ code: "PAYMENT_HELD" });
   }, 30_000);
 
   it("can be undone until the API writes something, and never after", async () => {

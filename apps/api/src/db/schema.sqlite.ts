@@ -46,6 +46,8 @@ export const payments = sqliteTable("payments", {
   envelope: text("envelope"),
   /** When the stored contents are removed, in milliseconds. */
   retainUntil: integer("retain_until"),
+  /** Since when operators have to look at it first. `retainUntil` moves by as long as that takes. */
+  heldSince: integer("held_since"),
   transactionHash: text("transaction_hash"),
   /** Several payments can share a transaction, so a payment is identified by its transfer. */
   transferLogIndex: integer("transfer_log_index"),

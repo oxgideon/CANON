@@ -3,6 +3,7 @@ import { CanonError } from "@canon/core";
 import type { FastifyBaseLogger } from "fastify";
 import type { Client } from "pg";
 import type { Store, WitnessEntry } from "./db/store.js";
+import type { Evidence } from "./late.js";
 
 export type Decision = "response" | "refund" | "void";
 export interface Standing {
@@ -32,6 +33,11 @@ export interface Decider {
    * current epoch may be new. Null if it is neither new nor known.
    */
   register(payment: Registration, isNew: boolean): Promise<Standing | null>;
+  /**
+   * Records a payment that was never registered, and that a finalized block has. It is held until operators release it.
+   * Refuses evidence that contradicts what is on record.
+   */
+  registerLate(payment: Registration, evidence: Evidence): Promise<Standing | null>;
   /** The first decision stands. Returns whatever that is, or null if the payment was never registered. */
   decide(payment: Registration, decision: Decision, contentHash: string | null): Promise<Standing | null>;
   correct(key: string, transactionHash: string, hash: string): Promise<{ transactionHash: string; hash: string }>;
@@ -58,6 +64,8 @@ export class PrimaryDecider implements Decider {
     await this.ready();
     return { decision: null, contentHash: null, held: null };
   }
+  /** Never needed: here every payment counts as registered. */
+  registerLate = () => this.register();
   async decide(_: Registration, decision: Decision, contentHash: string | null): Promise<Standing> {
     await this.ready();
     return { decision, contentHash, held: null };
@@ -77,7 +85,8 @@ export const PAYMENT_TIMEOUT_SECONDS = 120;
 export const MAX_SKEW_MS = 30_000;
 const PAGE = 5_000;
 /** The version of the witness's database that this software was made for: see witness-schema.ts. */
-export const WITNESS_VERSION = 2;
+export const WITNESS_VERSION = 3;
+const termsOf = ({ payer, asset, payTo, amountUnits }: Registration) => [payer, asset, payTo, amountUnits].join(",").toLowerCase();
 export const GENESIS = "0".repeat(64);
 
 export const nextHead = (head: string, { seq, kind, key, data }: Pick<WitnessEntry, "seq" | "kind" | "key" | "data">) =>
@@ -218,10 +227,18 @@ export class Witness implements Decider {
   }
 
   async register(payment: Registration, isNew: boolean): Promise<Standing | null> {
-    const terms = [payment.payer, payment.asset, payment.payTo, payment.amountUnits].join(",").toLowerCase();
+    const terms = termsOf(payment);
     return this.#standing(payment.key, await this.#change(
       ({ epoch }) => ({ kind: "register", key: payment.key, data: `${payment.validBefore} ${epoch} ${terms}` }),
       "SELECT * FROM canon_witness.register($1, $2, $3, $4, $5, $6, $7, $8, $9)", [payment.key, payment.validBefore, terms, isNew],
+    ));
+  }
+
+  async registerLate(payment: Registration, { transactionHash, logIndex, blockNumber, blockHash }: Evidence): Promise<Standing | null> {
+    const [terms, proof] = [termsOf(payment), [transactionHash, logIndex, blockNumber, blockHash]];
+    return this.#standing(payment.key, await this.#change(
+      ({ epoch }) => ({ kind: "late", key: payment.key, data: [payment.validBefore, epoch, terms, ...proof].join(" ") }),
+      "SELECT * FROM canon_witness.register_late($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", [payment.key, payment.validBefore, terms, ...proof],
     ));
   }
 
@@ -427,6 +444,10 @@ export class Witness implements Decider {
           const code = codeOf(error);
           if (code === "CW008") return null;
           if (code === "CW005") throw new CanonError("PAYMENT_MISMATCH", "This authorization cannot be accepted: it must expire within 900 seconds, and not be from before a loss of records", { cause: error });
+          if (code === "CW012") {
+            this.log.error({ err: error, key: values[0] }, "what is asked for a payment contradicts its record at the witness. Nothing was changed, and people have to look at it");
+            throw new CanonError("PAYMENT_HELD", "What CANON knows about this payment contradicts its record at the witness, so the operator has to look at it", { cause: error });
+          }
           // The lease ran out, which a renewal repairs, or an operator did something, which the renewal reads.
           const renew = code === "CW003" || code === "CW004";
           if (error instanceof Unknown) this.#open = { before: { seq: state.seq, head: state.head }, entry, fences: [] };

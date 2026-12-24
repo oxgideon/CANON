@@ -1,0 +1,1 @@
+ALTER TABLE "payments" ADD COLUMN "held_since" bigint;

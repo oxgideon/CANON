@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { type Store, openStore } from "../../src/db/store.js";
-import { GENESIS, type Registration, Witness, nextHead } from "../../src/witness.js";
+import { GENESIS, type Registration, Witness, nextHead, WITNESS_VERSION } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server, installWitness } from "./cluster.js";
 import { startProxy } from "./proxy.js";
@@ -47,7 +47,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
       for (const attempt of ["SELECT * FROM canon_witness.payments", "UPDATE canon_witness.state SET seq = 0", "DELETE FROM canon_witness.history", "SELECT canon_witness._append('decide', 'k', 'refund', 'api')", "CREATE TABLE canon_witness.x (a int)"])
         await expect(server.sql(attempt, [], login), `${login}: ${attempt}`).rejects.toThrow(/permission denied/);
     await expect(server.sql("SELECT canon_witness.approve(1)", [], "api")).rejects.toThrow(/permission denied/);
-    await expect(server.sql("SELECT * FROM canon_witness.quarantine('[]')", [], "api")).rejects.toThrow(/permission denied/);
+    await expect(server.sql("SELECT * FROM canon_witness.quarantine('[]', $1)", [WITNESS_VERSION], "api")).rejects.toThrow(/permission denied/);
     await expect(server.sql("SELECT * FROM canon_witness.open('a', 'b', 2)", [], "alice")).rejects.toThrow(/permission denied/);
   });
 
@@ -103,7 +103,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const { epoch } = await a.witness.identity();
     // Another instance took over meanwhile, and this one has not noticed.
     await server.sql("UPDATE canon_witness.state SET lease_until = now() - interval '1 second'");
-    await server.sql("SELECT * FROM canon_witness.open('other', 'other epoch', 2)", [], "api");
+    await server.sql("SELECT * FROM canon_witness.open('other', 'other epoch', $1)", [WITNESS_VERSION], "api");
     await expect(a.witness.decide(p, "response", "late")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(await server.sql("SELECT decision, held FROM canon_witness.payments")).toEqual([{ decision: null, held: "cold start" }]);
     expect(epoch).not.toBe("other epoch");
@@ -286,7 +286,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await a.witness.close();
     await server.restoreDump("before.dump");
     const known = JSON.stringify(await a.store.witnessedPayments());
-    const quarantine = async () => (await server.sql<Record<string, string>>("SELECT * FROM canon_witness.quarantine($1)", [known], "alice"))[0]!;
+    const quarantine = async () => (await server.sql<Record<string, string>>("SELECT * FROM canon_witness.quarantine($1, $2)", [known, WITNESS_VERSION], "alice"))[0]!;
     const at = now();
     const result = await quarantine();
     expect([Number(result.imported), Number(result.held)]).toEqual([3, 2]);
@@ -313,7 +313,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await server.sql("SELECT canon_witness.approve($1)", [id], "bob");
     expect(await b.witness.register(lost, false)).toMatchObject({ held: "quarantine" });
     const contradiction = JSON.stringify([{ kind: "decide", key: decided.key, data: "refund " }]);
-    await expect(server.sql("SELECT * FROM canon_witness.quarantine($1)", [contradiction], "alice")).rejects.toThrow(/decided twice/);
+    await expect(server.sql("SELECT * FROM canon_witness.quarantine($1, $2)", [contradiction, WITNESS_VERSION], "alice")).rejects.toThrow(/decided twice/);
   }, 40_000);
 
   it("the commands do the same for people", async () => {

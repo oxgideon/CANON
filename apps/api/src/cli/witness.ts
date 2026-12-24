@@ -12,9 +12,9 @@
  *
  * With WITNESS_OPERATOR_URL, each operator's own login, and DATABASE_URL:
  *   witness status                 how it is, whether our copy of its history agrees, and what waits for whom
- *   witness held                   list the payments that wait for operators
+ *   witness held                   list the payments that wait for operators. One that is `unregistered` comes with evidence
  *   witness confirm                state that no decision was lost, after a restart of the API or the witness
- *   witness release <key>          state that one held payment was investigated and never decided
+ *   witness release <key>          state that one held payment was investigated, and was never answered or refunded
  *   witness approve <number>       approve what another person asked for. confirm and release need this
  *   witness quarantine             after a loss: hold everything undecided, and accept no earlier payment
  */
@@ -68,7 +68,7 @@ async function run(): Promise<void> {
         return console.log(`Another person now has to run: witness approve ${id}`);
       }
       if (command === "quarantine") {
-        const { imported, held, min_valid_before } = await one("SELECT * FROM canon_witness.quarantine($1)", [JSON.stringify(await store.witnessedPayments())]);
+        const { imported, held, min_valid_before } = await one("SELECT * FROM canon_witness.quarantine($1, $2)", [JSON.stringify(await store.witnessedPayments()), WITNESS_VERSION]);
         // If this stops halfway, the API refuses to start, and quarantine can simply be run again.
         await store.startWitnessCopy(async (save) => {
           for (let after = 0; ; ) {

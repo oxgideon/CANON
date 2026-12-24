@@ -37,6 +37,7 @@ const schema = z.object({
 
   CHAIN_ID: withDefault(int(1, Number.MAX_SAFE_INTEGER), ROBINHOOD_CHAIN_ID),
   RPC_URL: withDefault(httpUrl, ROBINHOOD_DEFAULTS.rpcUrl),
+  RPC_URL_SECOND: optional(httpUrl),
   EXPLORER_URL: withDefault(httpUrl, ROBINHOOD_DEFAULTS.explorerUrl),
   USDG_ADDRESS: withDefault(address, ROBINHOOD_DEFAULTS.usdg),
   WETH_ADDRESS: withDefault(address, ROBINHOOD_DEFAULTS.weth),
@@ -116,6 +117,11 @@ export interface Config {
 }
 
 const sameServer = (a: string, b: string) => URL.canParse(a) && URL.canParse(b) && new URL(a).host === new URL(b).host;
+/** Two names under one domain are most likely one company. That two companies share nothing, nobody can check here. */
+const provider = (url: string) => {
+  const { hostname } = new URL(url);
+  return /^[\d.]+$|:/.test(hostname) ? hostname : hostname.split(".").slice(-2).join(".");
+};
 const USDG_DECIMALS = 6;
 const toUnits = (decimal: string): bigint => {
   const [whole = "0", fraction = ""] = decimal.split(".");
@@ -144,6 +150,8 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     problems.push("CHECKPOINT_INTERVAL_SECONDS: needs REGISTRY_ADDRESS and ORACLE_PRIVATE_KEY or CHECKPOINT_PRIVATE_KEY");
   if (env.TIER_DISCOUNT_BPS.some((bps) => bps > 10_000)) problems.push("TIER_DISCOUNT_BPS: values cannot exceed 10000");
   if (env.TIER_RATE_LIMITS.some((n) => n < 1)) problems.push("TIER_RATE_LIMITS: values must be positive");
+  if (env.RPC_URL_SECOND && (sameServer(env.RPC_URL, env.RPC_URL_SECOND) || (env.NODE_ENV === "production" && provider(env.RPC_URL) === provider(env.RPC_URL_SECOND))))
+    problems.push("RPC_URL_SECOND: must be another provider than RPC_URL, because it checks what that one says");
   if (env.NODE_ENV === "production") {
     if (!env.ORACLE_PRIVATE_KEY) problems.push("ORACLE_PRIVATE_KEY: required in production");
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) problems.push("WITNESS_DATABASE_URL: required in production when X402_ENFORCE=true");

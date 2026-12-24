@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { type ChainContext, CanonError, type EndpointPath, PAYMENT_SCHEME, type PaymentBinding, TRANSFER_WITH_AUTHORIZATION, amountFromUnits, matchPayment, paymentNonce, rpc } from "@canon/core";
+import { type ChainContext, CanonError, createChain, type EndpointPath, PAYMENT_SCHEME, type PaymentBinding, TRANSFER_WITH_AUTHORIZATION, amountFromUnits, matchPayment, paymentNonce, rpc } from "@canon/core";
 import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError } from "@x402/core/types";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
@@ -11,6 +11,7 @@ import { usdgAbi } from "./contracts.js";
 import { LEASE_MS, type PaymentRow, type Store, type Transfer } from "./db/store.js";
 import { selfHostedFacilitator } from "./facilitator.js";
 import type { GasSender } from "./gas.js";
+import { proveTaken } from "./late.js";
 import type { PaymentState } from "./payment-state.js";
 import { type Decider, PAYMENT_TIMEOUT_SECONDS, type Registration, type Standing } from "./witness.js";
 
@@ -109,6 +110,8 @@ export class PaymentGate {
   readonly #payTo: Address;
   /** Set if CANON settles with its own gas wallet. */
   readonly #sender: GasSender | null;
+  /** Another provider, to check what the first says before a payment is registered late. */
+  readonly #second: ChainContext | null;
   #ready: Promise<void> | null = null;
 
   constructor(
@@ -119,6 +122,7 @@ export class PaymentGate {
     readonly log: FastifyBaseLogger,
   ) {
     const { env } = config;
+    this.#second = env.RPC_URL_SECOND ? createChain({ ...config.chain, rpcUrl: env.RPC_URL_SECOND }) : null;
     this.network = `eip155:${config.chain.chainId}`;
     this.#payTo = env.X402_PAY_TO as Address;
     const token = env.X402_FACILITATOR_TOKEN;
@@ -319,7 +323,7 @@ export class PaymentGate {
   async #admitted(session: HeldPayment, seenBefore: boolean, isBound: boolean): Promise<HeldPayment> {
     const { row } = session;
     try {
-      session.standing = await this.decider.register(registration(row), isBound);
+      session.standing = (await this.decider.register(registration(row), isBound)) ?? (await this.#registerLate(row));
     } catch (error) {
       if (!seenBefore && error instanceof CanonError && error.code === "PAYMENT_MISMATCH") await this.store.withdrawClaim(row.id, session.lease);
       await session.release();
@@ -328,7 +332,7 @@ export class PaymentGate {
     if (!session.standing) {
       await session.release();
       // CANON stopped just after it first saw this payment. No facilitator was shown it, so it is very likely to expire,
-      // but whoever holds it can still submit it.
+      // but whoever holds it can still submit it. Once that is final, it is registered late.
       throw new CanonError("PAYMENT_HELD", `CANON stopped before this payment was registered, so it cannot be processed now. If it is taken, the operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
     }
     if (session.standing.held) {
@@ -346,6 +350,31 @@ export class PaymentGate {
       throw this.#notCollecting(row);
     }
     return this.#verified(session, seenBefore);
+  }
+
+  /**
+   * For a payment that CANON claimed and then never registered, because it stopped in between. If two providers prove that
+   * it was taken, the witness gets a record of it, which operators have to release. Null if there is no such proof now.
+   */
+  async #registerLate(row: PaymentRow): Promise<Standing | null> {
+    const about = { payment: row.id, authorizationNonce: row.authorizationNonce };
+    const alert = (why: string) => this.log.error({ ...about, why }, `a payment is not registered, and cannot be now: ${why}. See Late registration in docs/DEPLOYMENT.md`);
+    if (!this.#second) {
+      if (row.status === "settled" || (await this.#isSpent(row))) alert("it was taken or cancelled, and RPC_URL_SECOND is not set, so nothing can prove which");
+      return null;
+    }
+    const proof = await proveTaken([this.chain, this.#second], row);
+    if (proof.status === "unclear" || (row.status === "settled" && proof.status !== "proven")) alert(proof.status === "waiting" ? "it settled, and no finalized block has it yet" : proof.why);
+    if (proof.status !== "proven") return null;
+    const { transactionHash, logIndex, blockNumber } = proof.evidence;
+    if (row.finalizedAt !== null && row.transactionHash !== transactionHash) {
+      alert("our own record names another transaction than the chain");
+      return null;
+    }
+    const standing = await this.decider.registerLate(registration(row), proof.evidence);
+    this.log.error({ ...about, transactionHash }, "a payment was taken that the witness did not know. It is on record now, and waits until two operators release it");
+    await this.store.markSettled(row.id, { transactionHash, transferLogIndex: logIndex, blockNumber });
+    return standing;
   }
 
   /** Renews the lease while the request runs, so only a crash lets it lapse. */
@@ -646,6 +675,28 @@ export class PaymentGate {
     await this.#sender?.finalize(finalized.number);
     await this.#each(async () => (await this.store.unresolvedPayments(RECONCILE_BATCH, finalized.timestamp)).filter((row) => row.updatedAt <= started), (row) => this.#resolve(row.id, finalized));
     await this.#each(() => this.store.unfinalPayments(finalized.number, started, RECONCILE_BATCH), (row) => this.#finalize(row, finalized));
+    let last = "";
+    for (let rows; (rows = await this.store.settledPayments(last, RECONCILE_BATCH)).length; last = rows.at(-1)!.id) {
+      const page = [rows];
+      await this.#each(async () => page.shift() ?? [], (row) => this.#follow(row.id));
+    }
+  }
+
+  /** Finds a settled payment that the witness does not know, and stops the time to collect while one is held. */
+  async #follow(id: string): Promise<void> {
+    const lease = randomUUID();
+    const row = await this.store.lease(id, lease);
+    if (!row) return;
+    try {
+      if (row.status !== "settled") return;
+      const standing = (await this.decider.register(registration(row), false)) ?? (await this.#registerLate(row));
+      if (!standing) return;
+      // Nobody could collect one that was not registered, however long ago it was made.
+      if (standing.held) await this.store.pauseCollection(id, standing.held === "unregistered");
+      else if (row.heldSince !== null) await this.store.resumeCollection(id);
+    } finally {
+      await this.store.unlease(id, lease);
+    }
   }
 
   async #resolve(id: string, finalized: Finalized): Promise<void> {

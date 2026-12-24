@@ -71,6 +71,13 @@
       "when": 1798153295184,
       "tag": "0009_witness_identity",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1798154938439,
+      "tag": "0010_held_since",
+      "breakpoints": true
     }
   ]
 }

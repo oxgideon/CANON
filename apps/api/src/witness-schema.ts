@@ -14,6 +14,7 @@ export { WITNESS_VERSION };
 const VERSIONS: Record<number, { file: string; schema: string }> = {
   1: { file: "schema.sql", schema: "964a9e795f3482c96d3ded112df0ad152289324f9447c29fe613569d13006f27" },
   2: { file: "0002_version.sql", schema: "e20af19042e1db81a5be1b51cda2aef45639363b7b1b486858e86250e8c06ee3" },
+  3: { file: "0003_late_registration.sql", schema: "141ae4de5d8310b70da81773a821dbfe338fbf4fc4760c6979d56285737d39b0" },
 };
 const read = (path: string) => readFileSync(new URL(`../witness/${path}`, import.meta.url), "utf8");
 const upgradeTo = (version: number) => read(`upgrades/${VERSIONS[version]!.file}`);
@@ -54,6 +55,8 @@ async function* rowsOf(client: ClientBase, sql: string, values: unknown[] = []):
 
 /** Which columns the records of a version have. An upgrade may add some, and has to leave the others as they are. */
 const PAYMENT_COLUMNS = ["key", "epoch", "valid_before", "terms", "held", "decision", "content_hash", "corrected_transaction", "correction_hash"];
+/** Since version 3. The digest covers them through the history, so that it stays the same across versions. */
+const LATE_COLUMNS = ["late_transaction", "late_log_index", "late_block", "late_block_hash"];
 
 export interface Examination {
   version: number;
@@ -117,16 +120,22 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       for (const u of undecided.values()) if (u.held === null) (u.held = "cold start"), n++;
       if (String(n) !== data) problem(`${where}: it held ${data} payments, and should have held ${n}`);
       epoch = key!;
-    } else if (kind === "register") {
+    } else if (kind === "register" || kind === "late") {
       if (p) problem(`${where}: payment ${key} was registered before`);
       if (isApi && second !== epoch) problem(`${where}: payment ${key} names another epoch`);
-      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null };
+      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null, late_transaction: null, late_log_index: null, late_block: null, late_block_hash: null };
+      if (kind === "late") {
+        const [terms, ...proof] = made.terms!.split(" ");
+        if (proof.length !== LATE_COLUMNS.length) problem(`${where}: the evidence for payment ${key} is not complete`);
+        Object.assign(made, { terms, held: "unregistered" }, Object.fromEntries(LATE_COLUMNS.map((c, i) => [c, proof[i] ?? null])));
+      }
       expected.set(key!, made);
       undecided.set(key!, made);
     } else if (kind === "decide") {
       if (!p || p.decision) problem(`${where}: payment ${key} was ${p ? "decided before" : "never registered"}`);
       else {
         if (isApi && p.held && first !== "void") problem(`${where}: payment ${key} was decided while it was held`);
+        if (first === "void" && p.late_transaction) problem(`${where}: payment ${key} was called void, and there is evidence that it was made`);
         Object.assign(p, { decision: first, content_hash: second || null, held: null });
         undecided.delete(key!);
       }
@@ -145,7 +154,7 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       if (kind === "refund" && p?.decision !== "refund") problem(`${where}: no refund was decided for payment ${key}`);
       if (i >= 0 && n !== freed) problem(`${where}: it freed ${n} payments, and should have freed ${freed}`);
     } else if (kind === "quarantine") {
-      for (const u of undecided.values()) u.held = "quarantine";
+      for (const u of undecided.values()) if (u.held !== "unregistered") u.held = "quarantine";
       if (second !== String(undecided.size)) problem(`${where}: it held ${second} payments, and should have held ${undecided.size}`);
       epoch = null;
     } else if (kind === "upgrade" || kind === "downgrade") epoch = null;
@@ -156,13 +165,14 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
   for (const left of unused.values()) for (const a of left) problem(`approval ${a.id} (${a.action} ${a.target}) is not in the history`);
 
   const counts = { history: at.seq, payments: 0, undecided: 0, held: 0, approvals: approvals.length };
-  for await (const row of rowsOf(client, `SELECT ${PAYMENT_COLUMNS.map((c) => `${c}::text`)} FROM canon_witness.payments p ORDER BY p.key COLLATE "C"`)) {
-    add("payment", ...Object.values(row));
+  const columns = version >= 3 ? [...PAYMENT_COLUMNS, ...LATE_COLUMNS] : PAYMENT_COLUMNS;
+  for await (const row of rowsOf(client, `SELECT ${columns.map((c) => `${c}::text`)} FROM canon_witness.payments p ORDER BY p.key COLLATE "C"`)) {
+    add("payment", ...PAYMENT_COLUMNS.map((c) => row[c]));
     counts.payments++;
     if (!row.decision) counts.undecided++, row.held && counts.held++;
     const says = expected.get(row.key!);
     expected.delete(row.key!);
-    const differs = says ? PAYMENT_COLUMNS.filter((c) => says[c] !== row[c]) : [];
+    const differs = says ? columns.filter((c) => says[c] !== row[c]) : [];
     if (!says) problem(`payment ${row.key}: the history does not know it`);
     else if (differs.length) problem(`payment ${row.key}: ${differs.map((c) => `${c} is ${row[c]}, and the history says ${says[c]}`).join("; ")}`);
   }

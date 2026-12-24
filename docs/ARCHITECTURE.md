@@ -80,6 +80,7 @@ A paid call uses it twice. `register` records the payment before anyone can char
 | One instance has the right to decide, for 10 seconds at a time. Any longer pause, or a jump of its clock, makes it start again | Two instances, or one woken from a saved copy, deciding apart from each other |
 | An epoch is started only for an API that names the witness's version. An upgrade ends the current epoch, and counts as a restart | Software of another version recording something that this one does not understand |
 | The primary database remembers which witness it was used with | Another witness, which would give refunds other nonces |
+| A payment that was taken before it was registered gets a record only with evidence from a finalized block, on which two RPC providers agree. It is held, and only `release` frees it | A payment that nobody may decide about, or one that is decided on the word of a single provider |
 | No change without a synchronous standby. A restart or promotion of the witness stops it until operators confirm | A decision lost in a failover |
 
 If the network to the witness fails, paid calls stop, and go on when it returns. If the histories disagree, paid calls stop until operators act. A held payment is answered with `PAYMENT_HELD` (409), and gets neither a response nor a refund by itself.

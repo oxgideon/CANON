@@ -57,6 +57,7 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | Finding | Status |
 | --- | --- |
 | The witness had no version and no way to upgrade it. An API of another release could have written to it, and reinstalling it would have lost every decision and the protection against a second refund | Fixed. Upgrades keep every record, or undo themselves, and an API of another version can change nothing. See [Upgrading the witness](DEPLOYMENT.md#upgrading-the-witness) |
+| M-2b. A payment that was taken although CANON stopped before the witness knew of it stayed settled for ever: no response, no refund, and on no list | Fixed. With proof from two RPC providers it is registered late, and held until two operators release it. See [Late registration](DEPLOYMENT.md#late-registration) and [its limits](#late-registration) |
 | M-3. One operator's `quarantine` can put back a decision that was never made. And two logins need not be two people | **Open.** See [What still depends on trusting operators](#what-still-depends-on-trusting-operators) |
 | M11. Both databases go back to before the same decision | **Open, and blocks a launch on mainnet** |
 
@@ -139,6 +140,14 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 - The checks find loss, damage and careless edits. The history's hashes have no key, so the owner of the witness could write one that adds up. Only the copy in the primary database would show it.
 - `witness digest` reports what does not add up, and nothing repairs it.
 
+#### Late registration
+
+- The witness cannot see the chain. It takes the API's word for the evidence, so an API that was taken over could register payments that never were. They would only be held.
+- Two providers that are wrong in the same way, or are really one, can get a false payment registered. It would be held too. Nothing in the software can tell whether two providers are independent.
+- **If both databases go back to before a payment was registered, one that was already answered looks exactly like one that never was** (M11). It comes back held, with good evidence that it was paid. Releasing it gives a second outcome. Only the operators' investigation prevents that.
+- A late payment is not registered while a provider is down or behind. It is reported every time CANON looks, and nothing is lost by waiting.
+- The providers are asked for old events and receipts, not for old state, because the public provider does not keep state as far back as its finalized block.
+
 ### What still depends on trusting operators
 
 The witness knows logins, not people. **Two logins are not proof of two people**, and nothing stops one person from holding both.
@@ -146,13 +155,15 @@ The witness knows logins, not people. **Two logins are not proof of two people**
 | Recovery | What a wrong or dishonest use can do |
 | --- | --- |
 | `confirm`, two logins | Free payments whose decision was lost, so that one gets a second outcome |
-| `release`, two logins | The same for one payment |
+| `release`, two logins | The same for one payment, and for one that was registered late |
+| `refunds close`, **one** login to the primary database | Give up a response that the payer could still have collected. A refund is then due, which needs two logins and is switched off in production |
+| `RPC_URL` and `RPC_URL_SECOND`, whoever sets up the API | Name two providers that are really one |
 | `quarantine`, **one** login | It puts back what the operator's own `DATABASE_URL` says. A prepared database can bring in payments and decisions that never were |
 | `upgrade`, `downgrade`, `install --replace-lost`: the owner's login | Anything. The owner can change every record and rule |
 
 **What errors say (M-2a)**
 - `payment.status` is as good as the RPC. One that lies about the chain can make it wrong, as it can for a payment itself (see M9).
-- If CANON stopped before a payment was registered at the witness, that payment is held and cannot be finished. Its error says so, and the payment can still be taken by whoever holds it.
+- If CANON stopped before a payment was registered at the witness, that payment cannot be finished, and its error says so. Whoever holds it can still submit it. Then it is registered late, and waits for operators.
 - `not_submitted` speaks for CANON only. A facilitator that has seen a payment could submit it on its own.
 - The website cannot keep a payment in a browser that stores nothing, or after the visitor clears its data. In the first case it says so and warns before the page is closed.
 - Anyone who can run scripts on the website's origin, or use the same browser profile, can read the saved payments and secrets, and so fetch those responses. They cannot redirect the money.

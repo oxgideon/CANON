@@ -66,6 +66,7 @@ DATABASE_URL=postgres://...
 WITNESS_DATABASE_URL=postgres://...
 ORACLE_PRIVATE_KEY=0x...
 RPC_URL=https://...
+RPC_URL_SECOND=https://...
 X402_ENFORCE=true
 X402_PAY_TO=<CanonFeeVault>
 X402_FACILITATOR_URL=https://...
@@ -103,9 +104,34 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | `decided twice, differently` | The two databases contradict each other about a payment. Stop, keep both, and investigate |
 | The log says `it has version …` | The witness and the API are of different releases. Nothing is decided. See [Upgrading the witness](#upgrading-the-witness) |
 | The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then `witness quarantine`. This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
-| One payment stays held | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
+| `witness held` shows a payment as `unregistered` | It was taken while CANON had no record of it at the witness. See [Late registration](#late-registration) |
+| One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
 
 `confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
+
+### Late registration
+
+CANON writes a payment down in its own database first, and then at the witness, before anyone is shown it. If it stops between the two, the witness does not know the payment. It normally expires unused. But whoever holds it can still submit it, and then CANON was paid for a call that nobody may decide about.
+
+CANON looks for such payments on every retry, and in the background. **It registers one late only if two RPC providers agree** that a finalized block has exactly this payment: the same payer, recipient, token, amount and authorization, in the same transaction and block. Then the payment is on `witness held` as `unregistered`, with its transaction, log index, block and block hash.
+
+`RPC_URL_SECOND` is the second provider. Use another company, on other infrastructure. In production CANON refuses two addresses under one domain, but it **cannot check that two providers are independent**: two companies can resell the same nodes. Without the setting nothing is registered late, and such payments are only reported.
+
+Late registration decides nothing. A late payment stays held, whatever `confirm` says and however often anything restarts, until two operators release it:
+
+1. Look at the transaction yourself, in a block explorer or with a third provider. Do not rely on the evidence that CANON saved.
+2. Find out whether this payment was **ever answered or refunded**. Look in the logs, in backups of both databases, and for transfers from the refund wallet to the payer. If either database was restored, a decision may have been lost, and nothing in the software can show it.
+3. Only if you are sure that it was not: one person runs `witness release <key>`, and another `witness approve <number>`. If you are not sure, leave it held.
+
+Then the payer gets the response by sending the same request again. If nobody collects it within 30 days, a refund becomes due. The 30 days stand still while any payment is held. For a late one they begin when it is registered. `refunds close` ends them early, and still decides nothing while the payment is held.
+
+| The log says | What to do |
+| --- | --- |
+| `a payment was taken that the witness did not know` | Follow the steps above |
+| `a payment is not registered, and cannot be now: …` | Nothing was recorded. The providers contradict each other, one did not answer, or `RPC_URL_SECOND` is not set. CANON tries again by itself. If it goes on, find out which provider is wrong |
+| `contradicts its record at the witness` | Nothing was changed. Find out why before you release or close anything |
+
+A payment that CANON's own database does not have is never registered. `refunds reconcile` lists transfers that no payment on record explains.
 
 ### Upgrading the witness
 
@@ -115,6 +141,7 @@ The witness has a version, and an API works only with the version that it was ma
 | --- | --- | --- |
 | 1 | `witness/schema.sql` | The witness as first released |
 | 2 | `witness/upgrades/0002_version.sql` | The version itself, and the check of it |
+| 3 | `witness/upgrades/0003_late_registration.sql` | [Late registration](#late-registration). An ordinary registration must now match the terms on record too |
 
 **Never reinstall a witness to upgrade it.** That loses every decision, and its identity.
 
@@ -209,7 +236,7 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 
 Until then a refund that is due stays due. The software keeps the evidence, and never sends money.
 
-**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. An operator can decide earlier with `refunds close`. No refund is due for a response that was signed but not collected in time.
+**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. That time stands still while operators have to look at the payment. An operator can end it earlier with `refunds close`, and then the API decides unless the payment is held. No refund is due for a response that was signed but not collected in time.
 
 **Who owes it.** The operator of the API that took the payment, from the refund wallet. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it anywhere else, whoever asks: the payer's address is the only proven identity.
 
@@ -254,7 +281,7 @@ The migrations `0004` to `0008` run at startup and add tables and columns. Back 
 
 ## Upgrading to phase 2.2
 
-The migration `0009_witness_identity` adds one column at startup, in which the primary database remembers its witness. If there is a witness already, follow [Upgrading the witness](#upgrading-the-witness).
+The migrations `0009_witness_identity` and `0010_held_since` each add one column at startup: which witness the database was used with, and since when a payment is held. Set `RPC_URL_SECOND` as well. If there is a witness already, follow [Upgrading the witness](#upgrading-the-witness).
 
 ## Moving from SQLite to Postgres
 

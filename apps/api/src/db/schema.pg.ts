@@ -27,6 +27,7 @@ export const payments = pgTable("payments", {
   readAt: integer("read_at"),
   envelope: text("envelope"),
   retainUntil: integer("retain_until"),
+  heldSince: integer("held_since"),
   transactionHash: text("transaction_hash"),
   transferLogIndex: integer("transfer_log_index"),
   blockNumber: text("block_number"),

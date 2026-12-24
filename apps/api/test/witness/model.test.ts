@@ -1,5 +1,5 @@
 // Tries every order of events in a small model of the witness's rules. This checks the design and not the code: the other
-// files here do that. Within its bounds: one payment, two instances, two copies, two restores, no visible restart, and no
+// files here do that. Within its bounds: one payment, two instances, three copies, two restores, no visible restart, and no
 // quarantine, which the model leaves out.
 import { describe, expect, it } from "vitest";
 
@@ -14,11 +14,16 @@ interface Rules {
   lease: boolean;
   /** Operators confirm only if nothing was lost. */
   honest: boolean;
+  /** A payment that was registered late waits for operators. */
+  late: boolean;
+  /** Operators release it only if it has no outcome yet. Nothing but their work makes this true. */
+  investigated: boolean;
 }
 type Decision = "" | "refund" | "void" | `response ${number}`;
 /** `history` has a letter for each entry: `a` by the API, `o` by an operator. */
-interface Witness { epoch: number; history: string; known: boolean; held: boolean; decision: Decision }
-interface Primary { history: string; saved: number[] }
+interface Witness { epoch: number; history: string; known: boolean; held: "" | "cold" | "late"; decision: Decision }
+/** `row`: it saw the payment. */
+interface Primary { row: boolean; history: string; saved: number[] }
 interface Instance { on: boolean; epoch: number; seen: string; draft: number }
 interface State {
   w: Witness; p: Primary; i: [Instance, Instance]; epochs: number; copies: { w: Witness; p: Primary }[]; restores: number; lost: boolean; reads: number;
@@ -27,7 +32,7 @@ interface State {
   delivered: number[]; refunds: number;
 }
 
-const FULL: Rules = { history: true, hold: true, epoch: true, lease: true, honest: true };
+const FULL: Rules = { history: true, hold: true, epoch: true, lease: true, honest: true, late: true, investigated: true };
 const LONGEST = 6;
 const off: Instance = { on: false, epoch: -1, seen: "", draft: -1 };
 
@@ -42,7 +47,7 @@ function* steps(s: State, rules: Rules): Generator<[string, Partial<State>]> {
       // The copy in the primary database has to be the beginning of the witness's history.
       if (!other.on && s.epochs < 3 && w.history.length < LONGEST && w.history.startsWith(p.history)) {
         const history = `${w.history}a`;
-        yield [`${n} starts`, { w: { ...w, epoch: s.epochs, history, held: w.held || (rules.hold && w.known && !w.decision) }, p: { ...p, history }, epochs: s.epochs + 1, ...instance({ on: true, epoch: s.epochs, seen: history, draft: -1 }) }];
+        yield [`${n} starts`, { w: { ...w, epoch: s.epochs, history, held: w.held || (rules.hold && w.known && !w.decision ? "cold" : "") }, p: { ...p, history }, epochs: s.epochs + 1, ...instance({ on: true, epoch: s.epochs, seen: history, draft: -1 }) }];
       }
       if (!rules.lease && me.epoch >= 0) yield [`${n} wakes up`, instance({ on: true })];
       continue;
@@ -58,6 +63,7 @@ function* steps(s: State, rules: Rules): Generator<[string, Partial<State>]> {
     };
     const room = w.history.length < LONGEST;
     if (room) yield [`${n} decides another payment`, change({})];
+    if (!w.known && p.row && w.epoch !== 0 && s.chain === "paid" && room) yield [`${n} registers it late`, change({ known: true, held: rules.late ? "late" : "" })];
     // The payment was made in the first epoch. One that names no epoch would pass for a new one.
     if (!w.known && !(rules.epoch ? w.epoch === 0 : true)) continue;
     if (w.decision.startsWith("response")) {
@@ -65,13 +71,14 @@ function* steps(s: State, rules: Rules): Generator<[string, Partial<State>]> {
       if (p.saved.includes(id) && !s.delivered.includes(id)) yield [`${n} delivers what was decided`, { delivered: [...s.delivered, id] }];
     }
     if (w.decision || !room) continue;
-    if (s.chain === "never") yield [`${n} decides void`, change({ known: true, held: false, decision: "void" })];
+    if (s.chain === "never") yield [`${n} decides void`, change({ known: true, held: "", decision: "void" })];
     if (w.held || s.chain !== "paid") continue;
     if (me.draft >= 0) yield [`${n} decides and delivers response ${me.draft}`, change({ known: true, decision: `response ${me.draft}` }, { delivered: [...new Set([...s.delivered, me.draft])] })];
     yield [`${n} decides a refund, and it is paid`, change({ known: true, decision: "refund" }, { refunds: s.refunds + 1 })];
   }
-  if (w.held && !w.decision && w.history.length < LONGEST && (!s.lost || !rules.honest)) yield ["operators confirm", { w: { ...w, held: false, history: `${w.history}o` } }];
-  if (s.copies.length < 2) yield ["a copy of both is kept", { copies: [...s.copies, { w, p }] }];
+  if (w.held === "cold" && !w.decision && w.history.length < LONGEST && (!s.lost || !rules.honest)) yield ["operators confirm", { w: { ...w, held: "", history: `${w.history}o` } }];
+  if (w.held === "late" && w.history.length < LONGEST && (s.delivered.length + s.refunds === 0 || !rules.investigated)) yield ["operators release it", { w: { ...w, held: "", history: `${w.history}o` } }];
+  if (s.copies.length < 3) yield ["a copy of both is kept", { copies: [...s.copies, { w, p }] }];
   if (s.restores < 2)
     for (const [k, copy] of s.copies.entries()) {
       yield [`the witness goes back to copy ${k}`, { w: copy.w, restores: s.restores + 1, lost: true }];
@@ -81,11 +88,11 @@ function* steps(s: State, rules: Rules): Generator<[string, Partial<State>]> {
 }
 
 function explore(rules: Rules, limit: number): { states: number; complete: boolean; violation: string[] | null } {
-  const before: Witness = { epoch: 0, history: "a", known: false, held: false, decision: "" };
+  const before: Witness = { epoch: 0, history: "a", known: false, held: "", decision: "" };
   const start: State = {
-    w: { ...before, known: true, history: "aa" }, p: { history: "aa", saved: [] }, i: [{ on: true, epoch: 0, seen: "aa", draft: -1 }, off], epochs: 1,
-    // A backup from before the payment.
-    copies: [{ w: before, p: { history: "a", saved: [] } }], restores: 0, lost: false, reads: 0, chain: "", delivered: [], refunds: 0,
+    w: { ...before, known: true, history: "aa" }, p: { row: true, history: "aa", saved: [] }, i: [{ on: true, epoch: 0, seen: "aa", draft: -1 }, off], epochs: 1,
+    // Backups from before the payment, and from between our own record of it and the witness's.
+    copies: [{ w: before, p: { row: false, history: "a", saved: [] } }, { w: before, p: { row: true, history: "a", saved: [] } }], restores: 0, lost: false, reads: 0, chain: "", delivered: [], refunds: 0,
   };
   const seen = new Map<string, [string, string] | null>([[JSON.stringify(start), null]]);
   const queue = [JSON.stringify(start)];
@@ -115,7 +122,7 @@ describe("a model of the witness", () => {
     console.log(`model: ${result.states} states, ${result.complete ? "all of them" : "stopped at the limit"}`);
     expect(result).toMatchObject({ violation: null, complete: true });
   }, 120_000);
-  it.each(["history", "hold", "epoch", "lease", "honest"] as const)("without the rule `%s` it can", (rule) => {
+  it.each(["history", "hold", "epoch", "lease", "honest", "late", "investigated"] as const)("without the rule `%s` it can", (rule) => {
     const { violation } = explore({ ...FULL, [rule]: false }, 3_000_000);
     expect(violation).not.toBeNull();
   }, 120_000);

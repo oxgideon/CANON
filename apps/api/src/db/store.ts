@@ -415,17 +415,41 @@ export class Store {
    */
   async unresolvedPayments(limit: number, finalizedTime: bigint, now = Date.now()): Promise<PaymentRow[]> {
     const { payments } = this.t;
+    const { witnessLog: w } = this.t;
     const expired = and(eq(payments.status, "claimed"), lte(payments.validBefore, Number(finalizedTime)));
+    // There is evidence that it was made, and CANON stopped before it wrote that down here.
+    const late = and(eq(payments.status, "claimed"), inArray(payments.authorizationKey, this.db.select({ key: w.key }).from(w).where(eq(w.kind, "late"))));
     return this.db.select().from(payments)
-      .where(and(or(inArray(payments.status, ["prepared", "settling"]), expired), lt(payments.leaseUntil, now)))
+      .where(and(or(inArray(payments.status, ["prepared", "settling"]), expired, late), lt(payments.leaseUntil, now)))
       .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
   /** Whether any payment still has to be followed on the chain. */
   async hasOpenPayments(): Promise<boolean> {
     const { payments } = this.t;
-    const open = or(inArray(payments.status, ["claimed", "prepared", "settling"]), and(inArray(payments.status, ["settled", "signed"]), isNull(payments.finalizedAt)));
+    const open = or(inArray(payments.status, OPEN), and(eq(payments.status, "signed"), isNull(payments.finalizedAt)));
     return (await this.db.select({ id: payments.id }).from(payments).where(open).limit(1)).length > 0;
+  }
+
+  /** Paid for, and neither answered nor written off. */
+  async settledPayments(after: string, limit: number, now = Date.now()): Promise<PaymentRow[]> {
+    const { payments } = this.t;
+    return this.db.select().from(payments).where(and(eq(payments.status, "settled"), gt(payments.id, after), lt(payments.leaseUntil, now))).orderBy(asc(payments.id)).limit(limit);
+  }
+
+  /** While operators have to look at a payment, nobody can collect it. So its time stands still, or begins again with `fresh`. */
+  async pauseCollection(id: string, fresh: boolean): Promise<void> {
+    const { payments } = this.t;
+    const now = Date.now();
+    await this.db.update(payments).set({ heldSince: now, ...(fresh && { retainUntil: now + UNSIGNED_RETENTION_MS }) })
+      // Not one that an operator gave up: nobody waits for that.
+      .where(and(eq(payments.id, id), eq(payments.status, "settled"), isNull(payments.heldSince), gt(payments.retainUntil, 0)));
+  }
+
+  async resumeCollection(id: string): Promise<void> {
+    const { payments } = this.t;
+    await this.db.update(payments).set({ retainUntil: sql`${payments.retainUntil} + ${Date.now()} - ${payments.heldSince}` as never, heldSince: null })
+      .where(and(eq(payments.id, id), isNotNull(payments.heldSince)));
   }
 
   /** Taken payments, last checked before `now`, whose block is finalized but which have not been checked since. */
@@ -447,7 +471,7 @@ export class Store {
   async overduePayments(limit: number, now = Date.now()): Promise<PaymentRow[]> {
     const { payments } = this.t;
     return this.db.select().from(payments)
-      .where(and(eq(payments.status, "settled"), isNotNull(payments.finalizedAt), lt(payments.leaseUntil, now), lt(payments.retainUntil, now)))
+      .where(and(eq(payments.status, "settled"), isNotNull(payments.finalizedAt), isNull(payments.heldSince), lt(payments.leaseUntil, now), lt(payments.retainUntil, now)))
       .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
@@ -460,7 +484,7 @@ export class Store {
   /** The operator gives up on a response. The API then decides for a refund, unless it was signed meanwhile. */
   async giveUp(id: string, failureReason: string): Promise<PaymentRow | null> {
     const { payments } = this.t;
-    const [row] = await this.db.update(payments).set({ retainUntil: 0, failureReason, updatedAt: Date.now() })
+    const [row] = await this.db.update(payments).set({ retainUntil: 0, heldSince: null, failureReason, updatedAt: Date.now() })
       .where(and(eq(payments.id, id), eq(payments.status, "settled"), isNotNull(payments.finalizedAt))).returning();
     return row ?? null;
   }
@@ -661,7 +685,7 @@ export class Store {
   /** Every payment and decision that was ever copied, oldest first, whatever happened to the witness since. */
   async witnessedPayments(): Promise<Pick<WitnessEntry, "kind" | "key" | "data">[]> {
     const { witnessLog: w } = this.t;
-    return this.db.selectDistinct({ kind: w.kind, key: w.key, data: w.data }).from(w).where(inArray(w.kind, ["register", "decide"])).orderBy(desc(w.kind), asc(w.key));
+    return this.db.selectDistinct({ kind: w.kind, key: w.key, data: w.data }).from(w).where(inArray(w.kind, ["register", "late", "decide"])).orderBy(desc(w.kind), asc(w.key));
   }
 
   /** What was ever copied about one payment. */

@@ -35,10 +35,10 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | --- | --- |
 | Contracts (Foundry) | 38 |
 | Core | 90 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 221 |
-| The same on SQLite, without 7 that need a Postgres server | 214 |
-| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 73 |
-| Model of the witness's rules, which checks the design and not the code | 6 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 224 |
+| The same on SQLite, without 7 that need a Postgres server | 217 |
+| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 118 |
+| Model of the witness's rules, which checks the design and not the code | 8 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
 
@@ -52,6 +52,7 @@ What the payment tests cover:
 - The retrieval nonce: missing, malformed or wrong, over REST and MCP, and its absence from responses, receipts, database and logs
 - The 30-day path, and refunds: two people, wrong signatures, a claimed transaction that is something else, repeated submission, expiry, a lost record, and a changed USDG
 - The witness: kills at each step, network faults, restores and snapshots of either database or both, two instances, a promoted standby, and the same attacks with a protection removed
+- Late registration: wrong payments and evidence, a provider that lies or is behind, reorganizations, lost messages, attempts at the same time, and restores of either database or both
 - Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
 - One payment at two deployments
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
@@ -63,6 +64,7 @@ What the payment tests cover:
 - **Any hosted facilitator.** Hosted mode is not ready to rely on. Our HTTP client and failure handling are tested against the official facilitator code on a local server, which does not show that any hosted service supports USDG on this chain. An earlier version of this page claimed such a local test before one existed. Self-hosted settlement is tested.
 - **SEC EDGAR, Finnhub and Twelve Data live.** Their parsers are tested on sample documents.
 - **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections, a server that stops answering, and locks and stalls inside transactions. Failover and connection poolers of the primary database are not tested.
+- **Two real RPC providers.** Late registration was tested with one local chain behind two addresses, which could each fail or lie, and once with a real payment on mainnet, read twice from the public provider.
 - **The witness at a real provider.** Its tests use Postgres 16 servers on one machine. No managed service, no real network distance and no load has been tested.
 - **A real multisig.** Refunds have only been signed by a mock. This must be done before launch.
 - **Load.** The public RPC is rate-limited, tightly enough that `check:live` has to pause between checks, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
@@ -79,6 +81,7 @@ What the payment tests cover:
 | The witness: a second Postgres with a synchronous standby, at another provider account, and a login for each of at least two operators | `WITNESS_DATABASE_URL`, `WITNESS_OPERATOR_URL` | Production refuses to start with payments on |
 | Refund wallet: a multisig with at least 3 owners, 2 of whom sign | `REFUND_WALLET_ADDRESS` | No refunds |
 | Production RPC | `RPC_URL` | Uses the rate-limited public one |
+| A second RPC provider, independent of the first | `RPC_URL_SECOND` | Payments that were taken before they were registered are only reported |
 | SEC contact | `SEC_USER_AGENT` | EDGAR requests return an explicit error |
 | Quote provider keys | `FINNHUB_API_KEY`, `TWELVE_DATA_API_KEY` | Quotes only for AAPL, NVDA and TSLA |
 

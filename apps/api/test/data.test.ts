@@ -36,6 +36,9 @@ describe("quotes", () => {
     expect(body.request).toEqual({ symbol: "AAPL", source: "auto" });
   });
   it("marks an old answer stale", async () => expect((await get("/v1/quote?symbol=OLD")).body.freshness.status).toBe("stale"));
+  it("reports a paused oracle as unavailable", async () => {
+    expect((await get("/v1/quote?symbol=PAUSED")).body.error).toMatchObject({ code: "UPSTREAM_UNAVAILABLE", message: expect.stringMatching(/paused/) });
+  });
   it("refuses feeds that do not describe the symbol, non-feeds, unknown symbols and missing keys", async () => {
     expect((await get("/v1/quote?symbol=WRONG")).body.error).toMatchObject({ code: "UPSTREAM_INVALID", message: expect.stringMatching(/describes itself/) });
     expect((await get("/v1/quote?symbol=EMPTY")).body.error.code).toBe("UPSTREAM_INVALID");
@@ -48,11 +51,12 @@ describe("dex", () => {
   it("prices a pair on v2 and v3 at one block", async () => {
     const { body } = await get(`/v1/dex/liquidity?token=${stock}`);
     await authentic(body);
-    const [v2, v3] = body.data.pools;
+    const [v2, v3, empty] = body.data.pools;
     expect(v2).toMatchObject({ venue: "uniswap-v2", price: { decimal: "250" }, reserves: { token: { decimal: "2" }, quote: { decimal: "500" } } });
     expect(v3).toMatchObject({ venue: "uniswap-v3", feePips: 3000, activeLiquidity: "999", reserves: { quote: { decimal: "700" } } });
     expect(Math.abs(Number(v3.price.decimal) - 256)).toBeLessThan(1e-9);
-    expect(body.data.venues).toEqual([{ venue: "uniswap-v2", status: "ok", poolCount: 1 }, { venue: "uniswap-v3", status: "ok", poolCount: 1 }, { venue: "uniswap-v4", status: "no_pool", poolCount: 0 }]);
+    expect(body.data.venues).toEqual([{ venue: "uniswap-v2", status: "ok", poolCount: 1 }, { venue: "uniswap-v3", status: "ok", poolCount: 2 }, { venue: "uniswap-v4", status: "no_pool", poolCount: 0 }]);
+    expect(empty).toMatchObject({ venue: "uniswap-v3", feePips: 10_000, activeLiquidity: "0", price: null });
     expect(body.data.reference.venue).toBe("uniswap-v3");
   });
   it("inverts correctly when the pair is reversed", async () => {

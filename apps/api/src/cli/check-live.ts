@@ -1,12 +1,13 @@
 /** Read-only checks of every external assumption CANON makes, against the configured network. Sends no transactions. */
 import {
-  DEX_VENUES, createChain, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo,
+  DEX_VENUES, createChain, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo, useEnvironmentProxy,
 } from "@canon/core";
 import { domainSeparator, toFunctionSelector, zeroHash } from "viem";
 import { loadConfig } from "../config.js";
 import { registryAbi, usdgAbi } from "../contracts.js";
 
 const { env, chain: settings } = loadConfig({ ...process.env, X402_ENFORCE: "false" });
+if (env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
 const chain = createChain(settings);
 const http = { ...DEFAULT_HTTP, useEnvProxy: env.OUTBOUND_USE_ENV_PROXY };
 let failed = 0;
@@ -39,6 +40,16 @@ await check("USDG EIP-3009", async () => {
   const state = await optionalRead(read({ address: settings.usdg, abi: usdgAbi, functionName: "authorizationState", args: [settings.usdg, zeroHash] }));
   ensure(state !== null, `authorizationState (${toFunctionSelector("authorizationState(address,bytes32)")}) is not supported`);
   return "domain and authorizationState confirmed";
+});
+await check("Stock Token addresses", async () => {
+  const response = await fetch("https://api.robinhood.com/rhj/assets", { signal: AbortSignal.timeout(env.HTTP_TIMEOUT_MS) });
+  ensure(response.ok, `Robinhood's asset list returned HTTP ${response.status}`);
+  const { assets } = (await response.json()) as { assets: { tokenSymbol: string; deployments: { chainId: number; contractAddress: string }[] }[] };
+  for (const [symbol, { token }] of Object.entries(settings.equities)) {
+    const listed = assets.find((a) => a.tokenSymbol === symbol)?.deployments.find((d) => d.chainId === settings.chainId)?.contractAddress;
+    ensure(listed?.toLowerCase() === token.toLowerCase(), `${symbol} is configured as ${token} but listed as ${listed ?? "nothing"}`);
+  }
+  return `${Object.keys(settings.equities).join(", ")} match Robinhood's asset list`;
 });
 for (const symbol of Object.keys(settings.equities))
   await check(`Chainlink ${symbol}`, async () => {

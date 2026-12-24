@@ -8,6 +8,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 contract MockToken is ERC20 {
     uint8 private immutable _decimals;
     uint256 public uiMultiplier = 1.0005e18;
+    bool public oraclePaused;
 
     constructor(string memory symbol_, uint8 decimals_) ERC20(symbol_, symbol_) {
         _decimals = decimals_;
@@ -15,6 +16,10 @@ contract MockToken is ERC20 {
 
     function decimals() public view override returns (uint8) {
         return _decimals;
+    }
+
+    function setOraclePaused(bool paused) external {
+        oraclePaused = paused;
     }
 
     function mint(address to, uint256 amount) external {

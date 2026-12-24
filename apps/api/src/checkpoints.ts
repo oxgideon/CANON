@@ -1,6 +1,6 @@
 import { type ChainContext, CanonError, merkleProof, merkleRoot, optionalRead, receiptLeaf, rpc, unixSeconds } from "@canon/core";
 import type { FastifyBaseLogger } from "fastify";
-import { type Hex, createWalletClient, http, zeroHash } from "viem";
+import { BaseError, ContractFunctionRevertedError, type Hex, createWalletClient, http, zeroHash } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { Config } from "./config.js";
 import { registryAbi } from "./contracts.js";
@@ -63,7 +63,13 @@ export class Checkpoints {
     if (onchainId === 0n) {
       const account = privateKeyToAccount(key);
       const args = [root, BigInt(checkpoint.leafCount), BigInt(checkpoint.periodStart), BigInt(checkpoint.periodEnd)] as const;
-      const { request } = await rpc(client.simulateContract({ account, address, abi: registryAbi, functionName: "commitCheckpoint", args }));
+      const { request } = await rpc(
+        client.simulateContract({ account, address, abi: registryAbi, functionName: "commitCheckpoint", args }).catch((error: unknown) => {
+          const revert = error instanceof BaseError ? error.walk((e) => e instanceof ContractFunctionRevertedError) : null;
+          if (!(revert instanceof ContractFunctionRevertedError)) throw error;
+          throw new CanonError("UPSTREAM_INVALID", `The registry refused the checkpoint: ${revert.data?.errorName ?? "unknown reason"}`);
+        }),
+      );
       const wallet = createWalletClient({ account, chain: client.chain, transport: http(this.config.chain.rpcUrl) });
       transactionHash = await rpc(wallet.writeContract(request));
       await this.store.markCheckpoint(checkpoint.id, { transactionHash });

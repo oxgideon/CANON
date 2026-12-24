@@ -24,8 +24,9 @@ export interface EquityListing {
 }
 
 /**
- * Stock Tokens and Chainlink USD feeds. These come from third-party references that agree with each other,
- * not from an official list, so each read also checks the token's symbol() and the feed's description().
+ * Stock Tokens and Chainlink USD feeds. The tokens match Robinhood's own list, https://api.robinhood.com/rhj/assets
+ * (`pnpm check:live` compares them again). The feeds come from third-party references that agree with each other,
+ * so each read also checks the feed's description() and the token's symbol().
  */
 export const DEFAULT_EQUITIES: Record<string, EquityListing> = {
   AAPL: { token: "0xaF3D76f1834A1d425780943C99Ea8A608f8a93f9", feed: "0x6B22A786bAa607d76728168703a39Ea9C99f2cD0" },

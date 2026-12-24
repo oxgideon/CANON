@@ -1,4 +1,4 @@
-import { type CanonicalEnvelope, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, verifyCanonicalEnvelope } from "@canon/core";
+import { type CanonicalEnvelope, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, useEnvironmentProxy, verifyCanonicalEnvelope } from "@canon/core";
 import { x402Client } from "@x402/core/client";
 import type { PaymentPayload, PaymentRequired } from "@x402/core/types";
 import { ExactEvmScheme } from "@x402/evm/exact/client";
@@ -6,6 +6,7 @@ import { type Hex, isAddressEqual } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 const env = (name: string) => process.env[name] || undefined;
+if (env("OUTBOUND_USE_ENV_PROXY") === "true") useEnvironmentProxy();
 export const API_URL = (env("CANON_API_URL") ?? "http://localhost:4000").replace(/\/$/, "");
 const NETWORK = `eip155:${ROBINHOOD_CHAIN_ID}` as const;
 const account = env("AGENT_PRIVATE_KEY") ? privateKeyToAccount(env("AGENT_PRIVATE_KEY") as Hex) : null;

@@ -5,10 +5,11 @@ Nothing in this repository deploys by itself. Every step that sends a transactio
 ## 1. Check the network
 
 ```bash
-pnpm check:live
+pnpm check:live   # read-only
+pnpm check:fork   # a full payment with the real USDG contract, on a private local copy of the chain
 ```
 
-All checks should pass before you continue. In particular, `USDG EIP-3009` confirms that payments can work.
+All checks should pass before you continue.
 
 ## 2. Choose accounts
 

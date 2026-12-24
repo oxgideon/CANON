@@ -11,6 +11,7 @@
     "test": "vitest run", "stack:local": "tsx test/local-stack.ts",
     "checkpoint": "tsx --env-file-if-exists=../../.env src/cli/checkpoint.ts",
     "check:live": "tsx --env-file-if-exists=../../.env src/cli/check-live.ts",
+    "check:fork": "tsx --env-file-if-exists=../../.env test/fork-check.ts",
     "db:generate": "drizzle-kit generate --config drizzle.sqlite.config.ts && drizzle-kit generate --config drizzle.pg.config.ts"
   },
   "dependencies": {

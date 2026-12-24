@@ -31,11 +31,14 @@ async function freePort(): Promise<number> {
   });
 }
 
-/** Starts a local chain with Robinhood Chain's id and a mock USDG at its real address, then deploys CANON's contracts. */
-export async function startChain() {
+/**
+ * Starts a local chain with Robinhood Chain's id and deploys CANON's contracts to it. It has a mock USDG at the
+ * real address, or with forkUrl, a private copy of the real chain with the real USDG.
+ */
+export async function startChain(forkUrl?: string) {
   const port = await freePort();
   const bin = fileURLToPath(new URL("../node_modules/@foundry-rs/anvil/bin.mjs", import.meta.url));
-  const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--port", String(port), "--silent"], { stdio: "ignore", detached: true });
+  const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--port", String(port), "--silent", ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const chain = { id: 4663, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
   const test = createTestClient({ mode: "anvil", chain, transport: http(rpcUrl, { retryCount: 0 }) }).extend(publicActions);
@@ -48,7 +51,11 @@ export async function startChain() {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
-  for (const account of Object.values(accounts)) await test.setBalance({ address: account.address, value: 10n ** 20n });
+  for (const { address } of Object.values(accounts)) {
+    await test.setBalance({ address, value: 10n ** 20n });
+    // On the real chain these well-known keys have EIP-7702 code attached, which changes how signatures are checked.
+    if (forkUrl) await test.setCode({ address, bytecode: "0x" });
+  }
   const wallet = createWalletClient({ account: accounts.deployer, chain, transport: http(rpcUrl) });
   const deploy = async (file: string, name: string, args: unknown[]): Promise<Address> => {
     const { abi, bytecode } = artifact(file, name);
@@ -62,8 +69,10 @@ export async function startChain() {
   const read = (file: string, name: string, address: Address, functionName: string, args: unknown[] = []) =>
     test.readContract({ address, abi: artifact(file, name).abi, functionName, args });
 
-  await test.setCode({ address: USDG, bytecode: artifact("MockUSDG").deployedBytecode.object });
-  await send("MockUSDG", "MockUSDG", USDG, "mint", [accounts.payer.address, 1_000_000_000n]);
+  if (!forkUrl) {
+    await test.setCode({ address: USDG, bytecode: artifact("MockUSDG").deployedBytecode.object });
+    await send("MockUSDG", "MockUSDG", USDG, "mint", [accounts.payer.address, 1_000_000_000n]);
+  }
   const vault = await deploy("CanonFeeVault", "CanonFeeVault", [accounts.deployer.address, USDG, [{ recipient: accounts.stranger.address, bps: 10_000 }]]);
   const registry = await deploy("CanonRegistry", "CanonRegistry", [accounts.deployer.address, accounts.oracle.address, accounts.committer.address]);
   const stakeToken = await deploy("Fixtures", "MockToken", ["STAKE", 18]);
@@ -84,9 +93,12 @@ export async function deployMarket(chain: Chain) {
   const now = BigInt(Math.floor(Date.now() / 1000));
   const token = (symbol: string) => chain.deploy("Fixtures", "MockToken", [symbol, 18]);
   const [stock, weth, old] = [await token("AAPL"), await token("WETH"), await token("OLD")];
+  const paused = await token("PAUSED");
+  await chain.send("Fixtures", "MockToken", paused, "setOraclePaused", [true]);
+  const pausedFeed = await chain.deploy("Fixtures", "MockFeed", ["PAUSED / USD", 1n, now]);
   const venues = await chain.deploy("Fixtures", "MockVenues", []);
   const feed = await chain.deploy("Fixtures", "MockFeed", ["AAPL / USD", 25_012_345_678n, now - 10n]);
-  const staleFeed = await chain.deploy("Fixtures", "MockFeed", ["OLD / USD", 1n, now - 200_000n]);
+  const staleFeed = await chain.deploy("Fixtures", "MockFeed", ["RHOLD / USD", 1n, now - 200_000n]);
   // USDG sorts either side of the stock token depending on its address, so work out reserves by order.
   const stockIs0 = stock.toLowerCase() < USDG.toLowerCase();
   const pair = await chain.deploy("Fixtures", "MockV2Pair", stockIs0 ? [2n * 10n ** 18n, 500_000_000n] : [500_000_000n, 2n * 10n ** 18n]);
@@ -97,12 +109,14 @@ export async function deployMarket(chain: Chain) {
   await chain.send("Fixtures", "MockToken", stock, "mint", [pool, 10n ** 18n]);
   await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [pool, 700_000_000n]);
   await chain.send("Fixtures", "MockVenues", venues, "setPool", [stock, USDG, 3000, pool]);
+  const emptyPool = await chain.deploy("Fixtures", "MockV3Pool", [Q96 * 1_000_000n, 0n]);
+  await chain.send("Fixtures", "MockVenues", venues, "setPool", [stock, USDG, 10_000, emptyPool]);
   await chain.send("Fixtures", "MockVenues", venues, "setV4Price", [v4PoolId(zeroAddress, USDG, 500, 10), (Q96 * 50n) / 1_000_000n]);
   return {
     stock, weth,
     env: {
       WETH_ADDRESS: weth, UNISWAP_V2_FACTORY: venues, UNISWAP_V3_FACTORY: venues, UNISWAP_V4_STATE_VIEW: venues,
-      EQUITY_LISTINGS: JSON.stringify({ AAPL: { token: stock, feed }, OLD: { token: old, feed: staleFeed }, WRONG: { token: stock, feed }, EMPTY: { token: stock, feed: accounts.payer.address } }),
+      EQUITY_LISTINGS: JSON.stringify({ AAPL: { token: stock, feed }, OLD: { token: old, feed: staleFeed }, PAUSED: { token: paused, feed: pausedFeed }, WRONG: { token: stock, feed }, EMPTY: { token: stock, feed: accounts.payer.address } }),
     },
   };
 }

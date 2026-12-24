@@ -45,7 +45,7 @@ const feedAbi = parseAbi([
   "function decimals() view returns (uint8)",
   "function latestRoundData() view returns (uint80 roundId, int256 answer, uint256 startedAt, uint256 updatedAt, uint80 answeredInRound)",
 ]);
-const multiplierAbi = parseAbi(["function uiMultiplier() view returns (uint256)"]);
+const multiplierAbi = parseAbi(["function uiMultiplier() view returns (uint256)", "function oraclePaused() view returns (bool)"]);
 
 function chainlink(chain: ChainContext): Adapter {
   return async (symbol) => {
@@ -54,20 +54,24 @@ function chainlink(chain: ChainContext): Adapter {
     const snapshot = await takeSnapshot(chain);
     const at = { blockNumber: snapshot.blockNumber };
     const read = chain.client.readContract;
-    const [description, decimals, round, tokenSymbol, multiplier] = await Promise.all([
+    const [description, decimals, round, tokenSymbol, multiplier, paused] = await Promise.all([
       optionalRead(read({ address: listing.feed, abi: feedAbi, functionName: "description", ...at })),
       optionalRead(read({ address: listing.feed, abi: feedAbi, functionName: "decimals", ...at })),
       optionalRead(read({ address: listing.feed, abi: feedAbi, functionName: "latestRoundData", ...at })),
       optionalRead(read({ address: listing.token, abi: erc20Abi, functionName: "symbol", ...at })),
       optionalRead(read({ address: listing.token, abi: multiplierAbi, functionName: "uiMultiplier", ...at })),
+      optionalRead(read({ address: listing.token, abi: multiplierAbi, functionName: "oraclePaused", ...at })),
     ]);
     if (!round || decimals === null) throw new CanonError("UPSTREAM_INVALID", `The address configured for ${symbol} is not a Chainlink feed`);
-    // Guards against a wrong or outdated address in the configuration.
-    const described = new RegExp(`(^|[^A-Z])${symbol.replace(/[.-]/g, "\\$&")}([^A-Z]|$)`);
+    // Guards against a wrong or outdated address in the configuration. Robinhood Chain feeds are named
+    // either "Robinhood AAPL / USD" or "RHNVDA / USD".
+    const described = new RegExp(`(^|[^A-Z])(RH)?${symbol.replace(/[.-]/g, "\\$&")}([^A-Z]|$)`);
     if (!description || !described.test(description.toUpperCase()) || !/USD/i.test(description))
       throw new CanonError("UPSTREAM_INVALID", `The feed configured for ${symbol} describes itself as something else`);
     if (tokenSymbol?.toUpperCase() !== symbol)
       throw new CanonError("UPSTREAM_INVALID", `The token configured for ${symbol} reports a different symbol`);
+    // Set while a split or dividend is processed. A paused feed can still return a price that must not be trusted.
+    if (paused) throw new CanonError("UPSTREAM_UNAVAILABLE", `The ${symbol} price oracle is paused for a corporate action`);
     const [roundId, answer, , updatedAt] = round;
     if (answer <= 0n || updatedAt === 0n) throw new CanonError("UPSTREAM_INVALID", `The ${symbol} feed has no valid answer`);
     const observedAt = new Date(Number(updatedAt) * 1000);

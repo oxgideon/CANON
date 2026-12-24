@@ -1,6 +1,6 @@
 import { lookup as dnsLookup } from "node:dns";
 import { BlockList, isIP } from "node:net";
-import { Agent, type Dispatcher, EnvHttpProxyAgent, request } from "undici";
+import { Agent, type Dispatcher, EnvHttpProxyAgent, request, setGlobalDispatcher } from "undici";
 import { keccak256 } from "viem";
 import type { Source } from "./envelope.js";
 import { CanonError } from "./errors.js";
@@ -53,6 +53,14 @@ const publicOnly = new Agent({
   },
 });
 let envProxy: Dispatcher | undefined;
+
+/**
+ * Sends every global fetch (RPC, facilitator) through HTTPS_PROXY. NODE_USE_ENV_PROXY is not enough here,
+ * because loading undici replaces the dispatcher that Node sets up for it.
+ */
+export function useEnvironmentProxy(): void {
+  setGlobalDispatcher((envProxy ??= new EnvHttpProxyAgent()));
+}
 
 export function assertPublicHttpsUrl(raw: string): URL {
   let url: URL;

@@ -50,6 +50,7 @@ if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
 | `pnpm typecheck`, `pnpm build`, `pnpm test` | Checks, builds and tests every package |
 | `pnpm test:contracts` | Foundry tests only |
 | `pnpm check:live` | Checks each external assumption against the configured network. Read-only |
+| `pnpm check:fork` | Pays with the real USDG contract on a private local copy of the chain. Sends nothing to mainnet |
 | `pnpm demo` | Runs both agents against `CANON_API_URL` |
 | `pnpm --filter @canon/api checkpoint` | Commits waiting receipts to the registry. Sends a transaction |
 

@@ -14,6 +14,7 @@
     "test:contracts": "pnpm --filter @canon/contracts test",
     "stack:local": "pnpm --filter @canon/core build && pnpm --filter @canon/contracts build && pnpm --filter @canon/api stack:local",
     "check:live": "pnpm --filter @canon/api check:live",
+    "check:fork": "pnpm --filter @canon/api check:fork",
     "demo": "pnpm --filter @canon/demo-agents demo"
   },
   "devDependencies": {

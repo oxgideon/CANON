@@ -36,7 +36,7 @@ export interface Pool {
   /** Pool contract, or the pool id for Uniswap v4. */
   pool: string;
   feePips: number;
-  /** Quote tokens per whole token, truncated to 18 places. Null if the pool has no price. */
+  /** Quote tokens per whole token, truncated to 18 places. Null if the pool has no price or nothing to trade at it. */
   price: Amount | null;
   /** Active liquidity (L) at the current tick, for concentrated pools. */
   activeLiquidity: string | null;
@@ -111,7 +111,7 @@ async function v3Pools(pair: Pair, factory: Address): Promise<Pool[]> {
       ]);
       return {
         venue: "uniswap-v3", pool, feePips: fee, tick: slot0[1], reserves,
-        price: priceFromSqrt(slot0[0], tokenIs0, token.decimals, quote.decimals),
+        price: liquidity === 0n ? null : priceFromSqrt(slot0[0], tokenIs0, token.decimals, quote.decimals),
         activeLiquidity: liquidity.toString(),
       };
     }),
@@ -139,7 +139,7 @@ async function v4Pools(pair: Pair, stateView: Address): Promise<Pool[]> {
         if (slot0[0] === 0n) return null; // never initialized
         return {
           venue: "uniswap-v4", pool: id, feePips: slot0[3], tick: slot0[1], reserves: null,
-          price: priceFromSqrt(slot0[0], isAddressEqual(currency0, t), token.decimals, quote.decimals),
+          price: liquidity === 0n ? null : priceFromSqrt(slot0[0], isAddressEqual(currency0, t), token.decimals, quote.decimals),
           activeLiquidity: liquidity.toString(),
         };
       });
@@ -175,7 +175,7 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
   const pools = venues.flatMap((v) => v.pools);
   // Depth is only comparable where the pool's own quote balance is known, and v4 cannot report that.
   const deepest = pools
-    .filter((p) => p.price && p.reserves && p.activeLiquidity !== "0")
+    .filter((p) => p.price && p.reserves)
     .sort((a, b) => (BigInt(b.reserves?.quote.units ?? 0) > BigInt(a.reserves?.quote.units ?? 0) ? 1 : -1))[0];
   return {
     request: { ...input, quote: quoteAddress },

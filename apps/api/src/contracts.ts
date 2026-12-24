@@ -7,6 +7,10 @@ export const registryAbi = parseAbi([
   "function checkpointIdOfRoot(bytes32) view returns (uint256)",
   "function getCheckpoint(uint256 id) view returns (Checkpoint)",
   "function verifyInclusion(uint256 id, bytes32 leaf, bytes32[] proof) view returns (bool)",
+  "error NotCommitter(address caller)",
+  "error EmptyCheckpoint()",
+  "error InvalidPeriod(uint64 periodStart, uint64 periodEnd)",
+  "error RootAlreadyCommitted(bytes32 root, uint256 id)",
   "function commitCheckpoint(bytes32 root, uint64 leafCount, uint64 periodStart, uint64 periodEnd) returns (uint256)",
   "event CheckpointCommitted(uint256 indexed id, bytes32 indexed root, address indexed committer, uint64 leafCount, uint64 periodStart, uint64 periodEnd)",
 ]);

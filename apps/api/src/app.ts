@@ -1,4 +1,4 @@
-import { CanonError, ENVELOPE_KINDS } from "@canon/core";
+import { CanonError, ENVELOPE_KINDS, useEnvironmentProxy } from "@canon/core";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -31,6 +31,7 @@ const receiptsQuery = z.strictObject({
 
 export async function buildApp(config: Config, store: Store): Promise<{ app: FastifyInstance; service: CanonService }> {
   const { env } = config;
+  if (env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
   const app = Fastify({
     // Trusts only our own proxies' X-Forwarded-For entries, so callers cannot choose the IP they are limited by.
     trustProxy: env.TRUST_PROXY_HOPS > 0 ? (_address: string, hop: number) => hop < env.TRUST_PROXY_HOPS : false,

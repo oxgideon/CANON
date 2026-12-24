@@ -34,9 +34,11 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | Suite | Tests |
 | --- | --- |
 | Contracts (Foundry) | 38 |
-| Core | 82 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 163 |
-| The same on SQLite | 156 |
+| Core | 90 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 192 |
+| The same on SQLite, without 7 that need a Postgres server | 185 |
+| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 33 |
+| Model of the witness's rules, which checks the design and not the code | 6 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
 

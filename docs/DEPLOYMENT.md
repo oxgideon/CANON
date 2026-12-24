@@ -164,7 +164,7 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 **Refunds are switched off in production.** The code refuses to prepare one on anything but a local test chain, and no setting changes that. **Before launch**, they need:
 
 1. a refund wallet that is a multisig contract with at least 3 owners, of whom at least 2 sign;
-2. a test of that exact kind of multisig, with its real signatures, against the real USDG contract on a private copy of the chain. So far only a mock has been tested;
+2. a test of that exact kind of multisig, with its real signatures, against the real USDG contract on a private copy of the chain. So far only a mock has been tested. **Use a separate multisig for this, with owners made for the test.** A private copy has the same chain id, so a signature by the real refund wallet would be valid on mainnet too;
 3. a reviewed code change that switches them on.
 
 Until then a refund that is due stays due. The software keeps the evidence, and never sends money.

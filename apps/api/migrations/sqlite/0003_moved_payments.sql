@@ -1,0 +1,1 @@
+ALTER TABLE `payments` ADD `signed_transaction_hash` text;

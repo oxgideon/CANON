@@ -210,13 +210,19 @@ export class CanonService {
     }
   }
 
-  /** Signs the payload saved before settlement. Nothing is read or rebuilt. */
-  async #signPaid(row: PaymentRow, transport: CallContext["transport"], started: number): Promise<PaymentRow> {
+  /** Signs the payload saved before settlement. Nothing is read or rebuilt. Signs again if the payment moves meanwhile. */
+  async #signPaid(settled: PaymentRow, transport: CallContext["transport"], started: number): Promise<PaymentRow> {
+    let row = settled;
+    for (let tries = 0; row.status === "settled" && tries < 3; tries++) row = await this.#signOnce(row, transport, started);
+    return row;
+  }
+
+  async #signOnce(row: PaymentRow, transport: CallContext["transport"], started: number): Promise<PaymentRow> {
     if (!row.payload || !row.responseNonce || !row.transactionHash) throw new Error("the settled payment has no saved payload");
     const payload = JSON.parse(row.payload);
     if (hashPayload(payload) !== row.payloadHash) throw new Error("the saved payload no longer matches its hash");
     const envelope = await this.#signed(payload, row.responseNonce, { transactionHash: row.transactionHash, authorizationNonce: row.authorizationNonce });
-    return this.store.recordSigned(row.id, JSON.stringify(envelope), this.#callRecord(envelope, transport, started));
+    return this.store.recordSigned(row.id, JSON.stringify(envelope), this.#callRecord(envelope, transport, started), row.transactionHash);
   }
 
   /** Sends only what is stored, so every retry gets the same bytes. */
@@ -263,6 +269,8 @@ export class CanonService {
     return {
       /** `final`: the payment is in a finalized block, so no reorganization can undo it. */
       status: "paid" as const, final: payment.finalizedAt !== null, amount: amountFromUnits(BigInt(payment.amountUnits), 6), asset: payment.asset, payer: payment.payer, payTo: payment.payTo,
+      /** Set if a reorganization moved the payment after signing: the envelope then names this transaction, which is gone. */
+      signedTransactionHash: payment.signedTransactionHash,
       transactionHash: payment.transactionHash, authorizationNonce: payment.authorizationNonce, blockNumber: payment.blockNumber, explorerUrl: `${this.config.chain.explorerUrl}/tx/${payment.transactionHash}`,
     };
   }

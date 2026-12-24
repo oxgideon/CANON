@@ -8,12 +8,14 @@ import type { CheckpointRow, Receipt, Store } from "./db/store.js";
 
 const MAX_LEAVES = 5000;
 
+/** What the signed envelope says, whatever became of its payment, so anyone who has the envelope gets the same leaf. */
+const signedPayment = (payment: Receipt["payment"]) => (payment?.status === "signed" || payment?.status === "reversed" ? (payment.signedTransactionHash ?? payment.transactionHash) : null);
 const leafFields = ({ call, payment }: Pick<Receipt, "call" | "payment">) => ({
   payloadHash: call.payloadHash as Hex,
   nonce: call.nonce as Hex,
   signer: call.signer as Hex,
   issuedAt: unixSeconds(new Date(call.issuedAt).toISOString()),
-  paymentTransaction: (payment?.status === "signed" ? (payment.transactionHash as Hex | null) : null) ?? zeroHash,
+  paymentTransaction: (signedPayment(payment) as Hex | null) ?? zeroHash,
 });
 export const leafOf = (receipt: Pick<Receipt, "call" | "payment">): Hex => receiptLeaf(leafFields(receipt));
 
@@ -113,7 +115,9 @@ export class Checkpoints {
 
   /** Builds a receipt's inclusion proof and has the registry contract check it. */
   async prove(receipt: Receipt) {
-    const { checkpoint } = receipt;
+    const { checkpoint, payment } = receipt;
+    if (!checkpoint && payment?.status === "reversed") return { status: "excluded" as const, reason: "The payment that the envelope names was undone by a chain reorganization" };
+    if (!checkpoint && payment?.signedTransactionHash) return { status: "excluded" as const, reason: "A chain reorganization moved the payment to another transaction than the envelope names" };
     if (!checkpoint || checkpoint.status !== "committed" || !checkpoint.onchainId) return { status: "not_checkpointed" as const };
     const siblings = await this.store.checkpointCalls(checkpoint.id);
     const index = siblings.findIndex(({ call }) => call.id === receipt.call.id);

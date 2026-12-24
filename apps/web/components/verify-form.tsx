@@ -5,7 +5,7 @@ import { type Info, PINNED_SIGNER, type PaymentView, getJson, postJson } from "@
 
 interface Report { paymentReceipt: PaymentView | null; checkpointProof: { status: string; checkpointId?: string } | null }
 const CHECKPOINT: Record<string, [string, string]> = {
-  proven: ["good", "Included, confirmed by the registry contract"], not_checkpointed: ["", "Not anchored yet"],
+  proven: ["good", "Included, confirmed by the registry contract"], not_checkpointed: ["", "Not anchored yet"], excluded: ["", "Not anchored: the chain changed after signing"],
   mismatch: ["bad", "The registry rejected the proof"], unavailable: ["warn", "The registry could not be checked"],
 };
 
@@ -51,7 +51,7 @@ export function VerifyForm() {
               <div className="muted">{local.result.reason ?? <>Signed by <span className="mono">{local.signer}</span>. Checked in your browser.</>}</div></dd>
             {report && <>
               <dt>Payment receipt</dt>
-              <dd>{!payment ? <span className="badge">No receipt here for this envelope</span> : payment.status === "paid" ? <><span className="badge good">Paid {payment.amount.decimal} USDG</span> <a className="link" href={payment.explorerUrl} target="_blank" rel="noreferrer">Transaction</a></> : <span className="badge">{payment.status === "reversed" ? "Payment undone by the chain" : "Not a paid call"}</span>}</dd>
+              <dd>{!payment ? <span className="badge">No receipt here for this envelope</span> : payment.status === "paid" ? <><span className="badge good">Paid {payment.amount.decimal} USDG</span> <a className="link" href={payment.explorerUrl} target="_blank" rel="noreferrer">Transaction</a>{payment.signedTransactionHash && <div className="muted">A chain reorganization moved this payment. The envelope names a transaction that no longer exists.</div>}</> : <span className="badge">{payment.status === "reversed" ? "Payment undone by the chain" : "Not a paid call"}</span>}</dd>
               <dt>Checkpoint proof</dt>
               <dd><span className={`badge ${tone}`}>{text || "No receipt here for this envelope"}</span>{report.checkpointProof?.checkpointId && <> #{report.checkpointProof.checkpointId}</>}</dd>
             </>}

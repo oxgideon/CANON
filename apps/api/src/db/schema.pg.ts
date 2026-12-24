@@ -29,6 +29,7 @@ export const payments = pgTable("payments", {
   transactionHash: text("transaction_hash"),
   transferLogIndex: integer("transfer_log_index"),
   blockNumber: text("block_number"),
+  signedTransactionHash: text("signed_transaction_hash"),
   finalizedAt: integer("finalized_at"),
   claimedAtBlock: text("claimed_at_block").notNull(),
   failureReason: text("failure_reason"),

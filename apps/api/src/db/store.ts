@@ -308,21 +308,33 @@ export class Store {
     return this.#current(id, await this.#move(this.db, id, ["settled"], { status: "settling", transactionHash: null, transferLogIndex: null, blockNumber: null, retainUntil: null }));
   }
 
-  /** Records where a settled payment ended up. A reorganization can move it to another block or transaction. */
+  /**
+   * Records where a settled payment ended up. A reorganization can move it to another block or transaction. A response
+   * that is already signed keeps naming the old transaction, so that one is kept as well.
+   */
   async finalizePayment(id: string, transfer: Transfer): Promise<void> {
-    await this.#move(this.db, id, ["settled", "signed"], { ...transfer, finalizedAt: Date.now() });
+    const { payments } = this.t;
+    const misnamed = sql`${payments.status} = 'signed' and ${payments.transactionHash} <> ${transfer.transactionHash}`;
+    await this.db.update(payments)
+      .set({ ...transfer, signedTransactionHash: sql`case when ${misnamed} then ${payments.transactionHash} else ${payments.signedTransactionHash} end`, finalizedAt: Date.now(), updatedAt: Date.now() })
+      .where(and(eq(payments.id, id), inArray(payments.status, ["settled", "signed"])));
   }
 
   async touchPayment(id: string): Promise<void> {
     await this.db.update(this.t.payments).set({ updatedAt: Date.now() }).where(eq(this.t.payments.id, id));
   }
 
-  /** Saves the signed response and its receipt together. If another request signed first, its response stands. */
-  async recordSigned(id: string, envelope: string, call: NewCall): Promise<PaymentRow> {
+  /**
+   * Saves the signed response and its receipt together. If another request signed first, its response stands. If the
+   * payment is no longer in the transaction that the response names, nothing is saved and the row is still settled.
+   */
+  async recordSigned(id: string, envelope: string, call: NewCall, transactionHash: string): Promise<PaymentRow> {
+    const { payments } = this.t;
     const moved = await this.db.transaction(async (tx) => {
-      const row = await this.#move(tx, id, ["settled"], { status: "signed", envelope, payload: null, retainUntil: call.expiresAt });
+      const [row] = await tx.update(payments).set({ status: "signed", envelope, payload: null, retainUntil: call.expiresAt, updatedAt: Date.now() })
+        .where(and(eq(payments.id, id), eq(payments.status, "settled"), eq(payments.transactionHash, transactionHash))).returning();
       if (row) await tx.insert(this.t.calls).values({ ...call, id: randomUUID(), createdAt: Date.now(), paymentId: id });
-      return row;
+      return row ?? null;
     });
     return this.#current(id, moved);
   }
@@ -464,8 +476,9 @@ export class Store {
           .select({ call: calls, payment: payments })
           .from(calls)
           .leftJoin(payments, eq(calls.paymentId, payments.id))
-          // A leaf names its payment, so it must not change afterwards.
-          .where(and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), isNotNull(payments.finalizedAt))))
+          // A leaf says what the signed response says, payment included. So a paid call waits until that is final, and
+          // is left out for good if it turned out not to be true.
+          .where(and(isNull(calls.checkpointId), lte(calls.issuedAt, before), or(isNull(calls.paymentId), and(eq(payments.status, "signed"), isNotNull(payments.finalizedAt), isNull(payments.signedTransactionHash)))))
           .orderBy(asc(calls.issuedAt), asc(calls.id))
           .limit(limit)
       ).map((row) => ({ ...row, checkpoint: null }));

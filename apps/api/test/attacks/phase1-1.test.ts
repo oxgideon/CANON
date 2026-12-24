@@ -1,8 +1,11 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { type CanonicalEnvelope, receiptLeaf, unixSeconds } from "@canon/core";
+import { type Hex, zeroHash } from "viem";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startFacilitator } from "../facilitator.js";
+import { leafOf } from "../../src/checkpoints.js";
 import { type Api, type Chain, USDG, accounts, key, startApi, startChain } from "../harness.js";
 import { PRICE, WALLET, authorize, post, send, sleep, submitDirectly, vaultBalance } from "./client.js";
 
@@ -141,4 +144,94 @@ describe("R2: payments that cannot be taken must not cost CANON lasting work", (
       counter.close();
     }
   }, 40_000);
+});
+
+describe("R3: a reorganization must not leave the envelope, receipt and checkpoint telling different stories", () => {
+  /** The leaf that anyone holding only the signed envelope works out. */
+  const leafOfEnvelope = ({ attestation: a }: CanonicalEnvelope) =>
+    receiptLeaf({ payloadHash: a.payloadHash as Hex, nonce: a.nonce as Hex, signer: a.signer as Hex, issuedAt: unixSeconds(a.issuedAt), paymentTransaction: (a.paymentTransactionHash as Hex | null) ?? zeroHash });
+  const finalize = async (api: Api) => {
+    await sleep(5200); // Receipts must be five seconds old.
+    await chain.test.mine({ blocks: 3 });
+    await api.service.payments?.reconcile();
+    return api.service.checkpoints.commit();
+  };
+  const receiptOf = async (api: Api, r: Awaited<ReturnType<typeof send>>) => (await send(api, {}, `/v1/receipts/${r.headers.get("x-canon-receipt")}`)).body;
+
+  it("a payment that moved to another transaction after its response was signed", async () => {
+    const api = await startApi({ ...paid, REGISTRY_ADDRESS: chain.registry });
+    try {
+      const steady = await send(api, (await authorize(api)).headers);
+      const p = await authorize(api);
+      const snapshot = await chain.test.snapshot();
+      const served = await send(api, p.headers);
+      const signed = served.body.attestation.paymentTransactionHash;
+      await chain.test.revert({ id: snapshot });
+      const { transactionHash: landed } = await submitDirectly(chain, p);
+      expect(landed).not.toBe(signed);
+      const checkpoint = await finalize(api);
+
+      // It was paid for, and the receipt says where, and that the envelope names another transaction.
+      const receipt = await receiptOf(api, served);
+      expect(receipt.payment).toMatchObject({ status: "paid", final: true, transactionHash: landed, signedTransactionHash: signed });
+      // What the envelope says is not true of the chain, so it is not put on the chain, and no proof is claimed for it.
+      expect(receipt.checkpointProof).toMatchObject({ status: "excluded", reason: expect.stringMatching(/another transaction/) });
+      expect(checkpoint?.leafCount).toBe(1);
+      // Its neighbour is not affected.
+      const other = await receiptOf(api, steady);
+      expect(other).toMatchObject({ payment: { status: "paid", final: true, signedTransactionHash: null }, checkpointProof: { status: "proven", leaf: leafOfEnvelope(steady.body) } });
+
+      const report = (await (await fetch(`${api.url}/v1/verify`, post(JSON.stringify({ envelope: served.body })))).json()) as any;
+      expect(report).toMatchObject({ signature: { valid: true }, paymentReceipt: { signedTransactionHash: signed, transactionHash: landed }, checkpointProof: { status: "excluded" } });
+      // A retry gets the same signed bytes, and the header names the transaction that exists.
+      const again = await send(api, p.headers);
+      expect(again).toMatchObject({ status: 200, text: served.text });
+      expect(JSON.parse(Buffer.from(again.headers.get("payment-response") as string, "base64").toString())).toMatchObject({ transaction: landed });
+      expect((await api.store.stats()).paidCalls).toBe(2);
+    } finally {
+      await api.close();
+    }
+  }, 40_000);
+
+  it("a payment that a reorganization undid for good", async () => {
+    const api = await startApi({ ...paid, REGISTRY_ADDRESS: chain.registry });
+    try {
+      const p = await authorize(api, WALLET, undefined, 8);
+      const snapshot = await chain.test.snapshot();
+      const served = await send(api, p.headers);
+      expect(served.status).toBe(200);
+      await chain.test.revert({ id: snapshot });
+      await sleep(5000);
+      await chain.test.setNextBlockTimestamp({ timestamp: BigInt(now() + 5) });
+      const checkpoint = await finalize(api);
+      expect(await receiptOf(api, served)).toMatchObject({ payment: { status: "reversed" }, checkpointProof: { status: "excluded", reason: expect.stringMatching(/undone/) } });
+      expect(checkpoint).toBeNull();
+      // Its leaf is still that of the envelope, never one that says the call was free.
+      const row = await api.store.findReceipt({ id: served.headers.get("x-canon-receipt") as string });
+      expect(leafOf(row!)).toBe(leafOfEnvelope(served.body));
+    } finally {
+      await api.close();
+    }
+  }, 40_000);
+
+  it("a payment that moves while its response is being signed is signed for where it is", async () => {
+    const api = await startApi(paid);
+    try {
+      const p = await authorize(api);
+      const recordSigned = api.store.recordSigned.bind(api.store);
+      const moved = `0x${"cd".repeat(32)}`;
+      let signatures = 0;
+      api.store.recordSigned = async (id, ...rest) => {
+        // Housekeeping finds the payment in another transaction just before the signed response is saved.
+        if (!signatures++) await api.store.finalizePayment(id, { transactionHash: moved, transferLogIndex: 0, blockNumber: "1" });
+        return recordSigned(id, ...rest);
+      };
+      const served = await send(api, p.headers);
+      expect(served.status).toBe(200);
+      expect(served.body.attestation.paymentTransactionHash).toBe(moved);
+      expect(await rows(api)).toMatchObject([{ status: "signed", transactionHash: moved, signedTransactionHash: null }]);
+    } finally {
+      await api.close();
+    }
+  });
 });

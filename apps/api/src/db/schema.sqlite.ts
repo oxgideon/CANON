@@ -48,6 +48,8 @@ export const payments = sqliteTable("payments", {
   /** Several payments can share a transaction, so a payment is identified by its transfer. */
   transferLogIndex: integer("transfer_log_index"),
   blockNumber: text("block_number"),
+  /** The transaction that the signed response names, if a reorganization has since moved the payment to another one. */
+  signedTransactionHash: text("signed_transaction_hash"),
   /** When the transfer was seen in a finalized block. Until then a reorganization could still undo it. */
   finalizedAt: integer("finalized_at"),
   claimedAtBlock: text("claimed_at_block").notNull(),

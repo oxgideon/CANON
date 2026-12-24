@@ -47,11 +47,14 @@ export function parseJsonExact(text: string): Cell {
 const isObject = (value: unknown): value is Record<string, Cell> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** Every column costs work for every row. */
+const MAX_FIELDS = 500;
+
 function toTable(items: Cell[], recordPath: string | null, limit: number): TableData {
   const rows = items.slice(0, limit);
   const objects = rows.map((item) => (isObject(item) ? item : { value: item }));
   const columns = [...new Set(objects.flatMap((row) => Object.keys(row)))];
-  if (columns.length > 500) throw parseFailure("More than 500 distinct fields");
+  if (columns.length > MAX_FIELDS) throw parseFailure(`More than ${MAX_FIELDS} distinct fields`);
   const table = normalizeTable(
     columns,
     objects.map((row) => columns.map((column) => (Object.hasOwn(row, column) ? (row[column] ?? null) : null))),
@@ -116,6 +119,7 @@ export function normalizeCsv(text: string, options: { delimiter?: string; limit:
   }
   const header = rows.shift();
   if (!header) throw parseFailure("CSV has no header row");
+  if (header.length > MAX_FIELDS) throw parseFailure(`More than ${MAX_FIELDS} columns`);
   const returned = rows.slice(0, options.limit);
   return { recordPath: null, recordCount: rows.length, returnedCount: returned.length, ...normalizeTable(header, returned) };
 }
@@ -132,11 +136,38 @@ const xml = new XMLParser({
   ignorePiTags: true,
 });
 
+/** Reads the document once, front to back, to refuse what the parser should not be given. */
+function screenXml(text: string): void {
+  let depth = 0;
+  const after = (end: string, from: number) => {
+    const at = text.indexOf(end, from);
+    if (at < 0) throw parseFailure(`Invalid XML: "${end}" is missing`);
+    return at + end.length;
+  };
+  for (let i = text.indexOf("<"); i >= 0; i = text.indexOf("<", i)) {
+    if (text.startsWith("<!--", i)) i = after("-->", i + 4);
+    else if (text.startsWith("<![CDATA[", i)) i = after("]]>", i + 9);
+    else if (text.startsWith("<?", i)) i = after("?>", i + 2);
+    // Entities can only be declared in a DTD, so refusing one rules out expansion and external-entity attacks.
+    else if (text.startsWith("<!", i)) throw parseFailure("XML document type declarations are not accepted");
+    else {
+      const start = i;
+      // A quoted attribute can contain ">".
+      for (let quote = ""; ++i < text.length; ) {
+        const c = text[i] as string;
+        if (quote) quote = c === quote ? "" : quote;
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === ">") break;
+      }
+      if (text[start + 1] === "/") depth--;
+      else if (text[i - 1] !== "/" && ++depth > 64) throw parseFailure("Invalid XML: nesting exceeds 64 levels");
+    }
+  }
+}
+
 export function parseXml(text: string): Record<string, Cell> {
   const body = text.replace(/^\uFEFF/, "").trimStart();
-  // Entities can only be declared in a DTD, so refusing one rules out expansion and external-entity attacks.
-  if (/<!DOCTYPE/i.test(body.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g, "")))
-    throw parseFailure("XML document type declarations are not accepted");
+  screenXml(body);
   const check = XMLValidator.validate(body);
   if (check !== true) throw parseFailure(`Invalid XML at line ${check.err.line}: ${check.err.msg}`);
   try {
@@ -168,10 +199,26 @@ function textOf(value: Cell | undefined): string | null {
   return typeof raw === "string" && raw.trim() ? raw.trim() : null;
 }
 
+/** Cuts out scripts and styles, contents included, in one pass. One that is never closed is left for tag removal. */
+function withoutScripts(html: string): string {
+  const tags = [...html.matchAll(/<(script|style)\b|<\/(script|style)>/gi)].map((m) => ({ opens: m[1]?.toLowerCase(), closes: m[2]?.toLowerCase(), start: m.index, end: m.index + m[0].length }));
+  const lastClose = new Map(tags.map((tag) => [tag.closes, tag.start]));
+  let [kept, from, open] = ["", 0, undefined as string | undefined];
+  for (const { opens, closes, start, end } of tags) {
+    if (open && closes === open) [kept, from, open] = [`${kept} `, end, undefined];
+    else if (!open && opens && (lastClose.get(opens) ?? -1) > start) [kept, open] = [kept + html.slice(from, start), opens];
+  }
+  return kept + html.slice(from);
+}
+
+function withoutTags(html: string): string {
+  // Past the last ">" no tag can end, and searching for one from every "<" there would take quadratic time.
+  const end = html.lastIndexOf(">") + 1;
+  return html.slice(0, end).replace(/<[^>]*>/g, " ") + html.slice(end);
+}
+
 function plainText(value: Cell | undefined): string | null {
-  const text = textOf(value)
-    ?.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<[^>]*>/g, " ")
+  const text = withoutTags(withoutScripts(textOf(value) ?? ""))
     .replace(/&nbsp;/g, " ")
     .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")
     .replace(/\s+/g, " ")

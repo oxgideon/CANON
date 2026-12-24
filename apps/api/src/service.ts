@@ -1,6 +1,6 @@
 import {
   type AttestationInput, type CanonicalEnvelope, type CanonicalPayload, type ChainContext, CanonError, type EndpointPath, type HandlerResult, type VerificationResult, amountFromUnits, buildPayload,
-  canonicalJson, createChain, createQuoteReader, dexInput, hashPayload, normalize, normalizeInput, quoteInput, randomNonce, readDex, readTransaction, readWallet,
+  canonicalJson, createChain, createParser, createQuoteReader, dexInput, hashPayload, normalize, normalizeInput, quoteInput, randomNonce, readDex, readTransaction, readWallet,
   rpc, signEnvelope, optionalRead, txInput, verifyCanonicalEnvelope, walletInput, ATTESTATION_TYPES, attestationDomain, SCHEMA_VERSION, DEFAULT_HTTP,
   type HttpOptions,
 } from "@canon/core";
@@ -87,6 +87,7 @@ export class CanonService {
   readonly #scheduler: PriorityScheduler;
   readonly #quotes: ReturnType<typeof createQuoteReader>;
   readonly #http: HttpOptions;
+  readonly #parser = createParser();
 
   constructor(
     readonly config: Config,
@@ -106,10 +107,14 @@ export class CanonService {
     });
   }
 
+  close(): Promise<void> {
+    return this.#parser.close();
+  }
+
   #handle(endpoint: EndpointPath, input: unknown): Promise<HandlerResult> {
     switch (endpoint) {
       case "/v1/normalize":
-        return normalize(normalizeInput.parse(input), { http: this.#http, secUserAgent: this.config.env.SEC_USER_AGENT ?? null });
+        return normalize(normalizeInput.parse(input), { http: this.#http, secUserAgent: this.config.env.SEC_USER_AGENT ?? null, parse: this.#parser.parse });
       case "/v1/quote":
         return this.#quotes.read(quoteInput.parse(input));
       case "/v1/dex/liquidity":

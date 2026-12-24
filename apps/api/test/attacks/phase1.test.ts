@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { randomNonce } from "@canon/core";
+import { DEFAULT_PARSER_LIMITS, createParser, randomNonce } from "@canon/core";
 import type { Address } from "viem";
-import { afterAll, afterEach, beforeAll, describe, expect, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { startFacilitator } from "../facilitator.js";
 import { type Chain, USDG, accounts, deployMarket, key, startApi, startChain } from "../harness.js";
 import { PRICE, WALLET, authorize, longestFreeze, post, present, send, sleep, submitDirectly, termsOf, vaultBalance } from "./client.js";
@@ -33,7 +33,7 @@ afterAll(() => {
 const attempt = (url: string, init: RequestInit) => fetch(`${url}/v1/normalize`, init).then(async (r) => (await r.arrayBuffer(), r.status), () => "connection lost");
 
 describe("H1: one small document must not kill the API", () => {
-  openFinding("a free 457 KB request, 1 GB heap", /connection lost/, async () => {
+  it("a free 457 KB request, 1 GB heap", async () => {
     const api = await boot({ RPC_URL: chain.rpcUrl }, 1024);
     try {
       expect(await attempt(api.url, post(WIDE_JSON))).toBe(413);
@@ -43,7 +43,7 @@ describe("H1: one small document must not kill the API", () => {
       api.kill();
     }
   }, 60_000);
-  openFinding("three paid requests, repeated with the same unspent authorizations, 2 GB heap", /connection lost/, async () => {
+  it("three paid requests, repeated with the same unspent authorizations, 2 GB heap", async () => {
     const file = join(tmpdir(), `canon-${randomUUID()}.db`);
     const api = await boot({ ...hosted, DATABASE_URL: `file:${file}` }, 2048);
     try {
@@ -63,17 +63,25 @@ describe("H1: one small document must not kill the API", () => {
 
 describe("H2: small documents must not freeze the API", () => {
   for (const [name, body] of Object.entries(SLOW_DOCUMENTS))
-    openFinding(name, /frozen for \d+ ms/, async () => {
+    it(name, async () => {
       const api = await startApi({ RPC_URL: chain.rpcUrl });
       try {
         let status: number | string = 0;
         const freeze = await longestFreeze(async () => (status = await attempt(api.url, post(body))));
-        if (freeze > 1000) throw new Error(`the API was frozen for ${Math.round(freeze)} ms`);
+        if (freeze > 500) throw new Error(`the API was frozen for ${Math.round(freeze)} ms`);
         expect([200, 413, 422]).toContain(status);
       } finally {
         await api.close();
       }
     }, 60_000);
+  it("stops a document that is too slow or too large for a worker, and keeps answering", async () => {
+    const parser = createParser({ ...DEFAULT_PARSER_LIMITS, workers: 1, timeoutMs: 400, memoryMb: 48 });
+    const options = { format: "json" as const, limit: 1000 };
+    const wide = `[${"{},".repeat(330_000)}{}]`;
+    await expect(parser.parse(wide, options)).rejects.toMatchObject({ code: "PAYLOAD_TOO_LARGE", message: expect.stringMatching(/memory|seconds/) });
+    expect((await parser.parse("[1]", options)).data.records).toEqual([{ value: "1" }]);
+    await parser.close();
+  });
 });
 
 describe("H4: a payer must not be able to drain the gas wallet", () => {

@@ -169,6 +169,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
     const timer = setInterval(() => service.checkpoints.commit().catch((err) => app.log.error({ err }, "checkpoint failed")), env.CHECKPOINT_INTERVAL_SECONDS * 1000);
     app.addHook("onClose", async () => clearInterval(timer));
   }
+  app.addHook("onClose", () => service.close());
   app.addHook("onClose", () => store.close());
   return { app, service };
 }

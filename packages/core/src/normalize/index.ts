@@ -1,10 +1,13 @@
 import { keccak256, stringToHex } from "viem";
 import { z } from "zod";
-import type { HandlerResult, Source, Warning } from "../envelope.js";
+import type { HandlerResult, Source } from "../envelope.js";
 import { CanonError } from "../errors.js";
 import { type FetchedDocument, type HttpOptions, fetchDocument } from "../http.js";
-import { normalizeEdgar, padCik } from "./edgar.js";
-import { type TableData, normalizeCsv, normalizeFeed, normalizeJson, normalizeXml, parseJsonExact } from "./parsers.js";
+import type { ParseDocument } from "./document.js";
+import { padCik } from "./edgar.js";
+import { parseJsonExact } from "./parsers.js";
+
+export { DEFAULT_PARSER_LIMITS, type ParserLimits, createParser } from "./isolate.js";
 
 export const normalizeInput = z
   .strictObject({
@@ -36,6 +39,8 @@ export interface NormalizeConfig {
   http: HttpOptions;
   /** The SEC refuses automated requests that do not identify a contact. */
   secUserAgent: string | null;
+  /** From `createParser`, because documents come from strangers. */
+  parse: ParseDocument;
 }
 
 export async function normalize(input: NormalizeInput, config: NormalizeConfig): Promise<HandlerResult> {
@@ -43,52 +48,17 @@ export async function normalize(input: NormalizeInput, config: NormalizeConfig):
   const document = await load(input, config, sources);
   sources.push(document.source);
 
-  const { limit, recordPath, delimiter, form, concept } = input;
-  let data: Record<string, unknown>;
-  let warnings: Warning[] = [];
-  const checks = ["document_parsed"];
-  const table = ({ warnings: found, ...rest }: TableData) => {
-    warnings = found;
-    checks.push("columns_have_one_type");
-    return rest;
-  };
-  let observedAt: string | null = document.source.observedAt;
-  switch (input.format) {
-    case "json":
-      data = table(normalizeJson(document.text, { recordPath, limit }));
-      break;
-    case "csv":
-      data = table(normalizeCsv(document.text, { delimiter, limit }));
-      break;
-    case "xml":
-      data = table(normalizeXml(document.text, { recordPath, limit }));
-      break;
-    case "rss":
-    case "atom": {
-      const feed = normalizeFeed(document.text, { limit });
-      if (feed.standard !== input.format)
-        throw new CanonError("PARSE_FAILED", `Document is ${feed.standard}, not ${input.format}`);
-      data = { ...feed };
-      checks.push("feed_kind_matches");
-      observedAt = feed.updatedAt ?? observedAt;
-      break;
-    }
-    case "sec-edgar": {
-      const { observedAt: filedAt, ...rest } = normalizeEdgar(document.text, { form, concept, limit });
-      data = rest;
-      checks.push("edgar_document");
-      // For a live download the question is how current SEC's file is, not how recently the company filed.
-      observedAt = document.source.type === "web" ? document.source.fetchedAt : filedAt;
-      break;
-    }
-  }
-  document.source.observedAt = observedAt;
+  const { format, limit, recordPath, delimiter, form, concept } = input;
+  const { data, checks, warnings, documentTime } = await config.parse(document.text, { format, limit, recordPath, delimiter, form, concept });
+  // For a live SEC download the question is how current SEC's file is, not how recently the company filed.
+  if (format === "sec-edgar" && document.source.type === "web") document.source.observedAt = document.source.fetchedAt;
+  else document.source.observedAt = documentTime ?? document.source.observedAt;
 
   const { content, ...echoed } = input;
   return {
     // The signed request carries the hash of an inline document rather than the document itself.
     request: { ...echoed, ...(content === undefined ? {} : { contentHash: document.source.contentHash }) },
-    data: { format: input.format, ...data },
+    data: { format, ...data },
     sources,
     checks,
     warnings,

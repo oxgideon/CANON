@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { assertPublicHttpsUrl, DEFAULT_HTTP, isPublicAddress } from "../src/http.js";
 import { normalize, normalizeInput } from "../src/normalize/index.js";
+import { type DocumentOptions, type ParsedDocument, parseToJson } from "../src/normalize/document.js";
 import { normalizeCsv, normalizeFeed, normalizeJson, normalizeXml } from "../src/normalize/parsers.js";
 import { normalizeEdgar } from "../src/normalize/edgar.js";
 import { buildPayload } from "../src/payload.js";
@@ -109,7 +110,7 @@ describe("sec edgar", () => {
 });
 
 describe("normalize()", () => {
-  const config = { http: DEFAULT_HTTP, secUserAgent: null };
+  const config = { http: DEFAULT_HTTP, secUserAgent: null, parse: async (text: string, options: DocumentOptions) => JSON.parse(parseToJson(text, options)) as ParsedDocument };
   it("validates source combinations", () => {
     expect(normalizeInput.safeParse({ format: "json" }).success).toBe(false);
     expect(normalizeInput.safeParse({ format: "json", content: "1", url: "https://e.com" }).success).toBe(false);
@@ -122,6 +123,27 @@ describe("normalize()", () => {
     expect(out.request).not.toHaveProperty("content");
     expect(out.sources).toMatchObject([{ type: "inline", role: "data", observedAt: null }]);
     expect(buildPayload("/v1/normalize", out)).toMatchObject({ sourceType: "inline", observedAt: null, isStale: true });
+  });
+  it("does not let quotes, comments or CDATA hide a document type", () => {
+    const run = (content: string) => normalizeXml(content, { limit: 10 });
+    expect(() => run('<a b="<!--"><!DOCTYPE x [<!ENTITY y "z">]><c d="-->"/></a>')).toThrow(/not accepted/);
+    expect(run('<a b=">" c="<!--"><!-- <!DOCTYPE x> --><d><![CDATA[<!DOCTYPE x>]]></d></a>').records[0]).toMatchObject({ a: { d: "<!DOCTYPE x>" } });
+    expect(() => run(`${"<a>".repeat(65)}${"</a>".repeat(65)}`)).toThrow(/nesting/);
+  });
+  it("removes scripts and tags from feed text, and keeps text that only looks like them", () => {
+    const summary = (html: string) => (normalizeFeed(`<rss><channel><title>x</title><item><description><![CDATA[${html}]]></description></item></channel></rss>`, { limit: 1 }).items[0]?.summary);
+    expect(summary("a<script>if (1 < 2) {}</script>b<STYLE x>p{}</style>c <b>d</b>")).toBe("a b c d");
+    expect(summary("1 < 2 and <script>never closed <style>s</style> end")).toBe("1 never closed end");
+    expect(summary("3 > 2 < 4")).toBe("3 > 2 < 4");
+  });
+  it("refuses an answer far larger than its document, whatever is repeated in it", () => {
+    const long = "k".repeat(500_000);
+    const filings = { recent: { accessionNumber: Array.from({ length: 1000 }, (_, i) => `a${i}`) } };
+    const cases: [string, DocumentOptions["format"], string?][] = [
+      [`${long}\n${"1\n".repeat(999)}`, "csv"], [JSON.stringify({ cik: long, filings }), "sec-edgar"],
+      [JSON.stringify({ facts: { t: { x: { units: { [long]: Array.from({ length: 1000 }, () => ({ val: "1" })) } } } } }), "sec-edgar", "t/x"],
+    ];
+    for (const [text, format, concept] of cases) expect(() => parseToJson(text, { format, concept, limit: 1000 })).toThrow(/exceed 2 MB/);
   });
   it("reports a missing SEC identity instead of guessing", async () => {
     await expect(normalize(normalizeInput.parse({ format: "sec-edgar", cik: "320193" }), config)).rejects.toMatchObject({ code: "SOURCE_NOT_CONFIGURED" });

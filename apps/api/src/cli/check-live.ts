@@ -1,6 +1,6 @@
 /** Read-only checks of every external assumption CANON makes, against the configured network. Sends no transactions. */
 import {
-  DEX_VENUES, assessFreshness, createChain, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo, useEnvironmentProxy,
+  DEX_VENUES, assessFreshness, createChain, createParser, createQuoteReader, DEFAULT_HTTP, optionalRead, readDex, readWallet, rpc, normalize, normalizeInput, tokenInfo, useEnvironmentProxy,
 } from "@canon/core";
 import { domainSeparator, toFunctionSelector, zeroHash } from "viem";
 import { loadConfig } from "../config.js";
@@ -93,7 +93,8 @@ if (env.REGISTRY_ADDRESS)
   await check("Registry", async () => `${await rpc(chain.client.readContract({ address: env.REGISTRY_ADDRESS as `0x${string}`, abi: registryAbi, functionName: "checkpointCount" }))} checkpoints`);
 if (env.SEC_USER_AGENT)
   await check("SEC EDGAR", async () => {
-    const { data } = await normalize(normalizeInput.parse({ format: "sec-edgar", ticker: "AAPL", form: "10-K", limit: 1 }), { http, secUserAgent: env.SEC_USER_AGENT ?? null });
+    const { parse } = createParser();
+    const { data } = await normalize(normalizeInput.parse({ format: "sec-edgar", ticker: "AAPL", form: "10-K", limit: 1 }), { http, secUserAgent: env.SEC_USER_AGENT ?? null, parse });
     return `${(data.company as { name: string }).name}, latest 10-K ${(data.filings as { filingDate: string }[])[0]?.filingDate}`;
   });
 else console.log("skip  SEC EDGAR: SEC_USER_AGENT is not set");

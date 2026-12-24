@@ -1,6 +1,10 @@
 import { verifyCanonicalEnvelope } from "@canon/core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { type Address, encodeFunctionData, erc20Abi, maxUint256 } from "viem";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { z } from "zod";
+import { ENDPOINTS } from "../src/service.js";
 import { type Api, type Chain, USDG, accounts, deployMarket, startApi, startChain } from "./harness.js";
 
 // Exercises every reader through REST, against real EVM execution on a local chain. The prices are test inputs.
@@ -53,8 +57,8 @@ describe("dex", () => {
     const { body } = await get(`/v1/dex/liquidity?token=${stock}`);
     await authentic(body);
     const [v2, v3, empty] = body.data.pools;
-    expect(v2).toMatchObject({ venue: "uniswap-v2", price: { decimal: "250" }, reserves: { token: { decimal: "2" }, quote: { decimal: "500" } } });
-    expect(v3).toMatchObject({ venue: "uniswap-v3", feePips: 3000, activeLiquidity: "999", reserves: { quote: { decimal: "700" } } });
+    expect(v2).toMatchObject({ venue: "uniswap-v2", price: { decimal: "250" }, reserves: { token: { decimal: "2" }, pair: { decimal: "500" } } });
+    expect(v3).toMatchObject({ venue: "uniswap-v3", feePips: 3000, activeLiquidity: "999", reserves: { pair: { decimal: "700" } } });
     expect(Math.abs(Number(v3.price.decimal) - 256)).toBeLessThan(1e-9);
     expect(body.data.venues).toEqual([{ venue: "uniswap-v2", status: "ok", poolCount: 1 }, { venue: "uniswap-v3", status: "ok", poolCount: 2 }, { venue: "uniswap-v4", status: "no_pool", poolCount: 0 }, { venue: "aero", status: "ok", poolCount: 2 }, { venue: "ramses", status: "ok", poolCount: 5 }]);
     expect(empty).toMatchObject({ venue: "uniswap-v3", feePips: 10_000, activeLiquidity: "0", price: null });
@@ -66,7 +70,7 @@ describe("dex", () => {
     const [slipstream, volatile] = body.data.pools;
     expect(slipstream).toMatchObject({ venue: "aero", type: "concentrated", feePips: 138, activeLiquidity: "77", tick: -5 });
     expect(Math.abs(Number(slipstream.price.decimal) - 256)).toBeLessThan(1e-9);
-    expect(volatile).toMatchObject({ venue: "aero", type: "constant_product", feePips: null, price: { decimal: "250" }, reserves: { quote: { decimal: "500" } } });
+    expect(volatile).toMatchObject({ venue: "aero", type: "constant_product", feePips: null, price: { decimal: "250" }, reserves: { pair: { decimal: "500" } } });
   });
   it("prices Ramses v3, classic and DLMM pools in either token order", async () => {
     const { body } = await get(`/v1/dex/liquidity?token=${stock}&venue=ramses`);
@@ -74,8 +78,8 @@ describe("dex", () => {
     const [v3, classic, dlmm, reversed, empty] = body.data.pools;
     expect(v3).toMatchObject({ venue: "ramses", type: "concentrated", feePips: 900 });
     expect(classic).toMatchObject({ venue: "ramses", type: "constant_product", feePips: 2500, price: { decimal: "250" } });
-    expect(dlmm).toMatchObject({ type: "liquidity_book", feePips: 500, reserves: { token: { decimal: "1" }, quote: { decimal: "5" } } });
-    expect(reversed).toMatchObject({ type: "liquidity_book", feePips: 1250, reserves: { token: { decimal: "0" }, quote: { decimal: "6" } } });
+    expect(dlmm).toMatchObject({ type: "liquidity_book", feePips: 500, reserves: { token: { decimal: "1" }, pair: { decimal: "5" } } });
+    expect(reversed).toMatchObject({ type: "liquidity_book", feePips: 1250, reserves: { token: { decimal: "0" }, pair: { decimal: "6" } } });
     for (const pool of [v3, dlmm, reversed]) expect(Math.abs(Number(pool.price.decimal) - 256)).toBeLessThan(1e-9);
     expect(empty.price).toBeNull();
   });
@@ -87,8 +91,24 @@ describe("dex", () => {
     await off.close();
   });
   it("inverts correctly when the pair is reversed", async () => {
-    const { body } = await get(`/v1/dex/liquidity?token=${USDG}&quote=${stock}&venue=uniswap-v2`);
+    const { body } = await get(`/v1/dex/liquidity?token=${USDG}&pair=${stock}&venue=uniswap-v2`);
     expect(body.data.pools[0].price.decimal).toBe("0.004");
+  });
+  it("signs the pair it used, including the USDG default", async () => {
+    const { body } = await get(`/v1/dex/liquidity?token=${stock}`);
+    expect(body.request).toEqual({ token: stock, pair: USDG, venue: "all" });
+    expect(body.data).toMatchObject({ pair: { address: USDG }, reference: { basis: "deepest_pair_balance" } });
+    expect(body.data).not.toHaveProperty("quote");
+    expect((await get(`/v1/dex/liquidity?token=${stock}&pair=${USDG}`)).body.data.pools).toEqual(body.data.pools);
+  });
+  it("refuses the old name `quote` and a pool address, rather than pricing against something else", async () => {
+    const old = await get(`/v1/dex/liquidity?token=${stock}&quote=${weth}`);
+    expect(old.status).toBe(400);
+    expect(JSON.stringify(old.body)).toMatch(/quote/);
+    const pools = (await get(`/v1/dex/liquidity?token=${stock}&venue=uniswap-v2`)).body.data.pools;
+    const pool = await get(`/v1/dex/liquidity?token=${stock}&pair=${pools[0].pool}`);
+    expect(pool.status).toBe(400);
+    expect(pool.body.error.message).toMatch(/pair is a pool/);
   });
   it("finds v4 pools held in native ETH when asked about WETH", async () => {
     const { body } = await get(`/v1/dex/liquidity?token=${weth}&venue=uniswap-v4`);
@@ -150,6 +170,42 @@ describe("api behaviour", () => {
     expect((await get(`/v1/receipts/${report.receiptId}`)).body.payloadHash).toBe(envelope.payloadHash);
     const { body } = await get("/v1/receipts?limit=1&kind=normalize");
     expect(body.receipts[0].id).toBe(report.receiptId);
+  });
+  it("describes the same inputs in OpenAPI, MCP and llms.txt as the handlers accept", async () => {
+    const spec = (await get("/openapi.json")).body;
+    const llms = await (await fetch(`${api.url}/llms.txt`)).text();
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${api.url}/mcp`)));
+    const { tools } = await client.listTools();
+    for (const { method, path, tool, input } of ENDPOINTS) {
+      const accepted = Object.keys((input as z.ZodObject).shape).sort();
+      const operation = spec.paths[path][method.toLowerCase()];
+      const documented = method === "GET" ? operation.parameters.filter((p: any) => p.in === "query").map((p: any) => p.name) : Object.keys(operation.requestBody.content["application/json"].schema.properties);
+      expect(documented.sort(), path).toEqual(accepted);
+      const schema = tools.find((t) => t.name === tool)?.inputSchema as any;
+      expect(Object.keys(schema.properties).sort(), tool).toEqual(accepted);
+      expect(schema.additionalProperties, tool).toBe(false);
+      for (const name of accepted) expect(llms, path).toContain(`\`${name}\``);
+    }
+    const dex = spec.paths["/v1/dex/liquidity"].get.parameters.filter((p: any) => p.in === "query");
+    expect(dex.map((p: any) => [p.name, p.required])).toEqual([["token", true], ["pair", false], ["venue", false]]);
+
+    // An ignored argument would mean a signed answer to a question the agent did not ask.
+    const ask = async (args: Record<string, unknown>) => (await client.callTool({ name: "canon_dex_liquidity", arguments: args })) as any;
+    expect((await ask({ token: stock, quote: weth })).isError).toBe(true);
+    const answer = await ask({ token: stock, pair: weth });
+    expect(answer.structuredContent.request).toEqual({ token: stock, pair: weth, venue: "all" });
+    expect((await get(`/v1/dex/liquidity?token=${stock}&pair=${weth}`)).body.request).toEqual(answer.structuredContent.request);
+    await client.close();
+  });
+  it("publishes the envelope schema that verification enforces", async () => {
+    const { CanonicalEnvelope } = (await get("/openapi.json")).body.components.schemas;
+    const { body } = await get("/v1/quote?symbol=AAPL");
+    expect(CanonicalEnvelope.required.slice().sort()).toEqual(Object.keys(body).sort());
+    expect(CanonicalEnvelope.additionalProperties).toBe(false);
+  });
+  it("says that limits and priority apply to one instance", async () => {
+    expect((await get("/v1/oracle/info")).body.capacity).toEqual({ scope: "instance", maxConcurrentReads: 32, queueSize: 500, queueTimeoutMs: 10_000 });
   });
   it("serves info, health, docs and errors", async () => {
     const { body: info } = await get("/v1/oracle/info");

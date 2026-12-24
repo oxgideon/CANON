@@ -34,8 +34,8 @@ A payment through the real USDG contract reached the fee vault, the paid respons
 | Suite | Tests |
 | --- | --- |
 | Contracts (Foundry) | 33 |
-| Core | 45 |
-| API, on a local chain with a mock USDG and test pools | 68 |
+| Core | 48 |
+| API, on a local chain with a mock USDG and test pools | 74 |
 
 `pnpm typecheck` and `pnpm build` also pass.
 
@@ -79,7 +79,8 @@ A payment through the real USDG contract reached the fee vault, the paid respons
 - **Aero and Ramses stable-curve pools** are not read. Ramses v3 spacings enabled after 2026-12-24 need a code change.
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.
-- **Rate limits and the priority queue** are per API instance.
+- **The envelope format is our own design.** The original brief's field list was not available, so it has not been compared with `canon/1`. See [Canonical envelope](ENVELOPE.md#status-against-the-brief).
+- **Rate limits and the priority queue** are per API instance. Run one active instance for strict tier priority. See [Running several API instances](DEPLOYMENT.md#running-several-api-instances).
 
 ## Changed after independent review
 

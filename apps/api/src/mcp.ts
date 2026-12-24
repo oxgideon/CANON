@@ -3,7 +3,6 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { FastifyReply, FastifyRequest } from "fastify";
-import { z } from "zod";
 import type { Access } from "./access.js";
 import { publicError } from "./errors.js";
 import { PaymentRequiredError } from "./payments.js";
@@ -37,12 +36,13 @@ export function buildMcpServer(service: CanonService, access: Access): McpServer
       endpoint.tool,
       {
         title: endpoint.title, description: endpoint.description,
-        inputSchema: (endpoint.input as z.ZodObject).shape,
+        // The whole schema, not its shape: a bare shape ignores unknown arguments, and an ignored argument changes the question.
+        inputSchema: endpoint.input,
         annotations: { readOnlyHint: true, openWorldHint: true },
       },
-      (args: Record<string, unknown>, extra) =>
+      (args: unknown, extra) =>
         guard(async () => {
-          const input = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined));
+          const input = Object.fromEntries(Object.entries(args as Record<string, unknown>).filter(([, value]) => value !== undefined));
           const { envelope, receiptId, settlement } = await service.call(endpoint, input, { access, transport: "mcp", payment: extra._meta?.[PAYMENT_META] });
           return {
             structuredContent: { ...envelope }, content: text(envelope),
@@ -57,7 +57,7 @@ export function buildMcpServer(service: CanonService, access: Access): McpServer
     {
       title: "Verify receipt",
       description: "Check a CANON envelope. Reports three separate results: whether the signature is authentic, whether the call was paid for, and whether the receipt is anchored onchain. Free.",
-      inputSchema: verifyInput.shape, annotations: { readOnlyHint: true },
+      inputSchema: verifyInput, annotations: { readOnlyHint: true },
     },
     (args) => guard(async () => free(await service.verify(args))),
   );

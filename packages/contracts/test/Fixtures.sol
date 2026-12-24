@@ -43,6 +43,8 @@ contract MockFeed {
 }
 
 contract MockV2Pair {
+    /// @dev Real pairs have this too. The API uses it to tell a pool address from a token address.
+    address public constant token0 = address(1);
     uint112 private immutable _reserve0;
     uint112 private immutable _reserve1;
 

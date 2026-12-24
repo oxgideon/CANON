@@ -39,7 +39,7 @@ export const ENDPOINTS: readonly Endpoint[] = [
   },
   {
     kind: "dex.liquidity", method: "GET", path: "/v1/dex/liquidity", tool: "canon_dex_liquidity", title: "DEX liquidity",
-    description: "Prices and liquidity for a token pair across Uniswap v2, v3 and v4, Aero and Ramses on Robinhood Chain, all read at one block.",
+    description: "Prices and liquidity for a token against its `pair` token (USDG unless given) across Uniswap v2, v3 and v4, Aero and Ramses on Robinhood Chain, all read at one block.",
     input: dexInput,
   },
   {
@@ -272,6 +272,8 @@ export class CanonService {
         tier, name, requestsPerMinute: env.TIER_RATE_LIMITS[tier], discountBps: env.TIER_DISCOUNT_BPS[tier], queuePriority: tier,
         minimumStake: tier === 0 ? "0" : (thresholds?.[tier - 1]?.toString() ?? null),
       })),
+      // Rate limits and queue order are kept in memory, so they hold within one instance and not across several.
+      capacity: { scope: "instance", maxConcurrentReads: env.MAX_CONCURRENT_READS, queueSize: env.READ_QUEUE_SIZE, queueTimeoutMs: env.READ_QUEUE_TIMEOUT_MS },
       contracts: { registry: env.REGISTRY_ADDRESS ?? null, staking: env.STAKING_ADDRESS ?? null },
       sources: {
         quotes: this.#quotes.configured, equitiesWithFeeds: Object.keys(chain.equities), secEdgar: Boolean(env.SEC_USER_AGENT),

@@ -57,5 +57,6 @@ if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
 ## More
 
 - [Architecture](docs/ARCHITECTURE.md): envelope, payment flow, trust model and design decisions
+- [Canonical envelope](docs/ENVELOPE.md): exact format, rationale and test vector
 - [Deployment](docs/DEPLOYMENT.md): contracts, API, web app and Postgres
 - [Readiness](docs/READINESS.md): what has been verified, what has not, and what needs credentials

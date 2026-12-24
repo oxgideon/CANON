@@ -13,6 +13,9 @@ const AGING_MS = 2000;
 /**
  * Caps how many reads run at once. While there is spare capacity everyone starts immediately. When there is
  * none, the highest staking tier goes next, and a full queue turns away the lowest tier first.
+ *
+ * The queue is in this process's memory. Several API instances each order only their own requests; see
+ * "Running several API instances" in docs/DEPLOYMENT.md for what shared ordering would take.
  */
 export class PriorityScheduler {
   #running = 0;

@@ -10,7 +10,7 @@ type Spec = { paths: Record<string, Record<string, Operation>> };
 const EXAMPLES: Record<string, string> = {
   "/v1/normalize": `curl ${API_URL}/v1/normalize -H 'content-type: application/json' \\\n  -d '{"format":"csv","content":"Price\\n\\"$1,234.50\\"\\n"}'`,
   "/v1/quote": `curl '${API_URL}/v1/quote?symbol=AAPL'`,
-  "/v1/dex/liquidity": `curl '${API_URL}/v1/dex/liquidity?token=0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73'`,
+  "/v1/dex/liquidity": `curl '${API_URL}/v1/dex/liquidity?token=0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73&pair=0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168'`,
 };
 
 /** Built from the API's own OpenAPI document, so it cannot disagree with what the server accepts. */

@@ -80,6 +80,11 @@ export function openApi(config: Config): Json {
   };
 }
 
+const inputs = (input: z.ZodType): string => {
+  const { properties, required = [] } = jsonSchema(input) as { properties: Record<string, Json>; required?: string[] };
+  return Object.entries(properties).map(([name, { description }]) => `\`${name}\` (${required.includes(name) ? "required" : "optional"}): ${description}`).join("; ");
+};
+
 export function llmsTxt(config: Config): string {
   const base = config.publicUrl;
   return `# CANON
@@ -92,7 +97,7 @@ export function llmsTxt(config: Config): string {
 
 ## Data endpoints
 
-${ENDPOINTS.map((e) => `- ${e.method} ${base}${e.path} (MCP tool \`${e.tool}\`, ${amountFromUnits(config.prices[e.kind], 6).decimal} USDG): ${e.description}`).join("\n")}
+${ENDPOINTS.map((e) => `- ${e.method} ${base}${e.path} (MCP tool \`${e.tool}\`, ${amountFromUnits(config.prices[e.kind], 6).decimal} USDG): ${e.description}\n  Inputs: ${inputs(e.input)}`).join("\n")}
 
 ## Free endpoints
 

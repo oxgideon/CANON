@@ -82,6 +82,37 @@ To keep ETH off the oracle key, set `CHECKPOINT_PRIVATE_KEY` to a second key tha
 
 Keep keys in your platform's secret store. Set `CHECKPOINT_INTERVAL_SECONDS` on one instance only. `/health` returns 200 while the database works, and reports `degraded` if the RPC or payments are unavailable.
 
+### Running several API instances
+
+**For strict tier priority, run one active API instance.** Raise `MAX_CONCURRENT_READS` as far as your RPC provider allows, and keep a second instance only as a standby.
+
+What each part does when several instances run behind a load balancer:
+
+| Part | Shared? | Effect |
+| --- | --- | --- |
+| Receipts, payments, caller nonces | Yes, with Postgres | Safe. One payment or nonce works once across all instances |
+| Priority queue | No | Each instance orders only its own requests. A public request at an idle instance runs before a top-tier request waiting at a busy one |
+| `MAX_CONCURRENT_READS`, `READ_QUEUE_SIZE` | No | Multiplied by the number of instances. The RPC can receive that many more reads |
+| Rate limits | No | A caller spread over N instances can reach up to N times its limit |
+| Tier cache | No | Each instance can use a tier for up to 10 seconds after unstaking |
+| Self-hosted payments, scheduled checkpoints | No | Run each on one instance only |
+
+If you run several anyway:
+
+- Use Postgres. SQLite is for one instance.
+- Set `MAX_CONCURRENT_READS` to the total your RPC allows divided by the number of instances. This protects the RPC but does not make priority global.
+- Balance by least outstanding requests, so that one instance is not queueing while another is idle.
+
+Balancer settings, sticky sessions and larger queues cannot give consistent priority, because no instance knows what is waiting at another. That needs one shared scheduler, which **is not built**. It would have to provide:
+
+1. **One queue** in a shared store such as Redis, ranked as `PriorityScheduler` ranks it: tier plus one for every 2 seconds waited, timed by the store's clock.
+2. **One concurrency limit**, with slots taken and handed over atomically. Each slot needs a lease that expires, so a crashed instance does not hold it forever, and is renewed while a read runs.
+3. **One queue limit** that evicts the lowest tier wherever it is waiting, and tells the instance holding that request.
+4. **Shared rate limits**, for example the Redis store of `@fastify/rate-limit`.
+5. **A decision about outages.** If the store is down, either refuse reads with `OVERLOADED`, or fall back to per-instance queues and report it in `/health`.
+
+`PriorityScheduler.run(tier, work)` is the only place the service uses the queue, so a shared version can replace it there. `/v1/oracle/info` reports `capacity.scope: "instance"` so that clients can see the current behavior.
+
 ## 5. Run the web app
 
 Set `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_CANON_SIGNER` before building, because they are compiled in.

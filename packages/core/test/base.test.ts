@@ -1,7 +1,8 @@
+import { readFileSync } from "node:fs";
 import { privateKeyToAccount } from "viem/accounts";
 import { beforeAll, describe, expect, it } from "vitest";
 import { amountFromDecimal, amountFromUnits, exactDecimal, ratio } from "../src/decimal.js";
-import { assessFreshness } from "../src/envelope.js";
+import { assessFreshness, envelopeSchema, freshnessSchema, signatureSchema, sourceSchema } from "../src/envelope.js";
 import { canonicalJson } from "../src/json.js";
 import { merkleProof, merkleRoot, receiptLeaf, verifyMerkleProof } from "../src/merkle.js";
 import { signEnvelope } from "../src/sign.js";
@@ -105,6 +106,40 @@ describe("envelope verification", () => {
     expect(guard.accept(envelope, now.getTime())).toBe(true);
     expect(guard.accept(envelope, now.getTime())).toBe(false);
     expect(new ReplayGuard().accept(envelope, now.getTime() + 61_000)).toBe(false);
+  });
+});
+
+/** The published `canon/1` format. If this fails, the format has changed: that needs a new version, not a new expectation. */
+describe("envelope format canon/1", () => {
+  const now = new Date("2026-01-02T03:04:05.678Z");
+  const sign = () => signEnvelope({
+    kind: "stock.quote", chainId: 4663, request: { symbol: "AAPL" }, data: { price: { decimal: "1.5", units: "15", decimals: 1 } },
+    sources: [{ name: "t", type: "chain", locator: null, fetchedAt: now.toISOString(), observedAt: now.toISOString(), latencyMs: 12, blockNumber: "7", contentHash: null }],
+    freshness: assessFreshness(now, 60, now), ttlSeconds: 60, nonce: `0x${"ab".repeat(32)}`, now,
+  }, account);
+  it("has exactly these fields", async () => {
+    const envelope = await sign();
+    expect(Object.keys(envelopeSchema.shape)).toEqual(["version", "kind", "chainId", "request", "data", "sources", "freshness", "issuedAt", "expiresAt", "nonce", "signer", "payloadHash", "signature"]);
+    expect(Object.keys(envelope)).toEqual(Object.keys(envelopeSchema.shape));
+    expect(Object.keys(sourceSchema.shape)).toEqual(["name", "type", "locator", "fetchedAt", "observedAt", "latencyMs", "blockNumber", "contentHash"]);
+    expect(Object.keys(freshnessSchema.shape)).toEqual(["status", "observedAt", "ageSeconds", "maxAgeSeconds"]);
+    expect(Object.keys(signatureSchema.shape)).toEqual(["scheme", "value"]);
+    expect(envelope.version).toBe("canon/1");
+  });
+  it("matches the vector published in docs/ENVELOPE.md", async () => {
+    const envelope = await sign();
+    expect(envelope.payloadHash).toBe("0xa383d732b226060d7feb499c6de8cb24891380e7bc77786f693acd5a99d2385c");
+    expect(envelope.signature.value).toBe("0x156af59db381b06eea3f27827baeb46367ec4a81cba8ea52b2c98a171eb9bd29226265a79c8ba2a96b6becc1cb1576c8c7e783ffe481d60a1e82ea6f62ced7fc1c");
+    const doc = readFileSync(new URL("../../../docs/ENVELOPE.md", import.meta.url), "utf8");
+    const published = JSON.parse(/```json\n([\s\S]*?)```/.exec(doc)?.[1] ?? "null");
+    expect(published).toEqual(envelope);
+    expect(await verifyCanonicalEnvelope(published, account.address, { now })).toMatchObject({ valid: true });
+  });
+  it("rejects another version, a renamed field and a missing field", async () => {
+    const envelope = await sign();
+    const { data, ...rest } = envelope;
+    for (const other of [{ ...envelope, version: "canon/2" }, { ...rest, payload: data }, rest])
+      expect((await verifyCanonicalEnvelope(other, account.address, { now })).checks.schema).toBe(false);
   });
 });
 

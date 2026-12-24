@@ -13,7 +13,7 @@ REST routes and MCP tools both call `CanonService.call` (`apps/api/src/service.t
 
 ## Envelope (`canon/1`)
 
-Defined in `packages/core/src/envelope.ts`.
+Defined in `packages/core/src/envelope.ts`. [Canonical envelope](ENVELOPE.md) lists every field, and explains how the format relates to the original brief.
 
 - `payloadHash` is keccak256 of the RFC 8785 form of every field except `payloadHash` and `signature`.
 - The EIP-712 message is `CanonicalPayload(bytes32 payloadHash, bytes32 nonce, string kind, uint64 issuedAt, uint64 expiresAt)` in the domain `{name: "CANON", version: "1", chainId}`. Times are Unix seconds.
@@ -59,6 +59,20 @@ Two facilitator modes:
 
 Stable-curve pools on Aero and Ramses are not read, because no such pool existed on Robinhood Chain to check a price formula against. Every DEX response states this coverage.
 
+### DEX request
+
+`GET /v1/dex/liquidity` and `canon_dex_liquidity` take the same inputs, from one schema (`dexInput`):
+
+| Input | Required | Meaning |
+| --- | --- | --- |
+| `token` | Yes | Address of the token to price |
+| `pair` | No | Address of the other token, in which the price is given. USDG if left out |
+| `venue` | No | One exchange, or `all` (the default) |
+
+`token` and `pair` are the names in the original specification. `pair` is a token address, not a pool address or a symbol: a pair can have many pools, and symbols are not unique. A pool address is refused with an explanation. USDG is the default because most callers want a dollar price. The signed `request` always states the pair that was used, and the result uses the same word: `data.pair` and `reserves.pair`.
+
+An earlier version called this input `quote`. That name is refused, not ignored, so an old client gets an error instead of a USDG price it did not ask for.
+
 Quotes state a `basis`. A Chainlink Stock Token price is `per_token`, and one token stands for `uiMultiplier` shares. Finnhub and Twelve Data prices are `per_share`. In `auto` mode, any skipped source is listed in the signed data.
 
 If a source fails, the call returns an error. Nothing is substituted.
@@ -68,12 +82,12 @@ If a source fails, the call returns an error. Nothing is substituted.
 - **URL retrieval** accepts only https on the default port. The address is checked when the connection is made, so DNS rebinding cannot reach internal hosts. Redirects are checked again, and size and time are limited. With `OUTBOUND_USE_ENV_PROXY=true` the proxy resolves names, so it must block internal addresses.
 - **XML** with a DTD is refused, which rules out entity attacks.
 - **Rate limits** apply twice: by IP before any work, then by staking tier.
-- **Priority**: at most `MAX_CONCURRENT_READS` reads run at once. When they are all busy, the highest tier goes next. Waiting 2 seconds counts as one tier, so nobody waits forever. A request turned away is not charged.
+- **Priority**: at most `MAX_CONCURRENT_READS` reads run at once. When they are all busy, the highest tier goes next. Waiting 2 seconds counts as one tier, so nobody waits forever. A request turned away is not charged. The queue belongs to one API instance.
 - **Stake cycling**: with no lock, one balance can be moved between wallets to give each a tier for up to 10 seconds, which is how long a tier is cached.
 - **Logs** redact payment and access signatures, the RPC URL and provider keys.
 - **Third-party text** in `data` can contain instructions aimed at an AI model. MCP and `llms.txt` tell agents to treat it as data.
 
-Rate limit counters and the tier cache are held in memory, so limits apply per API instance.
+Rate limit counters and the tier cache are held in memory, and so is the priority queue, so all three apply per API instance. [Running several API instances](DEPLOYMENT.md#running-several-api-instances) explains the effect and what shared handling needs.
 
 ## Contracts
 

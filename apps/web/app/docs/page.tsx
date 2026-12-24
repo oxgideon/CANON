@@ -69,6 +69,7 @@ export default function Page() {
             <h2>Access tiers</h2>
             <p>Staking raises your rate limit and lowers prices. Prove control of the staking wallet by signing a request that is valid for five minutes.</p>
             <ApiReference part="tiers" />
+            <p>Limits and queue priority apply within one API instance. If the operator runs several, a busy instance does not see requests waiting at another.</p>
             <Code text={ACCESS} label="access example" />
           </section>
           <section id="errors" className="stack">

@@ -152,6 +152,18 @@ describe("priority scheduler", () => {
     await s.add("after", 0);
     expect(s.order).toEqual(["after"]);
   });
+  // Documents a limit, not a goal: see "Running several API instances" in docs/DEPLOYMENT.md.
+  it("orders only its own queue, so a second instance can serve a lower tier first", async () => {
+    const [busy, idle] = [setup(), setup()];
+    idle.open();
+    await idle.blocker;
+    const high = busy.add("institutional", 3);
+    await idle.add("public", 0);
+    expect(idle.order).toEqual(["public"]);
+    expect(busy.order).toEqual([]);
+    busy.open();
+    await Promise.all([busy.blocker, high]);
+  });
   it("frees its slot when the work fails", async () => {
     const scheduler = new PriorityScheduler({ concurrency: 1, queue: 0, timeoutMs: 50 });
     await expect(scheduler.run(0, () => Promise.reject(new Error("x")))).rejects.toThrow("x");

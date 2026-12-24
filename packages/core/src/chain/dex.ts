@@ -4,20 +4,21 @@ import { type Amount, amountFromUnits, ratio } from "../decimal.js";
 import { assessFreshness } from "../envelope.js";
 import { CanonError } from "../errors.js";
 import type { HandlerResult } from "../normalize/index.js";
-import { type ChainConfig, type ChainContext, chainSource, rpc, takeSnapshot } from "./config.js";
+import { type ChainConfig, type ChainContext, chainSource, optionalRead, rpc, takeSnapshot } from "./config.js";
 import { type TokenInfo, requireToken } from "./tokens.js";
 import { addressInput } from "./wallet.js";
 
 export const DEX_VENUES = ["uniswap-v2", "uniswap-v3", "uniswap-v4", "aero", "ramses"] as const;
 
 export const dexInput = z.strictObject({
-  token: addressInput.describe("Token to price"),
-  quote: addressInput.optional().describe("Token to price it in (default USDG)"),
-  venue: z.enum(["all", ...DEX_VENUES]).default("all"),
+  token: addressInput.describe("Address of the token to price"),
+  pair: addressInput.optional().describe("Address of the other token in the pair, in which the price is given (default USDG). Not a pool address"),
+  venue: z.enum(["all", ...DEX_VENUES]).default("all").describe("Read only this exchange"),
 });
 export type DexInput = z.infer<typeof dexInput>;
 
 const abi = parseAbi([
+  "function token0() view returns (address)",
   "function getPair(address,address) view returns (address)",
   "function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)",
   "function getPool(address,address,uint24) view returns (address)",
@@ -60,13 +61,13 @@ export interface Pool {
   type: "constant_product" | "concentrated" | "liquidity_book";
   /** Hundredths of a basis point. For a liquidity book, the base fee, which rises with volatility. Null if the pool does not report one. */
   feePips: number | null;
-  /** Quote tokens per whole token, truncated to 18 places. Null if the pool has no price or nothing to trade at it. */
+  /** Pair tokens per whole token, truncated to 18 places. Null if the pool has no price or nothing to trade at it. */
   price: Amount | null;
   /** Active liquidity (L) at the current tick, for concentrated pools. */
   activeLiquidity: string | null;
   tick: number | null;
   /** Balances held by the pool. Null for Uniswap v4, whose pools share one vault. */
-  reserves: { token: Amount; quote: Amount } | null;
+  reserves: { token: Amount; pair: Amount } | null;
 }
 
 /** Converts sqrt(token1/token0) in Q64.96 into quote-per-token for whole units, exactly up to the last place. */
@@ -101,7 +102,7 @@ async function balances({ chain, token, quote, blockNumber }: Pair, pool: Addres
   const balance = (t: TokenInfo) =>
     rpc(chain.client.readContract({ address: t.address, abi: erc20Abi, functionName: "balanceOf", args: [pool], blockNumber }));
   const [t, q] = await Promise.all([balance(token), balance(quote)]);
-  return { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) };
+  return { token: amountFromUnits(t, token.decimals), pair: amountFromUnits(q, quote.decimals) };
 }
 
 /** A pool that holds x * y = k. All of these report their reserves in token order. */
@@ -112,7 +113,7 @@ async function constantProduct(pair: Pair, venue: Pool["venue"], pool: Address, 
   return {
     venue, pool, feePips, type: "constant_product", activeLiquidity: null, tick: null,
     price: t === 0n || q === 0n ? null : ratio(q * 10n ** BigInt(token.decimals), t * 10n ** BigInt(quote.decimals)),
-    reserves: { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) },
+    reserves: { token: amountFromUnits(t, token.decimals), pair: amountFromUnits(q, quote.decimals) },
   };
 }
 
@@ -205,7 +206,7 @@ async function liquidityBook({ chain, token, quote, blockNumber }: Pair, pool: A
   return {
     venue: "ramses", pool, type: "liquidity_book", feePips: (baseFactor * binStep) / 100, activeLiquidity: null, tick: null,
     price: (x === 0n && y === 0n) || raw === 0n ? null : ratio(n * 10n ** BigInt(token.decimals), d * 10n ** BigInt(quote.decimals)),
-    reserves: { token: amountFromUnits(t, token.decimals), quote: amountFromUnits(q, quote.decimals) },
+    reserves: { token: amountFromUnits(t, token.decimals), pair: amountFromUnits(q, quote.decimals) },
   };
 }
 
@@ -244,8 +245,8 @@ const DEX_COVERAGE =
 
 export async function readDex(chain: ChainContext, input: DexInput): Promise<HandlerResult> {
   const { config } = chain;
-  const quoteAddress = getAddress(input.quote ?? config.usdg);
-  if (isAddressEqual(input.token, quoteAddress)) throw new CanonError("INVALID_REQUEST", "token and quote must differ");
+  const quoteAddress = getAddress(input.pair ?? config.usdg);
+  if (isAddressEqual(input.token, quoteAddress)) throw new CanonError("INVALID_REQUEST", "token and pair must differ");
   const adapters = {
     "uniswap-v2": config.uniswapV2Factory && ((pair: Pair) => v2Pools(pair, config.uniswapV2Factory as Address)),
     "uniswap-v3": config.uniswapV3Factory && ((pair: Pair) => v3Pools(pair, config.uniswapV3Factory as Address)),
@@ -257,6 +258,9 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
     throw new CanonError("SOURCE_NOT_CONFIGURED", `${input.venue} has no configured address`);
 
   const snapshot = await takeSnapshot(chain);
+  // "Pair" often means a pool, and a v2 pool is itself a token, so say so instead of reporting no pools for it.
+  if (input.pair && (await optionalRead(chain.client.readContract({ address: input.pair, abi, functionName: "token0" }))) !== null)
+    throw new CanonError("INVALID_REQUEST", "pair is a pool address. Give the address of the other token instead");
   const [token, quote] = await Promise.all([requireToken(chain, input.token), requireToken(chain, quoteAddress)]);
   const pair: Pair = { chain, token, quote, blockNumber: snapshot.blockNumber };
   const wanted = DEX_VENUES.filter((venue) => input.venue === "all" || venue === input.venue);
@@ -269,18 +273,18 @@ export async function readDex(chain: ChainContext, input: DexInput): Promise<Han
     }),
   );
   const pools = venues.flatMap((v) => v.pools);
-  // Depth is only comparable where the pool's own quote balance is known, and v4 cannot report that.
+  // Depth is only comparable where the pool's own balance of the pair token is known, and v4 cannot report that.
   const deepest = pools
     .filter((p) => p.price && p.reserves)
-    .sort((a, b) => (BigInt(b.reserves?.quote.units ?? 0) > BigInt(a.reserves?.quote.units ?? 0) ? 1 : -1))[0];
+    .sort((a, b) => (BigInt(b.reserves?.pair.units ?? 0) > BigInt(a.reserves?.pair.units ?? 0) ? 1 : -1))[0];
   return {
-    request: { ...input, quote: quoteAddress },
+    request: { ...input, pair: quoteAddress },
     data: {
       token,
-      quote,
+      pair: quote,
       venues: venues.map(({ venue, status, pools: found }) => ({ venue, status, poolCount: found.length })),
       pools,
-      reference: deepest ? { venue: deepest.venue, pool: deepest.pool, price: deepest.price, basis: "deepest_quote_balance" } : null,
+      reference: deepest ? { venue: deepest.venue, pool: deepest.pool, price: deepest.price, basis: "deepest_pair_balance" } : null,
       coverage: DEX_COVERAGE,
       blockNumber: snapshot.blockNumber.toString(),
     },

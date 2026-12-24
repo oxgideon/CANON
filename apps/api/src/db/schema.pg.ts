@@ -76,3 +76,17 @@ export const calls = pgTable("calls", {
 }, (t) => [index("calls_issued_idx").on(t.issuedAt), index("calls_created_idx").on(t.createdAt), index("calls_checkpoint_idx").on(t.checkpointId, t.leafIndex)]);
 
 export const nonces = pgTable("nonces", { nonce: text("nonce").primaryKey(), createdAt: integer("created_at").notNull() });
+
+export const gasTransactions = pgTable("gas_transactions", {
+  hash: text("hash").primaryKey(),
+  wallet: text("wallet").notNull(),
+  nonce: integer("nonce").notNull(),
+  attempt: integer("attempt").notNull(),
+  authorization: text("authorization").notNull(),
+  payer: text("payer").notNull(),
+  raw: text("raw").notNull(),
+  status: text("status", { enum: ["pending", "mined", "final", "lost"] }).notNull(),
+  minedHash: text("mined_hash"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [uniqueIndex("gas_transactions_nonce_unique").on(t.wallet, t.nonce, t.attempt), index("gas_transactions_status_idx").on(t.wallet, t.status)]);

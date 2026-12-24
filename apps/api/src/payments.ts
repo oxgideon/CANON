@@ -10,6 +10,7 @@ import type { Config } from "./config.js";
 import { usdgAbi } from "./contracts.js";
 import { LEASE_MS, type PaymentRow, type Store, type Transfer } from "./db/store.js";
 import { selfHostedFacilitator } from "./facilitator.js";
+import type { GasSender } from "./gas.js";
 
 /** Thrown when a call needs payment. Carries the x402 PaymentRequired object to return to the client. */
 export class PaymentRequiredError extends Error {
@@ -94,6 +95,8 @@ export class PaymentGate {
   readonly network: `eip155:${number}`;
   readonly #server: x402ResourceServer;
   readonly #payTo: Address;
+  /** Set if CANON settles with its own gas wallet. */
+  readonly #sender: GasSender | null;
   #ready: Promise<void> | null = null;
 
   constructor(
@@ -106,8 +109,10 @@ export class PaymentGate {
     this.network = `eip155:${config.chain.chainId}`;
     this.#payTo = env.X402_PAY_TO as Address;
     const token = env.X402_FACILITATOR_TOKEN;
-    const client = env.X402_FACILITATOR_PRIVATE_KEY
-      ? selfHostedFacilitator(config, env.X402_FACILITATOR_PRIVATE_KEY, chain)
+    const own = env.X402_FACILITATOR_PRIVATE_KEY ? selfHostedFacilitator(config, env.X402_FACILITATOR_PRIVATE_KEY, chain, store, log) : null;
+    this.#sender = own?.sender ?? null;
+    const client = own
+      ? own
       : new HTTPFacilitatorClient({
           url: env.X402_FACILITATOR_URL as string,
           timeoutMs: FACILITATOR_TIMEOUT_MS,
@@ -119,6 +124,10 @@ export class PaymentGate {
           }),
         });
     this.#server = new x402ResourceServer(client).register(this.network, new ExactServerScheme());
+  }
+
+  async close(): Promise<void> {
+    await this.#sender?.close();
   }
 
   /** Proves, rather than assumes, that this token and facilitator can take payments on this chain. */
@@ -465,6 +474,7 @@ export class PaymentGate {
   async reconcile(): Promise<void> {
     const started = Date.now();
     const finalized = await this.#finalized();
+    await this.#sender?.finalize(finalized.number);
     await this.#each(async () => (await this.store.unresolvedPayments(RECONCILE_BATCH, finalized.timestamp)).filter((row) => row.updatedAt <= started), (row) => this.#resolve(row.id, finalized));
     await this.#each(() => this.store.unfinalPayments(finalized.number, started, RECONCILE_BATCH), (row) => this.#finalize(row, finalized));
   }

@@ -40,7 +40,7 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | M10. Two deployments that share `X402_PAY_TO` can both serve one payment | Open |
 | M11. Restoring a backup allows a second response, or asks a payer to pay again | Open |
 | M12. Turning payments off strands responses that were paid for | Open |
-| M13. Payments that arrive together fail at first with self-hosted settlement | Open |
+| M13. Payments that arrive together fail at first with self-hosted settlement | Fixed. Each settlement is saved with its own nonce before it is sent, sent again after a crash, and replaced at a higher fee if it gets stuck. A payment that is cancelled on its way counts as failed |
 
 ## Phase 3: integrity and operations
 

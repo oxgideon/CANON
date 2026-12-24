@@ -30,6 +30,8 @@ describe("configuration", () => {
     [{ X402_ENFORCE: "true", X402_PAY_TO: A }, /exactly one/],
     [{ X402_ENFORCE: "true", X402_PAY_TO: A, X402_FACILITATOR_URL: "https://f.example", X402_FACILITATOR_PRIVATE_KEY: KEY }, /exactly one/],
     [{ NODE_ENV: "production" }, /ORACLE_PRIVATE_KEY[\s\S]*PUBLIC_API_URL/],
+    [{ ORACLE_PRIVATE_KEY: KEY, X402_FACILITATOR_PRIVATE_KEY: KEY }, /wallet of its own/],
+    [{ CHECKPOINT_PRIVATE_KEY: KEY, X402_FACILITATOR_PRIVATE_KEY: KEY }, /wallet of its own/],
     [{ PRICE_QUOTE: "0.0000001" }, /PRICE_QUOTE/],
     [{ CHECKPOINT_INTERVAL_SECONDS: "60" }, /REGISTRY_ADDRESS/],
     [{ CORS_ORIGINS: "*" }, /CORS_ORIGINS/],

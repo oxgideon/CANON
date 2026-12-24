@@ -3,12 +3,18 @@ import { x402Facilitator } from "@x402/core/facilitator";
 import type { FacilitatorClient } from "@x402/core/server";
 import { toFacilitatorEvmSigner } from "@x402/evm";
 import { ExactEvmScheme } from "@x402/evm/exact/facilitator";
-import { type Address, type EstimateContractGasParameters, type Hex, createWalletClient, http, isAddressEqual, publicActions } from "viem";
+import type { FastifyBaseLogger } from "fastify";
+import { type Abi, type Address, type EstimateContractGasParameters, type Hex, createWalletClient, encodeFunctionData, http, isAddressEqual, publicActions } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { Config } from "./config.js";
+import { usdgAbi } from "./contracts.js";
+import type { Store } from "./db/store.js";
+import { GasSender, authorizationKey } from "./gas.js";
 
 /** A payer whose settlements keep failing pays nothing for them, but the gas wallet does. */
 const MAX_REVERTS = 3;
+/** Shorter than the time that a caller waits. What takes longer goes on, and a retry finds it. */
+const MINING_TIMEOUT_MS = 20_000;
 const REVERT_MEMORY_MS = 3_600_000;
 const MAX_REMEMBERED = 10_000;
 
@@ -37,11 +43,12 @@ class Reverts {
  * above the estimate and never above X402_MAX_SETTLEMENT_GAS, and stops paying for payers whose transfers fail. The
  * hard limit per settlement is that cap: a payer whose transfers succeed can use all of it every time.
  */
-export function selfHostedFacilitator(config: Config, key: Hex, chain: ChainContext): FacilitatorClient {
-  const wallet = createWalletClient({ account: privateKeyToAccount(key), chain: chain.client.chain, transport: http(config.chain.rpcUrl) }).extend(publicActions);
+export function selfHostedFacilitator(config: Config, key: Hex, chain: ChainContext, store: Store, log: FastifyBaseLogger): FacilitatorClient & { sender: GasSender } {
+  const account = privateKeyToAccount(key);
+  const wallet = createWalletClient({ account, chain: chain.client.chain, transport: http(config.chain.rpcUrl) }).extend(publicActions);
   const maxGas = BigInt(config.env.X402_MAX_SETTLEMENT_GAS);
   const reverts = new Reverts();
-  const payerOf = new Map<Hex, string>();
+  const sender = new GasSender(account, chain, store, log, (payer) => reverts.add(payer));
 
   type Call = { address: Address; functionName: string; args: readonly unknown[] };
   const isTransfer = (call: Call) => call.functionName === "transferWithAuthorization" && isAddressEqual(call.address, config.chain.usdg);
@@ -62,27 +69,21 @@ export function selfHostedFacilitator(config: Config, key: Hex, chain: ChainCont
     writeContract: async (args) => {
       const call = args as Call;
       if (!isTransfer(call)) throw new CanonError("PAYMENT_ERROR", "The gas wallet only sends USDG transfers");
-      const hash = await wallet.writeContract({ ...args, gas: await affordable(call) } as never);
-      payerOf.set(hash, payer(call));
-      return hash;
+      const [from, nonce] = [call.args[0] as Address, call.args[5] as Hex];
+      // USDG would report success and do nothing, and the gas would be wasted.
+      if (await wallet.readContract({ address: call.address, abi: usdgAbi, functionName: "authorizationState", args: [from, nonce] })) throw new CanonError("PAYMENT_ERROR", "The authorization was already used");
+      const data = encodeFunctionData({ abi: (args as { abi: Abi }).abi, functionName: call.functionName, args: call.args });
+      return sender.submit({ authorization: authorizationKey(from, nonce), payer: payer(call), to: call.address, data, gas: await affordable(call) });
     },
     sendTransaction: async () => {
       throw new CanonError("PAYMENT_ERROR", "The gas wallet only sends USDG transfers");
     },
-    waitForTransactionReceipt: async ({ hash }) => {
-      try {
-        const receipt = await wallet.waitForTransactionReceipt({ hash });
-        const from = payerOf.get(hash);
-        if (receipt.status === "reverted" && from) reverts.add(from);
-        return receipt;
-      } finally {
-        payerOf.delete(hash);
-      }
-    },
+    waitForTransactionReceipt: ({ hash }) => sender.wait(hash, MINING_TIMEOUT_MS),
     getCode: (args) => wallet.getCode(args),
   });
   const facilitator = new x402Facilitator().register(`eip155:${config.chain.chainId}`, new ExactEvmScheme(signer));
   return {
+    sender,
     verify: (payload, requirements) => facilitator.verify(payload, requirements),
     settle: (payload, requirements) => facilitator.settle(payload, requirements),
     getSupported: async () => facilitator.getSupported() as Awaited<ReturnType<FacilitatorClient["getSupported"]>>,

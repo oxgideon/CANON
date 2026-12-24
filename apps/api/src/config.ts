@@ -130,6 +130,9 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     if (!env.X402_FACILITATOR_URL === !env.X402_FACILITATOR_PRIVATE_KEY)
       problems.push("X402_FACILITATOR_URL or X402_FACILITATOR_PRIVATE_KEY: set exactly one when X402_ENFORCE=true");
   }
+  // The gas wallet's nonces are planned ahead, so nothing else may send transactions from it.
+  if (env.X402_FACILITATOR_PRIVATE_KEY && [env.ORACLE_PRIVATE_KEY, env.CHECKPOINT_PRIVATE_KEY].some((key) => key?.toLowerCase() === env.X402_FACILITATOR_PRIVATE_KEY?.toLowerCase()))
+    problems.push("X402_FACILITATOR_PRIVATE_KEY: must be a wallet of its own, not the signer or the checkpoint wallet");
   if (env.CHECKPOINT_INTERVAL_SECONDS > 0 && !(env.REGISTRY_ADDRESS && (env.CHECKPOINT_PRIVATE_KEY ?? env.ORACLE_PRIVATE_KEY)))
     problems.push("CHECKPOINT_INTERVAL_SECONDS: needs REGISTRY_ADDRESS and ORACLE_PRIVATE_KEY or CHECKPOINT_PRIVATE_KEY");
   if (env.TIER_DISCOUNT_BPS.some((bps) => bps > 10_000)) problems.push("TIER_DISCOUNT_BPS: values cannot exceed 10000");

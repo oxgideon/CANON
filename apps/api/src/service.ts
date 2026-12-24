@@ -122,7 +122,8 @@ export class CanonService {
     return key && retrievalNonce ? keccak256(stringToHex(`${key}\n${retrievalNonce}`)) : null;
   }
 
-  close(): Promise<void> {
+  async close(): Promise<void> {
+    await this.payments?.close();
     return this.#parser.close();
   }
 

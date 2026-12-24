@@ -101,3 +101,28 @@ export const calls = sqliteTable("calls", {
 }, (t) => [index("calls_issued_idx").on(t.issuedAt), index("calls_created_idx").on(t.createdAt), index("calls_checkpoint_idx").on(t.checkpointId, t.leafIndex)]);
 
 export const nonces = sqliteTable("nonces", { nonce: text("nonce").primaryKey(), createdAt: integer("created_at").notNull() });
+
+/**
+ * Settlements signed by CANON's own gas wallet, each saved before it is sent. After a crash the same bytes are sent
+ * again, so a nonce is never given to two payments and never left unused with others waiting behind it.
+ */
+export const gasTransactions = sqliteTable("gas_transactions", {
+  hash: text("hash").primaryKey(),
+  wallet: text("wallet").notNull(),
+  nonce: integer("nonce").notNull(),
+  /** 0 for the first transaction with this nonce. Later ones are the same call at a higher fee. */
+  attempt: integer("attempt").notNull(),
+  /** Which payment authorization it submits. */
+  authorization: text("authorization").notNull(),
+  payer: text("payer").notNull(),
+  raw: text("raw").notNull(),
+  /**
+   * The same for every attempt with one nonce. `mined`: in a block that a reorganization could still undo. `lost`: the
+   * nonce was used by a transaction that CANON does not know.
+   */
+  status: text("status", { enum: ["pending", "mined", "final", "lost"] }).notNull(),
+  /** Which of the attempts was mined. */
+  minedHash: text("mined_hash"),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+}, (t) => [uniqueIndex("gas_transactions_nonce_unique").on(t.wallet, t.nonce, t.attempt), index("gas_transactions_status_idx").on(t.wallet, t.status)]);

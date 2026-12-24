@@ -18,6 +18,7 @@ type Tx = Parameters<Parameters<Database["transaction"]>[0]>[0];
 
 export type PaymentRow = Schema["payments"]["$inferSelect"];
 export type CallRow = Schema["calls"]["$inferSelect"];
+export type GasRow = Schema["gasTransactions"]["$inferSelect"];
 export type CheckpointRow = Schema["checkpoints"]["$inferSelect"];
 export interface Receipt {
   call: CallRow;
@@ -523,6 +524,35 @@ export class Store {
       }
       return row;
     });
+  }
+
+  /** Saves a signed gas transaction before it is sent. False if its nonce, or this attempt with it, is taken. */
+  async saveGas(row: Omit<GasRow, "status" | "minedHash" | "createdAt" | "updatedAt">): Promise<boolean> {
+    const now = Date.now();
+    return (await this.db.insert(this.t.gasTransactions).values({ ...row, status: "pending", createdAt: now, updatedAt: now }).onConflictDoNothing().returning()).length === 1;
+  }
+
+  /** The gas wallet's transactions that are not final, by nonce and then attempt. */
+  async openGas(wallet: string): Promise<GasRow[]> {
+    const { gasTransactions: g } = this.t;
+    return this.db.select().from(g).where(and(eq(g.wallet, wallet), inArray(g.status, ["pending", "mined"]))).orderBy(asc(g.nonce), asc(g.attempt));
+  }
+
+  async gasByHash(hash: string): Promise<GasRow | null> {
+    const { gasTransactions: g } = this.t;
+    return (await this.db.select().from(g).where(eq(g.hash, hash)))[0] ?? null;
+  }
+
+  /** The highest nonce ever given to a transaction. Null if there is none. */
+  async lastGasNonce(wallet: string): Promise<number | null> {
+    const { gasTransactions: g } = this.t;
+    const [row] = await this.db.select({ nonce: g.nonce }).from(g).where(eq(g.wallet, wallet)).orderBy(desc(g.nonce)).limit(1);
+    return row?.nonce ?? null;
+  }
+
+  async markGas(wallet: string, nonce: number, status: GasRow["status"], minedHash: string | null): Promise<void> {
+    const { gasTransactions: g } = this.t;
+    await this.db.update(g).set({ status, minedHash, updatedAt: Date.now() }).where(and(eq(g.wallet, wallet), eq(g.nonce, nonce)));
   }
 
   async markCheckpoint(id: string, change: Partial<Pick<CheckpointRow, "onchainId" | "transactionHash" | "status">>): Promise<void> {

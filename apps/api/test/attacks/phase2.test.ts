@@ -223,7 +223,7 @@ openFinding("M12: turning payments off must not strand paid responses", /not the
   }
 });
 
-openFinding("M13: payments that arrive together must all settle when CANON runs the facilitator", /of 12 were served/, async () => {
+it("M13: payments that arrive together must all settle when CANON runs the facilitator", async () => {
   const { X402_FACILITATOR_URL: _, X402_FACILITATOR_TOKEN: __, ...rest } = paid;
   const api = await startApi({ ...rest, X402_FACILITATOR_PRIVATE_KEY: key(4) });
   try {

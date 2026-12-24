@@ -29,6 +29,13 @@
       "when": 1798135531593,
       "tag": "0003_moved_payments",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798139495871,
+      "tag": "0004_gas_transactions",
+      "breakpoints": true
     }
   ]
 }

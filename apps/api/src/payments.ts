@@ -1,21 +1,15 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { type ChainContext, CanonError, type EndpointPath, amountFromUnits, matchPayment, rpc } from "@canon/core";
-import { x402Facilitator } from "@x402/core/facilitator";
-import { type FacilitatorClient, HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
+import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError } from "@x402/core/types";
-import { toFacilitatorEvmSigner } from "@x402/evm";
-import { ExactEvmScheme as ExactFacilitatorScheme } from "@x402/evm/exact/facilitator";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
 import type { FastifyBaseLogger } from "fastify";
-import {
-  type Address, type Hex, createWalletClient, domainSeparator, getAddress, http, isAddressEqual, keccak256, publicActions, stringToHex,
-  zeroHash,
-} from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { type Address, type Hex, domainSeparator, getAddress, isAddressEqual, keccak256, stringToHex, zeroHash } from "viem";
 import { z } from "zod";
 import type { Config } from "./config.js";
 import { usdgAbi } from "./contracts.js";
 import { LEASE_MS, type PaymentRow, type Store, type Transfer } from "./db/store.js";
+import { selfHostedFacilitator } from "./facilitator.js";
 
 /** Thrown when a call needs payment. Carries the x402 PaymentRequired object to return to the client. */
 export class PaymentRequiredError extends Error {
@@ -77,26 +71,6 @@ type Outcome =
   | { status: "confirming" }
   /** Unspent, and can still be spent. */
   | { status: "unused" };
-
-/** Runs settlement in this process with the operator's own gas wallet, using the official x402 facilitator code. */
-function selfHostedFacilitator(config: Config, key: Hex, chain: ChainContext): FacilitatorClient {
-  const wallet = createWalletClient({ account: privateKeyToAccount(key), chain: chain.client.chain, transport: http(config.chain.rpcUrl) }).extend(publicActions);
-  const signer = toFacilitatorEvmSigner({
-    address: wallet.account.address,
-    readContract: (args) => wallet.readContract(args as never),
-    verifyTypedData: (args) => wallet.verifyTypedData(args as never),
-    writeContract: (args) => wallet.writeContract(args as never),
-    sendTransaction: (args) => wallet.sendTransaction(args as never),
-    waitForTransactionReceipt: (args) => wallet.waitForTransactionReceipt(args),
-    getCode: (args) => wallet.getCode(args),
-  });
-  const facilitator = new x402Facilitator().register(`eip155:${config.chain.chainId}`, new ExactFacilitatorScheme(signer));
-  return {
-    verify: (payload, requirements) => facilitator.verify(payload, requirements),
-    settle: (payload, requirements) => facilitator.settle(payload, requirements),
-    getSupported: async () => facilitator.getSupported() as Awaited<ReturnType<FacilitatorClient["getSupported"]>>,
-  };
-}
 
 export class PaymentGate {
   readonly network: `eip155:${number}`;

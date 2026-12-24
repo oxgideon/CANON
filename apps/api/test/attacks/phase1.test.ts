@@ -103,12 +103,34 @@ describe("H4: a payer must not be able to drain the gas wallet", () => {
     await work();
     return (before - (await chain.test.getBalance(wallet))) / (await chain.test.getGasPrice());
   };
-  openFinding("a contract wallet whose signature check burns 28 million gas", /burned \d{7,} gas/, async () => {
+  it("a contract wallet whose signature check burns 28 million gas is refused for free", async () => {
     const api = await startApi(selfHosted);
     try {
       const p = await fromContract(api, 28_000_000n);
-      const gas = await spentOnGas(() => send(api, p.headers));
-      if (gas > 200_000n) throw new Error(`one payment burned ${gas} gas`);
+      let status = 0;
+      expect(await spentOnGas(async () => (status = (await send(api, p.headers)).status))).toBe(0n);
+      expect(status).toBe(402);
+    } finally {
+      await api.close();
+    }
+  });
+  it("a contract wallet that behaves only in simulations costs about one transfer a time, and is soon refused", async () => {
+    const api = await startApi(selfHosted);
+    try {
+      const p = await fromContract(api, 28_000_000n, true);
+      const costs: bigint[] = [];
+      for (let i = 0; i < 6; i++) costs.push(await spentOnGas(() => send(api, p.headers)));
+      for (const gas of costs.slice(0, 3)) expect(gas).toBeLessThan(120_000n);
+      expect(costs[0]).toBeGreaterThan(0n);
+      expect(costs.slice(3)).toEqual([0n, 0n, 0n]);
+    } finally {
+      await api.close();
+    }
+  }, 40_000);
+  it("an honest contract wallet can still pay", async () => {
+    const api = await startApi(selfHosted);
+    try {
+      expect((await send(api, (await fromContract(api, 0n)).headers)).status).toBe(200);
     } finally {
       await api.close();
     }

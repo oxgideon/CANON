@@ -66,6 +66,7 @@ const schema = z.object({
   X402_FACILITATOR_URL: optional(httpUrl),
   X402_FACILITATOR_TOKEN: optional(z.string()),
   X402_FACILITATOR_PRIVATE_KEY: optional(privateKey),
+  X402_MAX_SETTLEMENT_GAS: withDefault(int(50_000, 5_000_000), 250_000),
   X402_ASSET_NAME: withDefault(z.string(), "Global Dollar"),
   X402_ASSET_VERSION: withDefault(z.string(), "1"),
   X402_CONFIRMATIONS: withDefault(int(1, 10_000), 10),

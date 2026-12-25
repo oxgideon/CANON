@@ -37,6 +37,16 @@ One port. Put something that ends TLS in front of it, which sends everything on 
 
 The databases, the witness, the checker, the keepers and the chain itself listen on this machine only. Leave their ports closed.
 
+## The website on Vercel
+
+The website can also run as a Vercel preview, with this stack as its backend. The browser then talks to the preview only. Its server passes `/api` and `/rpc` on to the stack, and adds the password (`apps/web/lib/backend.ts`).
+
+- Project settings: root directory `apps/web` with files outside it included, Node 22, production branch `main`, Vercel Authentication on for all deployments, and system environment variables exposed. `apps/web/vercel.json` has the rest.
+- Variables, for Preview and this branch only: everything in `canon-staging-website.env`, whose path the stack prints, and `BACKEND_PASSWORD`, which is `STAGING_PASSWORD`. Mark that one as sensitive. **Never give it a name that starts with `NEXT_PUBLIC_`**: those are readable by every visitor.
+- After a restart of the stack the variables are out of date. Set them again and redeploy.
+- A hosted build stops if a variable is missing, if it is not for chain `846630999`, for production, and for any other branch (`apps/web/lib/hosted.ts`). `vercel.json` also turns off automatic deployments for all other branches. A branch without this file is not covered by it.
+- Whoever can open the preview can use the backend without its password. So access to the preview has to stay protected.
+
 ## Good to know
 
 - The addresses and keys are new after every restart, and the website is built again with them. So an open page has to be reloaded.

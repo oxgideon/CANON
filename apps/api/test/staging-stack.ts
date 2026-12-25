@@ -90,14 +90,22 @@ try {
   const agentFile = join(tmpdir(), "canon-staging-agents.env");
   writeFileSync(agentFile, Object.entries(agents).map(([name, value]) => `${name}=${value}\n`).join(""), { mode: 0o600 });
 
+  // The website's settings. All of them can be read by every visitor, the key of the test wallet included.
+  const site = {
+    NEXT_PUBLIC_CHAIN_ID: String(running), NEXT_PUBLIC_CANON_SIGNER: agents.CANON_SIGNER, NEXT_PUBLIC_OPERATOR_LIST: agents.CANON_OPERATOR_LIST,
+    NEXT_PUBLIC_CANON_VAULT: chain.vault, NEXT_PUBLIC_TEST_WALLET_KEY: walletKey, NEXT_PUBLIC_TEST_TOKEN: market.stock,
+  };
+  // For the same website on another host, which passes /api and /rpc on to here. Without the password, which is a secret.
+  const siteFile = join(tmpdir(), "canon-staging-website.env");
+  writeFileSync(siteFile, Object.entries({ NEXT_PUBLIC_API_URL: "/api", NEXT_PUBLIC_RPC_URL: "/rpc", ...site, BACKEND_URL: url }).map(([name, value]) => `${name}=${value}\n`).join(""), { mode: 0o600 });
+
   const web = fileURLToPath(new URL("../../web/", import.meta.url));
   const next = (...args: string[]) => {
     const child = spawn(process.execPath, [join(web, "node_modules/next/dist/bin/next"), ...args], {
       cwd: web, stdio: ["ignore", "inherit", "inherit"],
       env: {
         PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1",
-        NEXT_PUBLIC_API_URL: `${url}/api`, NEXT_PUBLIC_RPC_URL: `${url}/rpc`, NEXT_PUBLIC_CHAIN_ID: String(running), NEXT_PUBLIC_CANON_SIGNER: agents.CANON_SIGNER,
-        NEXT_PUBLIC_OPERATOR_LIST: agents.CANON_OPERATOR_LIST, NEXT_PUBLIC_CANON_VAULT: chain.vault, NEXT_PUBLIC_TEST_WALLET_KEY: walletKey, NEXT_PUBLIC_TEST_TOKEN: market.stock,
+        NEXT_PUBLIC_API_URL: `${url}/api`, NEXT_PUBLIC_RPC_URL: `${url}/rpc`, ...site,
       } as unknown as NodeJS.ProcessEnv,
     });
     children.add(child);
@@ -125,6 +133,10 @@ CANON staging: TEST DATA on chain ${running}, which is not Robinhood Chain (4663
 Run both demo agents, on this machine:
 
   env $(cat ${agentFile}) pnpm demo
+
+Settings for the website on another host, new at every start. BACKEND_PASSWORD is not among them: it is STAGING_PASSWORD.
+
+  ${siteFile}
 `);
 } catch (error) {
   console.error((error as Error).message);

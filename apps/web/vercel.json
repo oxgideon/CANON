@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "installCommand": "pnpm install --frozen-lockfile --filter \"@canon/web...\"",
+  "buildCommand": "cd ../.. && CANON_HOSTED_PREVIEW=1 pnpm --filter \"@canon/web...\" build",
+  "git": {
+    "deploymentEnabled": {
+      "**": false,
+      "claude/magical-mccarthy-w1y9i8": true
+    }
+  }
+}

@@ -1,6 +1,6 @@
 // Tries every order of events in a small model of the witness's rules. This checks the design and not the code: the other
 // files here do that. Within its bounds: one payment, two instances, three copies, two restores, no visible restart, and no
-// quarantine, which the model leaves out.
+// import, which the model leaves out.
 import { describe, expect, it } from "vitest";
 
 interface Rules {
@@ -71,8 +71,9 @@ function* steps(s: State, rules: Rules): Generator<[string, Partial<State>]> {
       if (p.saved.includes(id) && !s.delivered.includes(id)) yield [`${n} delivers what was decided`, { delivered: [...s.delivered, id] }];
     }
     if (w.decision || !room) continue;
-    if (s.chain === "never") yield [`${n} decides void`, change({ known: true, held: "", decision: "void" })];
-    if (w.held || s.chain !== "paid") continue;
+    if (w.held) continue;
+    if (s.chain === "never") yield [`${n} decides void`, change({ known: true, decision: "void" })];
+    if (s.chain !== "paid") continue;
     if (me.draft >= 0) yield [`${n} decides and delivers response ${me.draft}`, change({ known: true, decision: `response ${me.draft}` }, { delivered: [...new Set([...s.delivered, me.draft])] })];
     yield [`${n} decides a refund, and it is paid`, change({ known: true, decision: "refund" }, { refunds: s.refunds + 1 })];
   }

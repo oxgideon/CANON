@@ -182,8 +182,8 @@ try {
   const owners = [accounts.deployer, accounts.oracle, accounts.stranger].sort((x, y) => (x.address.toLowerCase() < y.address.toLowerCase() ? -1 : 1));
   const multisig = await chain.deploy("Fixtures", "MockMultisig", [owners.map((o) => o.address), 2n]);
   await chain.test.waitForTransactionReceipt({ hash: await wallet.writeContract({ address: USDG, abi: erc20Abi, functionName: "transfer", args: [multisig, 100_000n] }) });
-  const answers = { decision: "refund", requested_by: "a", approved_by: "b", wallet: multisig, deployment: "check" };
-  const config = loadConfig({ NODE_ENV: "test", RPC_URL: chain.rpcUrl, REFUND_WALLET_ADDRESS: multisig });
+  const answers = { terms: [due.payer, due.asset, due.payTo, due.amountUnits].join(",").toLowerCase(), valid_before: String(due.validBefore), decision: "refund", requested_by: "a", approved_by: "b", wallet: multisig, deployment: "check" };
+  const config = loadConfig({ NODE_ENV: "test", RPC_URL: chain.rpcUrl, REFUND_WALLET_ADDRESS: multisig, X402_PAY_TO: due.payTo });
   const refunds = new Refunds(config, createChain(config.chain), api.store, async () => [answers] as never);
   const { typed } = await refunds.prepare(due.id);
   const refundCall = await refunds.sign(due.id, concat(await Promise.all(owners.slice(0, 2).map((o) => o.signTypedData(typed)))));

@@ -11,7 +11,7 @@ const terms = (over: object = {}, binding: object | undefined = canon) => ({
   x402Version: 2, resource: { url: "https://api.example/v1/quote" },
   accepts: [{ scheme: "exact", network: "eip155:4663", asset: USDG, amount: "5000", payTo: `0x${"22".repeat(20)}`, maxTimeoutSeconds: 120, extra: { name: "Global Dollar", version: "1", canon: binding }, ...over }],
 });
-const limits = { chainId: 4663, asset: USDG, maxAmount: 5000n } as const;
+const limits = { chainId: 4663, asset: USDG, maxAmount: 5000n, payTo: `0x${"22".repeat(20)}` } as const;
 
 describe("payments to CANON", () => {
   it("binds the nonce to every part of the deployment and to the secret", () => {
@@ -38,6 +38,8 @@ describe("payments to CANON", () => {
     ["another token", terms({ asset: `0x${"33".repeat(20)}` }), limits, /expected token/],
     ["another chain", terms({ network: "eip155:1" }), limits, /expected chain/],
     ["no deployment", terms({}, {}), limits, /which CANON deployment/],
+    ["another payee", terms({ payTo: `0x${"44".repeat(20)}` }), limits, /not 0x2222/],
+    ["a payee that the caller never named", terms(), { ...limits, payTo: undefined as never }, /Set limits.payTo/],
     ["another API", terms(), { ...limits, api: "https://other.example" }, /not https:\/\/other/],
   ])("refuses to sign for %s", async (_, required, limit, message) => {
     await expect(createCanonPayment(required, account, limit)).rejects.toThrow(message);

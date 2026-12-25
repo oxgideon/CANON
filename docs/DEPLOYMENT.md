@@ -92,22 +92,49 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 
 1. Create an empty database, and run `witness install` with `WITNESS_ADMIN_URL` set to its owner's login, and `DATABASE_URL` to the primary database. It refuses if that database was used with a witness before. Commands are run as `pnpm --filter @canon/api witness <command>`. `--without-standby` is for tests only.
 2. Create one login for the API with the role `canon_witness_api`, and one for **each person** with `canon_witness_operator`. The witness tells people apart by their logins, so nobody may hold two. Keep the owner's login offline: it can change anything.
-3. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` to their own login, and `DATABASE_URL`.
-4. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
+3. Give each person a login of their own to the primary database, that can read everything and change only the record of refunds. The API's login could write payments. Run this as the login that the API uses, after the API has started once:
+
+   ```sql
+   -- operator logins
+   CREATE ROLE canon_operator;
+   GRANT USAGE ON SCHEMA public, drizzle TO canon_operator;
+   GRANT SELECT ON ALL TABLES IN SCHEMA public TO canon_operator;
+   GRANT INSERT, UPDATE ON refunds TO canon_operator;
+   ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO canon_operator;
+   ```
+
+   Then, for each person: `CREATE ROLE <name> LOGIN PASSWORD '…' IN ROLE canon_operator`.
+4. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` and `DATABASE_URL` to their own logins, `RPC_URL` to a provider that they chose themselves, and `X402_PAY_TO`, `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS` from their own records.
+5. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
 
 | What happened | What to do |
 | --- | --- |
 | The API restarted | Paid calls work at once. Payments that were charged and undecided are held. One person runs `witness confirm`, and another `witness approve <number>` |
 | The witness restarted, or its standby was promoted | Paid calls stop. Find out why, and that no write was lost. Then `confirm` and `approve` |
 | The standby is gone | Paid calls stop. Repair it. They go on by themselves |
-| The witness or the primary was restored, or `witness status` says that our copy disagrees | **Do not confirm.** Run `witness quarantine` and restart the API. Every undecided payment is held, and new payments are refused for up to 16 minutes |
+| The witness or the primary was restored, or `witness status` says that our copy disagrees | **Do not confirm.** See [Stopping payments and putting records back](#stopping-payments-and-putting-records-back) |
+| Something is wrong, and you do not know what yet | One person runs `witness freeze`. It only stops things |
 | `decided twice, differently` | The two databases contradict each other about a payment. Stop, keep both, and investigate |
 | The log says `it has version …` | The witness and the API are of different releases. Nothing is decided. See [Upgrading the witness](#upgrading-the-witness) |
-| The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then `witness quarantine`. This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
+| The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then `import` and `resume`, as [below](#stopping-payments-and-putting-records-back). This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
 | `witness held` shows a payment as `unregistered` | It was taken while CANON had no record of it at the witness. See [Late registration](#late-registration) |
 | One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
 
 `confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
+
+### Stopping payments and putting records back
+
+`witness freeze` ends the API's right to decide, holds everything undecided, and lets no API begin again. One person can do it, because it only stops things. Calls that nobody pays for go on. Everything after it takes two people:
+
+1. **Keep both databases as they are**, and find out what happened. Nothing below repairs a cause.
+2. **If the witness lost records**, one person runs `witness import`. It proposes every payment, decision and correction that the primary database has a copy of. The other runs `witness approve <number>`. That command makes the same list from the second person's own `DATABASE_URL`, and refuses unless the two are the same. So the second person should use **another copy**, for example a restored backup, or a file that `witness records` printed earlier, with `--from <file>`. With the same database, two people have looked at one source.
+3. **One person runs `witness resume`, and the other approves.** Then an API that was waiting starts by itself. One whose log says `halted` has to be restarted.
+
+An import is all or nothing. One record that contradicts what is there refuses all of them, and nothing is ever overwritten. Afterwards every undecided payment is held as `quarantine` and needs a `release` of its own, and new payments are refused for up to 16 minutes. An approval counts only for the exact history that was looked at, so if anything changed in between, ask again.
+
+An import does not put back that two operators had given up a response with `refunds close`. Such a payment comes back held, and has to be closed again. That is safe, because nothing was decided.
+
+If the primary database's copy differs from the witness after an import, the API starts a new copy by itself, but only if two operators approved an import since the two parted, and the witness now has every record of the old copy.
 
 ### Late registration
 
@@ -123,7 +150,7 @@ Late registration decides nothing. A late payment stays held, whatever `confirm`
 2. Find out whether this payment was **ever answered or refunded**. Look in the logs, in backups of both databases, and for transfers from the refund wallet to the payer. If either database was restored, a decision may have been lost, and nothing in the software can show it.
 3. Only if you are sure that it was not: one person runs `witness release <key>`, and another `witness approve <number>`. If you are not sure, leave it held.
 
-Then the payer gets the response by sending the same request again. If nobody collects it within 30 days, a refund becomes due. The 30 days stand still while any payment is held. For a late one they begin when it is registered. `refunds close` ends them early, and still decides nothing while the payment is held.
+Then the payer gets the response by sending the same request again. If nobody collects it within 30 days, a refund becomes due. The 30 days stand still while any payment is held. For a late one they begin when it is registered. Two operators can end them early with `refunds close`, but not while the payment is held.
 
 | The log says | What to do |
 | --- | --- |
@@ -142,6 +169,7 @@ The witness has a version, and an API works only with the version that it was ma
 | 1 | `witness/schema.sql` | The witness as first released |
 | 2 | `witness/upgrades/0002_version.sql` | The version itself, and the check of it |
 | 3 | `witness/upgrades/0003_late_registration.sql` | [Late registration](#late-registration). An ordinary registration must now match the terms on record too |
+| 4 | `witness/upgrades/0004_freeze.sql` | [`freeze`, `import` and `resume`](#stopping-payments-and-putting-records-back) in place of `quarantine`. Giving up a response takes two operators. The API can call no held payment void, and decides no refund before the witness's own clock has counted 30 days |
 
 **Never reinstall a witness to upgrade it.** That loses every decision, and its identity.
 
@@ -167,7 +195,7 @@ To go back:
 | --- | --- |
 | Before the new API was started | `witness downgrade`. It keeps every record. Then `confirm` and `approve` with the commands of the earlier release |
 | After it recorded anything | **Not at all.** The command refuses. Fix the problem in a new release |
-| By restoring a backup | **Never as a way to undo an upgrade.** It loses every decision made since. If it happened, use `quarantine` |
+| By restoring a backup | **Never as a way to undo an upgrade.** It loses every decision made since. If it happened, see [Stopping payments and putting records back](#stopping-payments-and-putting-records-back) |
 
 Whoever has the owner's login can bypass all of this. The digest proves that the upgrade changed nothing. It does not prove that nobody changed the records before.
 
@@ -208,7 +236,7 @@ Balancer settings, sticky sessions and larger queues cannot give consistent prio
 
 ## 5. Run the web app
 
-Set `NEXT_PUBLIC_API_URL` and `NEXT_PUBLIC_CANON_SIGNER` before building, because they are compiled in.
+Set `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_CANON_SIGNER` and `NEXT_PUBLIC_CANON_VAULT` before building, because they are compiled in. The page signs payments only to that vault, in USDG on Robinhood Chain, and up to `NEXT_PUBLIC_MAX_USDG_PER_CALL`, whatever the API answers. Without the vault it signs none.
 
 ```bash
 pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filter @canon/web start
@@ -236,9 +264,11 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 
 Until then a refund that is due stays due. The software keeps the evidence, and never sends money.
 
-**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. That time stands still while operators have to look at the payment. An operator can end it earlier with `refunds close`, and then the API decides unless the payment is held. No refund is due for a response that was signed but not collected in time.
+**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. That time stands still while operators have to look at the payment. Two operators can end it earlier: one runs `refunds close <id>`, and another `witness approve <number>`. Then the API decides within two minutes. No refund is due for a response that was signed but not collected in time.
 
 **Who owes it.** The operator of the API that took the payment, from the refund wallet. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it anywhere else, whoever asks: the payer's address is the only proven identity.
+
+**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of CANON, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. They refuse if the vault is not `X402_PAY_TO` or one of `X402_PREVIOUS_PAY_TO`, if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
 
 **What counts as paid.** Only a finalized block that holds exactly this transfer, made with exactly this refund's authorization. A transaction's success proves nothing, because USDG also reports success when it does nothing. Neither does an operator's word.
 
@@ -251,7 +281,8 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 | `refunded` | A finalized block shows it | Done |
 | `investigate` | The authorization was used up, without that transfer | Find out who made the multisig sign something else. Nothing further happens by itself |
 
-- `refunds check` compares every open refund with the chain. An authorization that expired unused, in a finalized block, can be prepared and signed again.
+- **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send CANON another amount than was agreed. Money came in, so CANON never says that nothing was charged. It delivers nothing, decides nothing, and has no command to pay it back. Look into it by hand.
+- `refunds check` compares every open refund with the chain. A refund that was only marked as `refunded` is reported and put back, and a real one is still possible. An authorization that expired unused, in a finalized block, can be prepared and signed again.
 - Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. Never change `REFUND_WALLET_ADDRESS` while a refund is open, and record who was paid from an old one before you change it.
 - If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `apps/api/src/refunds.ts`.
 - `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to CANON that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
@@ -282,6 +313,10 @@ The migrations `0004` to `0008` run at startup and add tables and columns. Back 
 ## Upgrading to phase 2.2
 
 The migrations `0009_witness_identity` and `0010_held_since` each add one column at startup: which witness the database was used with, and since when a payment is held. Set `RPC_URL_SECOND` as well. If there is a witness already, follow [Upgrading the witness](#upgrading-the-witness).
+
+## Upgrading to phase 2.3
+
+The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 4: follow [Upgrading the witness](#upgrading-the-witness). Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
 
 ## Moving from SQLite to Postgres
 

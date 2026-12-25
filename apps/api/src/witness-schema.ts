@@ -15,6 +15,7 @@ const VERSIONS: Record<number, { file: string; schema: string }> = {
   1: { file: "schema.sql", schema: "964a9e795f3482c96d3ded112df0ad152289324f9447c29fe613569d13006f27" },
   2: { file: "0002_version.sql", schema: "e20af19042e1db81a5be1b51cda2aef45639363b7b1b486858e86250e8c06ee3" },
   3: { file: "0003_late_registration.sql", schema: "141ae4de5d8310b70da81773a821dbfe338fbf4fc4760c6979d56285737d39b0" },
+  4: { file: "0004_freeze.sql", schema: "26e6d53ae215b8ed5be9555842d24a03d195387c315400c82da227149af87d1c" },
 };
 const read = (path: string) => readFileSync(new URL(`../witness/${path}`, import.meta.url), "utf8");
 const upgradeTo = (version: number) => read(`upgrades/${VERSIONS[version]!.file}`);
@@ -57,6 +58,9 @@ async function* rowsOf(client: ClientBase, sql: string, values: unknown[] = []):
 const PAYMENT_COLUMNS = ["key", "epoch", "valid_before", "terms", "held", "decision", "content_hash", "corrected_transaction", "correction_hash"];
 /** Since version 3. The digest covers them through the history, so that it stays the same across versions. */
 const LATE_COLUMNS = ["late_transaction", "late_log_index", "late_block", "late_block_hash"];
+/** Since version 4. */
+const CLOSED_COLUMNS = ["closed"];
+const columnsOf = (version: number) => [...PAYMENT_COLUMNS, ...(version >= 3 ? LATE_COLUMNS : []), ...(version >= 4 ? CLOSED_COLUMNS : [])];
 
 export interface Examination {
   version: number;
@@ -97,11 +101,14 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
 
   const expected = new Map<string, Row>();
   const undecided = new Map<string, Row>();
-  const free = (reason: string) => {
+  const free = (...reasons: string[]) => {
     let n = 0;
-    for (const p of undecided.values()) if (p.held === reason) (p.held = null), n++;
+    for (const p of undecided.values()) if (p.held && reasons.includes(p.held)) (p.held = null), n++;
     return n;
   };
+  let frozen = false;
+  /** Records that an operator's login wrote. Only an import, or a quarantine of an earlier version, explains them. */
+  let putBack = 0;
   let epoch: string | null = null;
   const at = { seq: 0, head: GENESIS };
   let broken = false;
@@ -114,8 +121,10 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     const p = expected.get(key!);
     const [first = "", second = ""] = data!.split(" ");
     const isApi = actor === "api";
-    if (["open", "correct", "fence"].includes(kind!) && !isApi) problem(`${where}: ${kind === "open" ? "an epoch was opened by" : `${kind} by`} ${actor}, and only the API can do that`);
+    if (["register", "late", "decide", "correct"].includes(kind!)) isApi ? putBack && problem(`${where}: records were put back without an import`) : putBack++;
+    if (["open", "fence"].includes(kind!) && !isApi) problem(`${where}: ${kind === "open" ? "an epoch was opened by" : `${kind} by`} ${actor}, and only the API can do that`);
     if (kind === "open") {
+      if (frozen) problem(`${where}: an epoch was opened while everything was stopped`);
       let n = 0;
       for (const u of undecided.values()) if (u.held === null) (u.held = "cold start"), n++;
       if (String(n) !== data) problem(`${where}: it held ${data} payments, and should have held ${n}`);
@@ -123,7 +132,7 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     } else if (kind === "register" || kind === "late") {
       if (p) problem(`${where}: payment ${key} was registered before`);
       if (isApi && second !== epoch) problem(`${where}: payment ${key} names another epoch`);
-      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null, late_transaction: null, late_log_index: null, late_block: null, late_block_hash: null };
+      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null, late_transaction: null, late_log_index: null, late_block: null, late_block_hash: null, closed: "false" };
       if (kind === "late") {
         const [terms, ...proof] = made.terms!.split(" ");
         if (proof.length !== LATE_COLUMNS.length) problem(`${where}: the evidence for payment ${key} is not complete`);
@@ -135,6 +144,7 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       if (!p || p.decision) problem(`${where}: payment ${key} was ${p ? "decided before" : "never registered"}`);
       else {
         if (isApi && p.held && first !== "void") problem(`${where}: payment ${key} was decided while it was held`);
+        if (first === "response" && p.closed === "true") problem(`${where}: a response was decided on for payment ${key}, and it was given up`);
         if (first === "void" && p.late_transaction) problem(`${where}: payment ${key} was called void, and there is evidence that it was made`);
         Object.assign(p, { decision: first, content_hash: second || null, held: null });
         undecided.delete(key!);
@@ -142,18 +152,38 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     } else if (kind === "correct") {
       if (p?.decision !== "response" || p.correction_hash) problem(`${where}: payment ${key} could not be corrected`);
       else Object.assign(p, { corrected_transaction: first, correction_hash: second });
-    } else if (kind === "confirm" || kind === "release" || kind === "refund") {
+    } else if (["confirm", "release", "refund", "resume", "close", "import"].includes(kind!)) {
       const queue = unused.get(`${kind} ${key}`) ?? [];
       const i = queue.findIndex((a) => a.approved_by === actor && data!.startsWith(`${a.requested_by} `) && a.requested_by !== actor);
       if (i < 0) problem(`${where}: there is no approval for this ${kind}`);
       const n = Number(i < 0 ? NaN : data!.slice(queue[i]!.requested_by!.length + 1).split(" ")[0]);
       if (i >= 0) queue.splice(i, 1);
       let freed = 0;
+      if (["resume", "import"].includes(kind!) && !frozen) problem(`${where}: ${kind} needs everything to be stopped, and it was not`);
+      if (kind === "resume") (freed = free("frozen", "cold start")), (frozen = false);
+      if (kind === "close") {
+        if (!p || p.decision || p.held || p.closed === "true") problem(`${where}: payment ${key} could not be closed`);
+        else (p.closed = "true"), (freed = 1);
+      }
+      if (kind === "import") {
+        freed = putBack;
+        putBack = 0;
+        for (const u of undecided.values()) if (u.held !== "unregistered") u.held = "quarantine";
+        const says = Number(data!.split(" ").at(-1));
+        if (says !== undecided.size) problem(`${where}: it held ${says} payments, and should have held ${undecided.size}`);
+      }
       if (kind === "confirm" && n !== 0) freed = free("cold start");
       if (kind === "release" && p && !p.decision) (p.held = null), (freed = 1);
       if (kind === "refund" && p?.decision !== "refund") problem(`${where}: no refund was decided for payment ${key}`);
-      if (i >= 0 && n !== freed) problem(`${where}: it freed ${n} payments, and should have freed ${freed}`);
+      if (i >= 0 && n !== freed) problem(`${where}: it says ${n}, and should say ${freed}`);
+    } else if (kind === "freeze") {
+      let n = 0;
+      for (const u of undecided.values()) if (u.held === null) (u.held = "frozen"), n++;
+      if (String(n) !== first) problem(`${where}: it held ${first} payments, and should have held ${n}`);
+      [epoch, frozen] = [null, true];
     } else if (kind === "quarantine") {
+      if (first !== String(putBack)) problem(`${where}: it put back ${first} records, and the history has ${putBack}`);
+      putBack = 0;
       for (const u of undecided.values()) if (u.held !== "unregistered") u.held = "quarantine";
       if (second !== String(undecided.size)) problem(`${where}: it held ${second} payments, and should have held ${undecided.size}`);
       epoch = null;
@@ -161,11 +191,21 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     else if (kind !== "fence") problem(`${where}: nothing is known about the kind ${kind}`);
   }
   if (String(at.seq) !== state.seq || at.head !== state.head) problem(`the history ends at entry ${at.seq}, and the witness says ${state.seq}`);
+  if (putBack) problem("records were put back without an import");
+  if (version >= 4) {
+    const stopped = (await one(client, "SELECT frozen::text FROM canon_witness.state")).frozen;
+    if (stopped !== String(frozen)) problem(`the witness is ${stopped === "true" ? "" : "not "}stopped, and the history says otherwise`);
+    for await (const r of rowsOf(client, "SELECT id::text, records FROM canon_witness.proposals p ORDER BY p.id")) {
+      add("proposal", r.id, r.records);
+      const asked = approvals.find((a) => a.id === r.id);
+      if (asked?.action !== "import" || asked.target !== createHash("sha256").update(r.records as string).digest("hex")) problem(`proposal ${r.id} is not what was asked for`);
+    }
+  }
   if (state.epoch !== epoch) problem("the current epoch is not the one that the history opened last");
   for (const left of unused.values()) for (const a of left) problem(`approval ${a.id} (${a.action} ${a.target}) is not in the history`);
 
   const counts = { history: at.seq, payments: 0, undecided: 0, held: 0, approvals: approvals.length };
-  const columns = version >= 3 ? [...PAYMENT_COLUMNS, ...LATE_COLUMNS] : PAYMENT_COLUMNS;
+  const columns = columnsOf(version);
   for await (const row of rowsOf(client, `SELECT ${columns.map((c) => `${c}::text`)} FROM canon_witness.payments p ORDER BY p.key COLLATE "C"`)) {
     add("payment", ...PAYMENT_COLUMNS.map((c) => row[c]));
     counts.payments++;
@@ -268,8 +308,11 @@ export async function install(client: ClientBase, { requireStandby, replaces }: 
     await client.query(read(VERSIONS[1]!.file));
     await client.query("INSERT INTO canon_witness.state (deployment, require_standby) VALUES ($1, $2)", [replaces ?? randomUUID(), requireStandby]);
     for (let v = 2; v <= WITNESS_VERSION; v++) await client.query(upgradeTo(v));
-    // Takes nothing before a quarantine: its history is gone, and payments from before could pass for new ones.
-    if (replaces) await client.query("UPDATE canon_witness.state SET server = 'replaced', min_valid_before = ceil(extract(epoch FROM clock_timestamp()))::bigint + 960");
+    // Stopped until operators have put back what is known: its history is gone, and payments from before could pass for new ones.
+    if (replaces) {
+      await client.query("UPDATE canon_witness.state SET server = 'replaced', frozen = true, min_valid_before = ceil(extract(epoch FROM clock_timestamp()))::bigint + 960");
+      await client.query("SELECT canon_witness._append('freeze', '', '0 this replaces a witness that was lost', session_user)");
+    }
     if ((await fingerprint(client)) !== VERSIONS[WITNESS_VERSION]!.schema) refuse("the result is not the schema that was released. Only Postgres 16 was tested");
     await client.query("COMMIT");
   } catch (error) {

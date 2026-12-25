@@ -18,6 +18,7 @@ console.log(`CANON local stack: TEST DATA on a local chain, not Robinhood Chain.
 Run the demo agents against it:
 
   CANON_SIGNER=${api.service.signer.address} \\
+  CANON_VAULT=${chain.vault} \\
   AGENT_PRIVATE_KEY=${key(3)} \\
   TREASURY_ADDRESS=${chain.vault} pnpm demo
 `);

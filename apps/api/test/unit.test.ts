@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import { PriorityScheduler } from "../src/scheduler.js";
 import * as pgSchema from "../src/db/schema.pg.js";
-import { type Database, LEASE_MS, Store, UNSIGNED_RETENTION_MS, openStore } from "../src/db/store.js";
+import { type Database, LEASE_MS, Store, RESPONSE_RETENTION_MS, UNSIGNED_RETENTION_MS, openStore } from "../src/db/store.js";
 
 const A = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
 const KEY = `0x${"11".repeat(32)}`;
@@ -158,7 +158,13 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     await store.purge();
     expect(await store.findPayment({ id: signed })).toMatchObject({ envelope: "{}" });
     expect(await store.findCandidate("c")).toMatchObject({ envelope: "{}" });
-    await store.purge(at + 1001);
+    // The attestation is over long before that. A payer who never got the text can still fetch it.
+    await store.purge(at + RESPONSE_RETENTION_MS - 60_000);
+    expect([(await store.findPayment({ id: signed }))?.envelope, (await store.findCandidate("c"))?.envelope]).toEqual(["{}", "{}"]);
+    // What was signed for an open payment may be what was decided on, however old it is.
+    await store.saveCandidate({ hash: "open", paymentId: waiting, envelope: "{}", transactionHash: "0x2", expiresAt: at + 1000 });
+    await store.purge(at + RESPONSE_RETENTION_MS + 60_000);
+    expect((await store.findCandidate("open"))?.envelope).toBe("{}");
     expect(await store.findCandidate("c")).toBeNull();
     expect(await store.findPayment({ id: signed })).toMatchObject({ status: "signed", envelope: null, payloadHash: "ph1", transactionHash: "0x1" });
     const overdue = async (later: number) => (await store.overduePayments(10, at + later)).map((p) => p.id);
@@ -265,13 +271,18 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
     // Two people working on it at once: one of them is told to look again.
     const moves = await Promise.all([store.moveRefund(row, { status: "signed", signature: "0x1" }), store.moveRefund(row, { status: "signed", signature: "0x2" })]);
     expect(moves.filter(Boolean)).toHaveLength(1);
-    expect((await store.openRefunds()).map((r) => r.paymentId)).toEqual([a]);
+    expect((await store.submittedRefunds()).map((r) => r.paymentId)).toEqual([a]);
     const at = { refundTransactionHash: "0xr", refundLogIndex: 4 };
-    await store.finishRefund(row, at);
+    await store.moveRefund((await store.findRefund(a))!, { status: "refunded" });
+    expect(await store.findPayment({ id: a })).toMatchObject({ status: "refund_due" });
+    expect((await store.unsettledRefunds(9)).map((r) => r.payment.id)).toEqual([a]);
+    await store.recordRefunded(a, at);
+    expect(await store.unsettledRefunds(9)).toEqual([]);
     expect(await store.findPayment({ id: a })).toMatchObject({ status: "refunded", ...at });
     expect(await store.findRefund(a)).toMatchObject({ status: "refunded" });
     // One transfer cannot stand for two refunds.
-    await expect(store.finishRefund((await start(b, "n3"))!, at)).rejects.toThrow();
+    await start(b, "n3");
+    await expect(store.recordRefunded(b, at)).rejects.toThrow();
     expect(await store.findPayment({ id: b })).toMatchObject({ status: "refund_due" });
     await store.close();
   });

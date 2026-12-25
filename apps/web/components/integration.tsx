@@ -13,8 +13,9 @@ const url = "${API_URL}/v1/quote?symbol=AAPL";
 
 const terms = await (await fetch(url)).json(); // the 402 response
 const usdg = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
-// Signs only for this token and chain, and at most 0.01 USDG. The headers hold your secret retrieval nonce.
-const { headers } = await createCanonPayment(terms, account, { chainId: 4663, asset: usdg, maxAmount: 10_000n });
+const vault = process.env.CANON_VAULT; // Who you pay. From your own configuration, not from the terms.
+// Signs only for this token, chain and vault, and at most 0.01 USDG. The headers hold your secret retrieval nonce.
+const { headers } = await createCanonPayment(terms, account, { chainId: 4663, asset: usdg, maxAmount: 10_000n, payTo: vault });
 // Save url and headers here. Repeating them returns the same response and is never charged twice.
 let response;
 for (let tries = 0; tries < 20; tries++) {

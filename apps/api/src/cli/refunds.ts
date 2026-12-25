@@ -3,7 +3,7 @@
  * sends anything: the refund wallet's owners sign, and anyone can submit what they signed.
  *
  *   refunds                          list paid calls that were never answered
- *   refunds close <payment id>       give up on a response, so that a refund can be decided
+ *   refunds close <payment id>       ask to give up a response, so that a refund can be decided. Another person approves it
  *   refunds request <payment id>     ask for a refund. Another person approves it with `witness approve`
  *   refunds prepare <payment id>     print what the multisig has to sign
  *   refunds sign <payment id> <signature>   check and save the multisig's signature, and print what to submit
@@ -25,7 +25,7 @@ const [command = "list", id = "", value = ""] = process.argv.slice(2).filter((ar
 const print = (data: unknown) => console.log(JSON.stringify(data, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
 const isHash = (hash: string): hash is Hex => /^0x[0-9a-fA-F]{64}$/.test(hash);
 
-const store = await openStore(env.DATABASE_URL);
+const store = await openStore(env.DATABASE_URL, { readOnly: true });
 let witness: pg.Client | null = null;
 /** Connects only for the commands that need it. */
 const query = async <T,>(text: string, values: unknown[] = []): Promise<T[]> => {
@@ -54,7 +54,7 @@ try {
     for (const p of rows) {
       const refund = await store.findRefund(p.id);
       print({
-        id: p.id, status: p.status, final: p.finalizedAt !== null, reason: p.failureReason, held: p.status === "settled" ? await heldFor(p.authorizationKey) : null, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
+        id: p.id, status: p.status, ...(p.paidUnits !== null && { arrivedUnits: p.paidUnits }), final: p.finalizedAt !== null, reason: p.failureReason, held: p.status === "settled" ? await heldFor(p.authorizationKey) : null, amountUsdg: amountFromUnits(BigInt(p.amountUnits), 6).decimal, refundTo: p.payer, payTo: p.payTo,
         transactionHash: p.transactionHash, transferLogIndex: p.transferLogIndex, blockNumber: p.blockNumber, authorizationNonce: p.authorizationNonce, witnessKey: p.authorizationKey,
         endpoint: p.endpoint, payloadHash: p.payloadHash, paidAt: new Date(p.createdAt).toISOString(), keptUntil: p.retainUntil && new Date(p.retainUntil).toISOString(),
         refund: refund && { status: refund.status, wallet: refund.wallet, nonce: refund.nonce, requestedBy: refund.requestedBy, approvedBy: refund.approvedBy, validBefore: refund.validBefore, reportedHash: refund.reportedHash, note: refund.note },
@@ -62,11 +62,14 @@ try {
       });
     }
   } else if (command === "close") {
-    const row = await store.giveUp(id, "closed by the operator");
-    if (!row) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
+    const row = await store.findPayment({ id });
+    if (!row || row.status !== "settled" || row.finalizedAt === null) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
     const held = await heldFor(row.authorizationKey);
-    if (held) console.log(`Payment ${row.id} is given up. It is held by the witness: ${held}. While it is, nothing is decided. First one operator has to run \`witness release ${row.authorizationKey}\`, and another has to approve it. Look into it first: a refund for a payment that was already answered or refunded cannot be taken back.`);
-    else console.log(`Payment ${row.id} is given up. The running API decides this within a minute, unless the response was signed first. Once the list shows refund_due, request the refund.`);
+    if (held) throw new Error(`The witness holds payment ${row.id}: ${held}. While it is, nothing is decided. First one operator has to run \`witness release ${row.authorizationKey}\`, and another has to approve it. Look into it first: a refund for a payment that was already answered or refunded cannot be taken back`);
+    const { transactionHash } = await refunds.original(row.authorizationKey);
+    const [at] = await query<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()");
+    const [asked] = await query<{ id: string }>("SELECT canon_witness.request('close', $1, $2, $3) AS id", [row.authorizationKey, at?.seq, at?.head]);
+    console.log(`The payment was made in ${transactionHash}. Another person now has to look at it and run: witness approve ${asked?.id}. Then the response is given up, unless it was decided on first, and the running API decides for a refund within two minutes. Once the list shows refund_due, request the refund.`);
   } else if (command === "request") console.log(`Another person now has to look at the payment and run: witness approve ${await refunds.request(id)}`);
   else if (command === "prepare") print((await refunds.prepare(id)).typed);
   else if (command === "sign" && isHex(value)) print({ to: config.chain.usdg, value: "0", data: await refunds.sign(id, value) });
@@ -74,7 +77,7 @@ try {
     await refunds.sent(id, value);
     console.log("Noted. Run `refunds check` once the block is final.");
   } else if (command === "check") {
-    for (const paymentId of id ? [id] : (await store.openRefunds()).map((r) => r.paymentId)) {
+    for (const paymentId of id ? [id] : (await store.submittedRefunds()).map((r) => r.paymentId)) {
       const { status, note, validBefore } = await refunds.check(paymentId);
       print({ id: paymentId, status, note, ...(["signed", "sent"].includes(status) && { validBefore: new Date(validBefore * 1000).toISOString(), advice: "not seen in a finalized block yet. Submitting the same bytes again is safe" }) });
     }

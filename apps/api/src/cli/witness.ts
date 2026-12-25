@@ -13,15 +13,22 @@
  * With WITNESS_OPERATOR_URL, each operator's own login, and DATABASE_URL:
  *   witness status                 how it is, whether our copy of its history agrees, and what waits for whom
  *   witness held                   list the payments that wait for operators. One that is `unregistered` comes with evidence
+ *   witness freeze [reason]        stop all payments and hold everything undecided. One person can do this, and it only stops
  *   witness confirm                state that no decision was lost, after a restart of the API or the witness
  *   witness release <key>          state that one held payment was investigated, and was never answered or refunded
- *   witness approve <number>       approve what another person asked for. confirm and release need this
- *   witness quarantine             after a loss: hold everything undecided, and accept no earlier payment
+ *   witness records                print what our copy of the history would put back after a loss
+ *   witness import [--from <file>] ask to put lost records back, from our copy or from what `records` printed earlier
+ *   witness resume                 ask to end a stop, once nothing is missing
+ *   witness approve <number>       approve what another person asked for. All of the above but freeze need this
+ *     --from <file>                for an import: your own copy, if it is not the one in DATABASE_URL
  */
+import { readFileSync } from "node:fs";
+import { createChain, useEnvironmentProxy } from "@canon/core";
 import pg from "pg";
 import { loadConfig } from "../config.js";
 import { openStore } from "../db/store.js";
-import { WITNESS_VERSION, aboutWitness, compareHistories, readEntries } from "../witness.js";
+import { Refunds } from "../refunds.js";
+import { WITNESS_VERSION, aboutWitness, canonicalRecords, compareHistories, importedSince, readEntries } from "../witness.js";
 import { examine, install, migrate } from "../witness-schema.js";
 
 const [command = "status", ...args] = process.argv.slice(2).filter((arg) => arg !== "--");
@@ -33,11 +40,30 @@ const need = (name: string): string => {
 const flag = (name: string) => args.includes(`--${name}`);
 /** What follows a flag, if anything does. */
 const after = (name: string) => (flag(name) ? args[args.indexOf(`--${name}`) + 1]?.replace(/^--.*/, "") || undefined : undefined);
-const primary = () => openStore(loadConfig({ ...process.env, DATABASE_URL: need("DATABASE_URL"), X402_ENFORCE: "false", WITNESS_DATABASE_URL: undefined }).env.DATABASE_URL);
+const settings = () => loadConfig({ ...process.env, DATABASE_URL: need("DATABASE_URL"), X402_ENFORCE: "false", WITNESS_DATABASE_URL: undefined });
 const ADMIN = ["install", "digest", "upgrade", "downgrade"];
+/** Operators need no more than a login to the primary database that can read. */
+const primary = () => openStore(settings().env.DATABASE_URL, { readOnly: !ADMIN.includes(command) });
+/** The records of a file made by `witness records`, or of our copy. */
+async function records() {
+  const file = after("from");
+  if (flag("from") && !file) throw new Error("Name the file after --from");
+  if (file) {
+    const lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => line.split("\t"));
+    if (lines.some((parts) => parts.length !== 3)) throw new Error("This file was not made by `witness records`");
+    return canonicalRecords(lines.map(([kind, key, data]) => ({ kind, key, data }) as { kind: string; key: string; data: string }));
+  }
+  const store = await primary();
+  try {
+    return canonicalRecords(await store.witnessedPayments());
+  } finally {
+    await store.close();
+  }
+}
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
 async function run(): Promise<void> {
+  if (command === "records") return process.stdout.write(`${(await records()).text}\n`) as unknown as void;
   const client = new pg.Client({ connectionString: need(ADMIN.includes(command) ? "WITNESS_ADMIN_URL" : "WITNESS_OPERATOR_URL"), connectionTimeoutMillis: 10_000 });
   await client.connect();
   // Postgres reports a commit that may not have reached the standby as a success with a warning.
@@ -52,41 +78,58 @@ async function run(): Promise<void> {
     }
     const one = async (sql: string, values: unknown[] = []) => (await client.query(sql, values)).rows[0];
     if (command === "held") return print((await client.query("SELECT * FROM canon_witness.held_payments()")).rows);
-    if (command === "approve") return console.log((await one("SELECT canon_witness.approve($1) AS done", [args[0]])).done);
+    if (command === "freeze") return console.log(`Stopped. ${(await one("SELECT canon_witness.freeze($1, $2) AS n", [WITNESS_VERSION, args.join(" ")])).n} more payments are held. Nothing is registered or decided until one operator has run \`witness resume\`, and another has approved it.`);
+    if (command === "approve") return console.log((await one("SELECT canon_witness.approve($1, $2) AS done", [args[0], await examined(client, args[0])])).done);
+    if (command === "import") {
+      const { text, digest } = await records();
+      const at = await one("SELECT seq, head FROM canon_witness.status()");
+      const { id, digest: theirs } = await one("SELECT * FROM canon_witness.propose_import($1, $2, $3, $4)", [WITNESS_VERSION, at.seq, at.head, text]);
+      if (theirs !== digest) throw new Error("The witness computed another digest than this command");
+      return console.log(`${text ? text.split("\n").length : 0} records, digest ${digest}. They contradict nothing at the witness. Another person now has to run, with a copy of their own: witness approve ${id}`);
+    }
 
     const store = await primary();
     try {
       const read = readEntries((text, values) => client.query(text, values));
       const { problem, ...at } = await compareHistories(store, read, false);
+      const restored = problem !== null && (await importedSince(store, read, at));
       if (command === "status") {
         const pending = (await client.query("SELECT * FROM canon_witness.pending_approvals()")).rows;
-        return print({ ...(await aboutWitness((text) => client.query(text))), ...(await one("SELECT * FROM canon_witness.status()")), ourCopy: problem ?? "agrees", pending });
+        return print({ ...(await aboutWitness((text) => client.query(text))), ...(await one("SELECT * FROM canon_witness.status()")), ourCopy: restored ? "an import put back all that our copy has. The API begins a new copy when it starts" : (problem ?? "agrees"), pending });
       }
-      if (command === "confirm" || command === "release") {
-        if (problem) throw new Error(`Refused: ${problem}. Decisions were lost, so use quarantine`);
-        const { id } = await one("SELECT canon_witness.request($1, $2, $3, $4) AS id", [command, args[0] ?? "", at.seq, at.head]);
+      if (["confirm", "release", "resume"].includes(command)) {
+        if (problem && !restored) throw new Error(`Refused: ${problem}. Decisions were lost, so do not go on. Use freeze, and then import`);
+        const now = await one("SELECT seq, head FROM canon_witness.status()");
+        if (!restored && (Number(now.seq) !== at.seq || now.head !== at.head)) throw new Error("Refused: the history changed meanwhile. Run this again");
+        const { id } = await one("SELECT canon_witness.request($1, $2, $3, $4) AS id", [command, args[0] ?? "", now.seq, now.head]);
         return console.log(`Another person now has to run: witness approve ${id}`);
       }
-      if (command === "quarantine") {
-        const { imported, held, min_valid_before } = await one("SELECT * FROM canon_witness.quarantine($1, $2)", [JSON.stringify(await store.witnessedPayments()), WITNESS_VERSION]);
-        // If this stops halfway, the API refuses to start, and quarantine can simply be run again.
-        await store.startWitnessCopy(async (save) => {
-          for (let after = 0; ; ) {
-            const entries = await read(after);
-            await save(entries);
-            if (!entries.length) return;
-            after = (entries.at(-1) as { seq: number }).seq;
-          }
-        });
-        return console.log(`${imported} records put back, ${held} payments held. No payment is accepted before ${new Date((Number(min_valid_before) - 120) * 1000).toISOString()}. Restart the API.`);
-      }
-      throw new Error("Usage: witness [install | digest | upgrade | downgrade | status | held | confirm | release <key> | approve <number> | quarantine]");
+      throw new Error("Usage: witness [install | digest | upgrade | downgrade | status | held | freeze | confirm | release <key> | records | import | resume | approve <number>]");
     } finally {
       await store.close();
     }
   } finally {
     await client.end();
     if (warning) throw new Error(`It is not certain that this was saved: ${warning}. Look at the status before trying again`);
+  }
+}
+/** What the second person has to see for themselves before they approve. Returns the digest of their own records for an import. */
+async function examined(client: pg.Client, id: string | undefined): Promise<string | null> {
+  const [asked] = (await client.query("SELECT * FROM canon_witness.pending_approvals() WHERE id = $1", [id])).rows as { action: string; target: string; detail: string }[];
+  if (asked?.action === "import") return (await records()).digest;
+  if (asked?.action !== "refund" && asked?.action !== "close") return null;
+  const config = settings();
+  if (config.env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
+  const wallet = asked.detail.split(" ")[3];
+  if (asked.action === "refund" && wallet?.toLowerCase() !== config.env.REFUND_WALLET_ADDRESS?.toLowerCase()) throw new Error(`Refused: this asks to pay from ${wallet}, and your REFUND_WALLET_ADDRESS is ${config.env.REFUND_WALLET_ADDRESS ?? "not set"}`);
+  const store = await primary();
+  try {
+    const refunds = new Refunds(config, createChain(config.chain), store, async (text, values) => (await client.query(text, values)).rows as never);
+    const { payer, vault, amountUnits, transactionHash } = await refunds.original(asked.target);
+    console.log(`The chain shows this payment: ${amountUnits} units from ${payer} to the vault ${vault}, in ${transactionHash}`);
+    return null;
+  } finally {
+    await store.close();
   }
 }
 /** What only the owner of the witness can do. */
@@ -111,7 +154,7 @@ async function administer(client: pg.Client): Promise<void> {
       await install(client, { requireStandby: !flag("without-standby"), replaces });
       if (replaces) await store.witnessDeployment(replaces);
       console.log("Installed. Now create one login for the API in canon_witness_api, and one for each operator in canon_witness_operator.");
-      if (replaces) console.log("It takes no payment before an operator has run: witness quarantine");
+      if (replaces) console.log("It is stopped, and takes no payment before operators have run: witness import, and then witness resume");
       return;
     }
     const [check, rehearsal, digest] = [flag("check"), flag("rehearsal"), after("digest")];

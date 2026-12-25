@@ -45,7 +45,7 @@ export function describe({ status, because, transactionHash, validBefore, retry,
     case "charged_not_final":
       return `This payment was charged, in transaction ${transactionHash}, which is not final yet. ${retry ? `${RETRY}.` : "It cannot be charged again."}`;
     case "charged_final":
-      return `This payment was charged, in transaction ${transactionHash}, which is final. ${retry ? `${RETRY}.` : "It cannot be charged again."}`;
+      return `${because ? `${because}. ` : ""}This payment was charged, in transaction ${transactionHash}, which is final. ${retry ? `${RETRY}.` : "It cannot be charged again."}`;
     case "never_charged_final":
       return "This payment was not charged and never will be: a finalized block shows that it can no longer be used.";
   }

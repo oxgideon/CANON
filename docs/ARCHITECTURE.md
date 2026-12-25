@@ -76,7 +76,9 @@ A paid call uses it twice. `register` records the payment before anyone can char
 | Every change states the hash of the whole history before it | A witness restored to an earlier state, even without a restart, refuses the running API |
 | The API keeps a copy of the history in its own database, and compares all of it at each start | One of the two databases going back unnoticed |
 | Each start of the API begins a new random epoch, and only a payment that names the current one may be new | An old payment passing for a new one after both databases lost it |
-| Whatever was undecided at a start is held, until two operators confirm that nothing was lost | A second outcome for a payment whose decision was lost |
+| Whatever was undecided at a start is held, until two operators confirm that nothing was lost. Nothing is decided about a held payment, `void` included | A second outcome for a payment whose decision was lost, and a hold that the API ends by itself |
+| A refund is decided only after two operators gave up the response, or 30 days after the payment was registered, by the witness's clock | An API or a primary database that calls a refund due while the payer can still collect the response |
+| One operator can stop everything, and can do nothing else alone. Going on, and putting records back, takes two, for exactly the history that both looked at | One login that brings in decisions which were never made |
 | One instance has the right to decide, for 10 seconds at a time. Any longer pause, or a jump of its clock, makes it start again | Two instances, or one woken from a saved copy, deciding apart from each other |
 | An epoch is started only for an API that names the witness's version. An upgrade ends the current epoch, and counts as a restart | Software of another version recording something that this one does not understand |
 | The primary database remembers which witness it was used with | Another witness, which would give refunds other nonces |
@@ -85,7 +87,7 @@ A paid call uses it twice. `register` records the payment before anyone can char
 
 If the network to the witness fails, paid calls stop, and go on when it returns. If the histories disagree, paid calls stop until operators act. A held payment is answered with `PAYMENT_HELD` (409), and gets neither a response nor a refund by itself.
 
-**What it cannot do.** If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `quarantine` holds everything undecided, and refuses every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Decisions are made one at a time, so the distance to the witness limits paid calls: at 20 ms for each of the two round trips, to about 25 a second.
+**What it cannot do.** If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `freeze` and `import` hold everything undecided, and refuse every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Decisions are made one at a time, so the distance to the witness limits paid calls: at 20 ms for each of the two round trips, to about 25 a second.
 
 ### Payment states
 
@@ -96,6 +98,7 @@ If the network to the witness fails, paid calls stop, and go on when it returns.
 | `settling` | May have been submitted | Asks the chain first, and submits again only if the authorization is unspent |
 | `settled` | Paid and confirmed | Signs the saved payload |
 | `signed` | Response saved | Returns the saved response |
+| `paid_otherwise` | A finalized block shows that the authorization sent CANON another amount than was agreed. Money came in, so it is not void, and nothing is delivered or decided | 409, with `payment.status` `charged_final` |
 | `void` | A finalized block shows that it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment, with `payment.status` `never_charged_final` |
 | `refund_due`, `refunded` | Paid, and the witness decided that no response will be delivered; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
 | `reversed` | Response delivered, but a reorganization undid the payment | 410 |
@@ -141,7 +144,7 @@ The website keeps every payment in the browser's storage, each in an entry of it
 
 | What | Kept |
 | --- | --- |
-| Signed response | Until its `expiresAt` (`ENVELOPE_TTL_SECONDS` after signing), then deleted within about 30 seconds. Retries get `RESPONSE_EXPIRED` |
+| Signed response | 30 days from signing, so that a payer who lost the answer gets the same bytes again. Its attestation expires long before (`ENVELOPE_TTL_SECONDS`): then it is authentic and old, and `verifyCanonicalEnvelope` reports it as `expired`. After 30 days retries get `RESPONSE_EXPIRED` |
 | Saved payload | Until it is signed. If nobody collects it, 30 days from confirmation. Then the witness decides on a refund, and it is deleted |
 | Payment row and receipt | Indefinitely, without response content |
 

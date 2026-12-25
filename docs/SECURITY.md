@@ -52,13 +52,24 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | M-1. The SEC, Finnhub and Twelve Data were still asked in the slots meant for the chain, so a slow one held up onchain reads | Fixed. Each has a queue of its own, with a limit for each caller. No request holds two slots at once |
 | M-2a. Errors said that a payment was not charged without looking, even right after a charge. The website then deleted the payment and its secret | Fixed. What became of a payment is looked up on the chain for every error, and sent as `payment`. Only a finalized block can rule a charge out. The website keeps each payment until there is a response or a charge is ruled out. See [What errors say about a payment](ARCHITECTURE.md#what-errors-say-about-a-payment) |
 
+## Phase 2.3: operators, step by step
+
+| Finding | Status |
+| --- | --- |
+| The API could end a hold by calling the payment void, which the witness cannot check | Fixed. A held payment needs two operators first |
+| One operator could give up a response, and the API could call a refund due at any time | Fixed. The witness wants two operators, or 30 days by its own clock |
+| The refund commands took the payer, the amount and `refunded` from the primary database | Fixed. They look for the payment on the chain through the operator's own provider, by its key at the witness, before each step. See [Refunds](DEPLOYMENT.md#refunds) |
+| An authorization that sent another amount to the vault was reported as never charged | Fixed. It is `paid_otherwise`, and stays on the operators' list |
+| A payer whose answer was lost could fetch it for only 5 minutes, and had paid for nothing after that | Fixed. It is kept for 30 days |
+| Clients took the payee from the API, and the website the token and price too | Fixed. All of it comes from the client's own configuration |
+
 ## Phase 2.2: the witness and payment recovery
 
 | Finding | Status |
 | --- | --- |
 | The witness had no version and no way to upgrade it. An API of another release could have written to it, and reinstalling it would have lost every decision and the protection against a second refund | Fixed. Upgrades keep every record, or undo themselves, and an API of another version can change nothing. See [Upgrading the witness](DEPLOYMENT.md#upgrading-the-witness) |
 | M-2b. A payment that was taken although CANON stopped before the witness knew of it stayed settled for ever: no response, no refund, and on no list | Fixed. With proof from two RPC providers it is registered late, and held until two operators release it. See [Late registration](DEPLOYMENT.md#late-registration) and [its limits](#late-registration) |
-| M-3. One operator's `quarantine` can put back a decision that was never made. And two logins need not be two people | **Open.** See [What still depends on trusting operators](#what-still-depends-on-trusting-operators) |
+| M-3. One operator's `quarantine` could put back a decision that was never made. And two logins need not be two people | The first part is fixed: `quarantine` is gone, one login can only stop things, and putting records back takes two. **The second part is open.** See [What still depends on trusting operators](#what-still-depends-on-trusting-operators) |
 | M11. Both databases go back to before the same decision | **Open, and blocks a launch on mainnet** |
 
 ## Phase 3: integrity and operations
@@ -126,14 +137,14 @@ The figures below the cap were measured with the real USDG contract on a private
 ### What the phase 2 fixes do not cover
 
 **The witness (M11)**
-- No software can tell if the witness and the primary database both go back to before the same decision. The rules then depend on operators running `quarantine`, and on two operators not confirming wrongly. A wrong confirmation can allow a second outcome.
+- No software can tell if the witness and the primary database both go back to before the same decision. The rules then depend on operators running `freeze` and `import`, and on two operators not confirming wrongly. A wrong confirmation can allow a second outcome.
 - Nothing can check that the two databases are at different provider accounts. The API only refuses the same host.
 - The witness's owner login can change anything. So can its provider. The hash chain shows it only to an API that still holds its own copy.
 - Paid calls stop if the witness, its standby or the network to it fails. After every restart, payments that were charged and undecided wait for two people.
 - Only one instance takes paid calls, and each needs two round trips to the witness, one call at a time. That limits throughput, and has not been load-tested.
 - A response that was decided, and whose text was lost with the primary database, cannot be delivered again. The payer gets `RESPONSE_EXPIRED`, and no refund.
 
-The tests in `apps/api/test/witness` run the real API and real Postgres servers through kills, network faults, restores, snapshots and promotions of a standby. They shorten some of the waiting times. `model.test.ts` is different: it tries every order of events in a small model of the rules, with one payment, two instances, two copies, two restores and at most six entries of history. It shows that the design holds within those bounds, and that each rule is needed. It says nothing about the code, and leaves out `quarantine`, corrections and visible restarts.
+The tests in `apps/api/test/witness` run the real API and real Postgres servers through kills, network faults, restores, snapshots and promotions of a standby. They shorten some of the waiting times. `model.test.ts` is different: it tries every order of events in a small model of the rules, with one payment, two instances, two copies, two restores and at most six entries of history. It shows that the design holds within those bounds, and that each rule is needed. It says nothing about the code, and leaves out `import`, corrections and visible restarts.
 
 **Upgrades of the witness**
 - They have been tested only with Postgres 16 on one machine, and with test records. No managed service and no real witness has been upgraded, so nothing here shows that an upgrade is safe in production.
@@ -156,9 +167,11 @@ The witness knows logins, not people. **Two logins are not proof of two people**
 | --- | --- |
 | `confirm`, two logins | Free payments whose decision was lost, so that one gets a second outcome |
 | `release`, two logins | The same for one payment, and for one that was registered late |
-| `refunds close`, **one** login to the primary database | Give up a response that the payer could still have collected. A refund is then due, which needs two logins and is switched off in production |
+| `refunds close`, two logins | Give up a response that the payer could still have collected. A refund is then due, which needs two logins again and is switched off in production |
+| `freeze`, **one** login | Stop all paid calls until two operators resume |
 | `RPC_URL` and `RPC_URL_SECOND`, whoever sets up the API | Name two providers that are really one |
-| `quarantine`, **one** login | It puts back what the operator's own `DATABASE_URL` says. A prepared database can bring in payments and decisions that never were |
+| `import`, two logins | Put back payments and decisions that never were, if the second person uses the same prepared database as the first. A copy of their own prevents it, and nothing can check that they have one |
+| `refunds`, with settings that someone else prepared | Accept a wrong vault or a lying provider. Each person needs their own `RPC_URL` and vault addresses |
 | `upgrade`, `downgrade`, `install --replace-lost`: the owner's login | Anything. The owner can change every record and rule |
 
 **What errors say (M-2a)**

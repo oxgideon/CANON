@@ -10,6 +10,7 @@ import { Witness } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { startProxy } from "./proxy.js";
+import { putBack } from "./world.js";
 import { type Sql, approve, confirm, everything, installV1, populate, rawApi, request, sqlOn } from "./v1.js";
 
 const log = { info() {}, warn() {}, error() {}, fatal() {} } as never;
@@ -351,13 +352,13 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     await until(() => /halted/.test(stranger.status));
     expect(stranger.status).toMatch(/another witness/);
     expect((await everything(sqlOn(server, "elsewhere"))).history).toEqual([]);
-    // The real way: the same identity, and nothing is accepted before a quarantine.
-    expect(await cli("replaced", ["install", "--without-standby", "--replace-lost"], primary)).toMatchObject({ code: 0, output: expect.stringMatching(/quarantine/) });
+    // The real way: the same identity, and nothing is accepted before an import.
+    expect(await cli("replaced", ["install", "--without-standby", "--replace-lost"], primary)).toMatchObject({ code: 0, output: expect.stringMatching(/witness import/) });
     const replaced = sqlOn(server, "replaced");
     expect((await everything(replaced)).state!.deployment).toBe(original.state!.deployment);
-    await expect(rawApi(replaced).open(WITNESS_VERSION)).rejects.toMatchObject({ code: "CW001" });
-    const quarantined = await spawnCli("witness", ["quarantine"], { WITNESS_OPERATOR_URL: server.url("alice", server.port, "replaced"), DATABASE_URL: file });
-    expect(quarantined.code, quarantined.output).toBe(0);
+    await expect(rawApi(replaced).open(WITNESS_VERSION)).rejects.toMatchObject({ code: "CW014" });
+    await putBack((login) => server.url(login, server.port, "replaced"), file);
+    expect((await as("replaced", (client) => examine(client))).problems).toEqual([]);
     const next = await witness("replaced", store);
     await until(() => next.status === "active");
     const kept = (rows: any[]) => rows.map(({ key, decision, content_hash }) => ({ key, decision, content_hash }));

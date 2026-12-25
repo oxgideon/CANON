@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setImmediate as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { Client, TransactionMode } from "@libsql/client";
-import { type SQL, and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
+import { type SQL, and, asc, count, desc, eq, gt, gte, inArray, isNotNull, isNull, lt, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
 import type { Pool, PoolClient } from "pg";
 import * as pgSchema from "./schema.pg.js";
@@ -112,18 +112,22 @@ export interface StoreOptions {
   onConnectionLost?: (error: Error) => void;
   /** The database stops a query after this long. If it does not say so soon after, the connection is closed. */
   timeoutMs?: number;
+  /** For operators, whose own login to Postgres can read everything and change only refunds. The API migrates. */
+  readOnly?: boolean;
 }
 
-export async function openStore(url: string, { onConnectionLost = () => {}, timeoutMs = 10_000 }: StoreOptions = {}): Promise<Store> {
+export async function openStore(url: string, { onConnectionLost = () => {}, timeoutMs = 10_000, readOnly = false }: StoreOptions = {}): Promise<Store> {
   if (url.startsWith("postgres")) {
     const { default: pg } = await import("pg");
     const { drizzle } = await import("drizzle-orm/node-postgres");
     const { migrate } = await import("drizzle-orm/node-postgres/migrator");
-    // A migration may rightly take longer than a query.
-    const migrator = new pg.Client({ connectionString: url, connectionTimeoutMillis: timeoutMs });
-    migrator.on("error", onConnectionLost);
-    await migrator.connect();
-    await migrate(drizzle(migrator), { migrationsFolder: folder("pg") }).finally(() => migrator.end());
+    if (!readOnly) {
+      // A migration may rightly take longer than a query.
+      const migrator = new pg.Client({ connectionString: url, connectionTimeoutMillis: timeoutMs });
+      migrator.on("error", onConnectionLost);
+      await migrator.connect();
+      await migrate(drizzle(migrator), { migrationsFolder: folder("pg") }).finally(() => migrator.end());
+    }
     const pool = new pg.Pool({
       connectionString: url, max: 10, keepAlive: true, connectionTimeoutMillis: timeoutMs, idle_in_transaction_session_timeout: timeoutMs,
       // The server gives up first, so that a slow query normally ends with a definite failure and not with a guess.
@@ -166,6 +170,8 @@ export const LEASE_MS = 15_000;
 const OPEN: PaymentRow["status"][] = ["claimed", "prepared", "settling", "settled"];
 /** How long a paid response that nobody has collected is kept. After that a refund is due. */
 export const UNSIGNED_RETENTION_MS = 30 * 86_400_000;
+/** How long the text of a response is kept once it was decided on. Its payer may never have received it. */
+export const RESPONSE_RETENTION_MS = 30 * 86_400_000;
 
 export class Store {
   constructor(
@@ -330,6 +336,13 @@ export class Store {
     return this.findPayment({ id });
   }
 
+  /** The authorization sent CANON something else than was agreed. Whatever the row said before, money came in. */
+  async markPaidOtherwise(id: string, transfer: Transfer & { paidUnits: string }, failureReason: string): Promise<PaymentRow> {
+    const change = { ...transfer, failureReason, payload: null, envelope: null, retainUntil: null, heldSince: null, finalizedAt: Date.now() };
+    // One that was answered has a receipt, so it stays recognizable as such.
+    return this.#current(id, (await this.#move(this.db, id, OPEN, { ...change, status: "paid_otherwise" })) ?? (await this.#move(this.db, id, ["signed"], { ...change, status: "reversed" })));
+  }
+
   /** The decision was for a response, and a finalized block shows that the payment was undone. */
   async reversePayment(id: string, failureReason: string): Promise<PaymentRow | null> {
     await this.#move(this.db, id, OPEN, { status: "reversed", failureReason, payload: null, envelope: null, finalizedAt: Date.now() });
@@ -392,7 +405,7 @@ export class Store {
     const { payments } = this.t;
     const moved = await this.db.transaction(async (tx) => {
       const row = await this.#move(tx, id, OPEN, {
-        status: "signed", envelope, payload: null, retainUntil: call.expiresAt, failureReason: null,
+        status: "signed", envelope, payload: null, retainUntil: Date.now() + RESPONSE_RETENTION_MS, failureReason: null,
         transactionHash: sql`coalesce(${payments.transactionHash}, ${transactionHash})` as never,
         signedTransactionHash: sql`case when ${payments.transactionHash} <> ${transactionHash} then ${transactionHash} else null end` as never,
         blockNumber: sql`coalesce(${payments.blockNumber}, ${payments.claimedAtBlock})` as never,
@@ -460,11 +473,12 @@ export class Store {
       .orderBy(asc(payments.updatedAt)).limit(limit);
   }
 
-  /** Applies the retention policy. A signed response is of no use once it has expired. */
+  /** Applies the retention policy. What was signed for a payment stays while it is open, because it may have been decided on. */
   async purge(now = Date.now()): Promise<void> {
     const { payments, candidates } = this.t;
     await this.db.update(payments).set({ envelope: null }).where(and(eq(payments.status, "signed"), sql`${payments.envelope} is not null`, lt(payments.retainUntil, now)));
-    await this.db.delete(candidates).where(lt(candidates.expiresAt, now));
+    const open = this.db.select({ id: payments.id }).from(payments).where(inArray(payments.status, OPEN));
+    await this.db.delete(candidates).where(and(lt(candidates.createdAt, now - RESPONSE_RETENTION_MS), notInArray(candidates.paymentId, open)));
   }
 
   /** Payments that nobody collected in time, or that the operator gave up. Once decided, each is refunded. */
@@ -478,10 +492,10 @@ export class Store {
   /** Paid but unsigned payments, for the operator. */
   async unsignedPayments(): Promise<PaymentRow[]> {
     const { payments } = this.t;
-    return this.db.select().from(payments).where(inArray(payments.status, ["settled", "refund_due", "refunded"])).orderBy(asc(payments.createdAt));
+    return this.db.select().from(payments).where(inArray(payments.status, ["settled", "refund_due", "refunded", "paid_otherwise"])).orderBy(asc(payments.createdAt));
   }
 
-  /** The operator gives up on a response. The API then decides for a refund, unless it was signed meanwhile. */
+  /** Operators gave up the response, as the witness says. The API then decides for a refund. */
   async giveUp(id: string, failureReason: string): Promise<PaymentRow | null> {
     const { payments } = this.t;
     const [row] = await this.db.update(payments).set({ retainUntil: 0, heldSince: null, failureReason, updatedAt: Date.now() })
@@ -500,9 +514,10 @@ export class Store {
     return (await this.db.select().from(refunds).where(eq(refunds.paymentId, paymentId)))[0] ?? null;
   }
 
-  async openRefunds(): Promise<RefundRow[]> {
+  /** Every refund that can be on the chain, those included that are marked as paid: a mark proves nothing. */
+  async submittedRefunds(): Promise<RefundRow[]> {
     const { refunds } = this.t;
-    return this.db.select().from(refunds).where(inArray(refunds.status, ["signed", "sent"])).orderBy(asc(refunds.createdAt));
+    return this.db.select().from(refunds).where(inArray(refunds.status, ["signed", "sent", "refunded"])).orderBy(asc(refunds.createdAt));
   }
 
   /** Null if the payment has a refund already. */
@@ -519,13 +534,22 @@ export class Store {
     return row ?? null;
   }
 
+  /** Refunds of which the operators' record and the payment's disagree. The chain decides which is right. */
+  async unsettledRefunds(limit: number): Promise<{ payment: PaymentRow; refund: RefundRow | null }[]> {
+    const { payments, refunds } = this.t;
+    return this.db.select({ payment: payments, refund: refunds }).from(payments).leftJoin(refunds, eq(refunds.paymentId, payments.id))
+      .where(or(and(eq(refunds.status, "refunded"), eq(payments.status, "refund_due")), and(or(isNull(refunds.status), ne(refunds.status, "refunded")), eq(payments.status, "refunded"))))
+      .orderBy(asc(payments.updatedAt)).limit(limit);
+  }
+
   /** A finalized block shows the refund. */
-  async finishRefund(seen: RefundRow, at: { refundTransactionHash: string; refundLogIndex: number }): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      const { refunds } = this.t;
-      await tx.update(refunds).set({ status: "refunded", updatedAt: Date.now() }).where(and(eq(refunds.paymentId, seen.paymentId), ne(refunds.status, "refunded")));
-      await this.#move(tx, seen.paymentId, ["refund_due"], { ...at, status: "refunded" });
-    });
+  async recordRefunded(id: string, at: { refundTransactionHash: string; refundLogIndex: number }): Promise<void> {
+    await this.#move(this.db, id, ["refund_due"], { ...at, status: "refunded" });
+  }
+
+  /** The chain does not show the refund that this payment's record claims. */
+  async recordNotRefunded(id: string): Promise<void> {
+    await this.#move(this.db, id, ["refunded"], { status: "refund_due", refundTransactionHash: null, refundLogIndex: null });
   }
 
   /** Which of these transfers to CANON belong to a payment on record. */
@@ -682,10 +706,10 @@ export class Store {
       .where(and(eq(w.generation, await this.#generation()), gt(w.seq, after))).orderBy(asc(w.seq)).limit(limit);
   }
 
-  /** Every payment and decision that was ever copied, oldest first, whatever happened to the witness since. */
+  /** Every payment, decision and correction that was ever copied, whatever happened to the witness since. In no order. */
   async witnessedPayments(): Promise<Pick<WitnessEntry, "kind" | "key" | "data">[]> {
     const { witnessLog: w } = this.t;
-    return this.db.selectDistinct({ kind: w.kind, key: w.key, data: w.data }).from(w).where(inArray(w.kind, ["register", "late", "decide"])).orderBy(desc(w.kind), asc(w.key));
+    return this.db.selectDistinct({ kind: w.kind, key: w.key, data: w.data }).from(w).where(inArray(w.kind, ["register", "late", "decide", "correct"]));
   }
 
   /** What was ever copied about one payment. */

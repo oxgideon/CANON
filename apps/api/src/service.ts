@@ -17,6 +17,7 @@ import type { CallRow, NewCall, PaymentRow, Receipt, Store } from "./db/store.js
 import { type ErrorBody, publicError } from "./errors.js";
 import { type PaymentView, view, withPayment } from "./payment-state.js";
 import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, isPayer, registration } from "./payments.js";
+import { type Fate, refundFate, refundNonce } from "./refunds.js";
 import { PriorityScheduler } from "./scheduler.js";
 import { type Decider, PrimaryDecider, type Standing, Witness } from "./witness.js";
 
@@ -315,7 +316,7 @@ export class CanonService {
 
   /** Brings our own records in line with the decision. */
   async #follow(row: PaymentRow, standing: Standing | null, { transport, started }: { transport: CallContext["transport"]; started: number }): Promise<PaymentRow> {
-    if (!standing || standing.held) throw heldError(row);
+    if (!standing?.decision) throw heldError(row);
     if (standing.decision === "refund") return this.store.markRefundDue(row.id);
     if (standing.decision === "void") return (await this.store.voidPayment(row.id, "it was not made before it expired or was cancelled", row.status)) ?? { ...row, status: "void", failureReason: "it expired or was cancelled" };
     const candidate = standing.contentHash ? await this.store.findCandidate(standing.contentHash) : null;
@@ -331,6 +332,7 @@ export class CanonService {
     if (row.status === "void") throw await gate.voided(row, request);
     const where = `Payment ${row.id}, authorization nonce ${row.authorizationNonce}, transaction ${row.transactionHash}`;
     if (row.status === "refund_due") throw new CanonError("REFUND_DUE", `No response was signed for this payment, and a refund is due. The operator sends refunds by hand. ${where}`);
+    if (row.paidUnits !== null) throw new CanonError("PAYMENT_HELD", `This payment sent ${row.paidUnits} units instead of the ${row.amountUnits} that were agreed, so nothing is delivered for it. Ask the operator. ${where}`);
     if (row.status === "reversed") throw new CanonError("RESPONSE_EXPIRED", `This response was signed, but a chain reorganization undid its payment. ${where}`);
     if (row.status === "refunded") throw new CanonError("REFUND_DUE", `This payment was refunded in ${row.refundTransactionHash}. ${where}`);
     if (row.status !== "signed") throw new Error(`cannot deliver a payment that is ${row.status}`);
@@ -357,7 +359,24 @@ export class CanonService {
       }
     }
     await this.payments.reconcile();
+    await this.#followRefunds().catch((err) => this.log.warn({ err }, "refunds could not be checked"));
     for (const receipt of await this.store.misnamedReceipts(100)) await this.#correct(receipt).catch((err) => this.log.warn({ err, payment: receipt.payment.id }, "a receipt could not be corrected"));
+  }
+
+  /** Operators record what became of a refund in a table of their own. What payers are told follows only from the chain. */
+  async #followRefunds(): Promise<void> {
+    const rows = await this.store.unsettledRefunds(100);
+    if (!rows.length) return;
+    const { id: deployment } = await this.payments.decider.identity();
+    for (const { payment, refund } of rows) {
+      const genuine = refund?.nonce === refundNonce(deployment, payment.authorizationKey);
+      const fate: Fate = genuine ? await refundFate(this.chain, payment, refund) : { is: "other", why: "there is no record of a refund with this payment's nonce" };
+      if (fate.is === "paid" && payment.status === "refund_due") await this.store.recordRefunded(payment.id, { refundTransactionHash: fate.transactionHash, refundLogIndex: fate.logIndex });
+      if (fate.is !== "paid") {
+        this.log.error({ payment: payment.id, fate }, "a refund is marked as paid, and the chain does not show it");
+        if (payment.status === "refunded") await this.store.recordNotRefunded(payment.id);
+      }
+    }
   }
 
   /**

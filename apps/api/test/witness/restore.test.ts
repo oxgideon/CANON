@@ -2,7 +2,6 @@
 import { randomNonce } from "@canon/core";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Api } from "../harness.js";
-import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS } from "./cluster.js";
 import { type World, createWorld, until } from "./world.js";
 
@@ -21,13 +20,6 @@ describe.skipIf(!HAS_CLUSTERS)("M11: a restore must not let one payment buy two 
     const answer = await world.ask(api, p);
     expect(answer.status).toBe(200);
     return { p, text: answer.text };
-  };
-  const quarantine = async () => {
-    const { code, output } = await spawnCli("witness", ["quarantine"], { WITNESS_OPERATOR_URL: world.witness.url("alice"), DATABASE_URL: world.primary.url() });
-    expect(output).toMatch(/records put back/);
-    expect(code).toBe(0);
-    // Stands in for the 16 minutes that this really takes.
-    await world.sql("UPDATE canon_witness.state SET min_valid_before = 0");
   };
 
   it.each([
@@ -89,7 +81,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: a restore must not let one payment buy two 
     await world.stop(api);
   }, 60_000);
 
-  it("the witness goes back while everything runs: paid calls stop, free ones go on, and quarantine repairs it", async () => {
+  it("the witness goes back while everything runs: paid calls stop, free ones go on, and an import repairs it", async () => {
     const api = await world.start();
     const [a, unused] = [await served(api), await world.pay(api)];
     await world.witness.dump("w1.dump");
@@ -102,7 +94,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: a restore must not let one payment buy two 
     await world.stop(api);
     const refused = await world.start(/halted: it has lost decisions/);
     await world.stop(refused);
-    await quarantine();
+    expect(await world.putBack()).toMatch(/records put back/);
     const repaired = await world.start();
     for (const { p, text } of [a, b]) expect(await world.ask(repaired, p)).toMatchObject({ status: 200, text });
     // It names an epoch from before the loss, so nobody can say whether it was used.

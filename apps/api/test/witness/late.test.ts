@@ -12,7 +12,7 @@ import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { readFileSync } from "node:fs";
 import pg from "pg";
-import { examine, migrate } from "../../src/witness-schema.js";
+import { WITNESS_VERSION, examine, migrate } from "../../src/witness-schema.js";
 import { approve, confirm, everything, installV1, now, populate, rawApi, request, sqlOn } from "./v1.js";
 import { type World, createWorld, sleep, until } from "./world.js";
 
@@ -115,11 +115,16 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     for (let i = 0; i < 2; i++) await api.service.maintain();
     expect(await row(api, p)).toMatchObject({ status: "settled" });
     expect(await record(p)).toMatchObject({ held: "unregistered" });
-    // Giving it up decides nothing while it is held.
+    // Giving it up decides nothing while it is held, and the API cannot give it up alone.
+    await expect(world.confirm("close", p.key)).rejects.toThrow(/is held/);
     await api.store.giveUp((await row(api, p)).id, "test");
     await api.service.maintain();
     expect([(await row(api, p)).status, (await record(p))!.decision]).toEqual(["settled", null]);
     await release(p);
+    await api.store.giveUp((await row(api, p)).id, "test");
+    for (let i = 0; i < 2; i++) await api.service.maintain();
+    expect([(await row(api, p)).status, (await record(p))!.decision]).toEqual(["settled", null]);
+    await world.confirm("close", p.key);
     for (let i = 0; i < 2; i++) await api.service.maintain();
     expect([(await row(api, p)).status, (await record(p))!.decision]).toEqual(["refund_due", "refund"]);
     expect((await world.ask(api, p)).body.error.code).toBe("REFUND_DUE");
@@ -362,7 +367,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     expect(world.status(api)).toBe("active");
   }, 60_000);
 
-  it("the time to collect stands still while a payment is held, but not if an operator gave it up", async () => {
+  it("the time to collect stands still while a payment is held, but not if two operators gave it up", async () => {
     let api = await world.start();
     const make = async () => {
       const p = await world.pay(api);
@@ -384,6 +389,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     await api.service.maintain();
     expect([(await row(api, kept)).status, (await row(api, closed)).status]).toEqual(["settled", "settled"]);
     await world.confirm();
+    await world.confirm("close", closed.key);
     for (let i = 0; i < 2; i++) await api.service.maintain();
     const after = await row(api, kept);
     expect([after.status, after.heldSince, (await row(api, closed)).status]).toEqual(["settled", null, "refund_due"]);
@@ -411,13 +417,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     expect((await ask(api, p)).status).toBe(200);
   }, 60_000);
 
-  const quarantine = async () => {
-    const { code, output } = await spawnCli("witness", ["quarantine"], { WITNESS_OPERATOR_URL: world.witness.url("alice"), DATABASE_URL: world.primary.url() });
-    expect(code, output).toBe(0);
-    await world.sql("UPDATE canon_witness.state SET min_valid_before = 0"); // Stands in for the wait.
-  };
-
-  it("the witness goes back to before the record: quarantine puts it back, with its evidence and its hold", async () => {
+  it("the witness goes back to before the record: an import puts it back, with its evidence and its hold", async () => {
     const { p, api } = await taken();
     await final();
     await world.witness.dump("late1.dump");
@@ -427,7 +427,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     await world.stop(api);
     await world.witness.restoreDump("late1.dump");
     await world.stop(await world.start(/halted: it has lost decisions/));
-    await quarantine();
+    await world.putBack();
     expect(await record(p)).toEqual(before);
     const next = await world.start();
     expect((await ask(next, p)).body.error.code).toBe("PAYMENT_HELD");
@@ -496,13 +496,13 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     expect((await spawnCli("refunds", ["list"], own)).output).toMatch(/"held": "unregistered"/);
     expect((await spawnCli("refunds", ["list"], env)).output).toMatch(/WITNESS_OPERATOR_URL/);
     const closed = await spawnCli("refunds", ["close", id], own);
-    expect(closed).toMatchObject({ code: 0, output: expect.stringMatching(/held.*unregistered.*witness release/s) });
+    expect(closed).toMatchObject({ code: 1, output: expect.stringMatching(/holds payment.*unregistered.*witness release/s) });
     expect(closed.output).not.toMatch(/within a minute/);
     await sleep(1);
   }, 60_000);
 });
 
-describe.skipIf(!HAS_CLUSTERS)("M-2b: version 3 of the witness", () => {
+describe.skipIf(!HAS_CLUSTERS)("M-2b: late records in the witness", () => {
   let server: Server;
   const sql = (...args: Parameters<ReturnType<typeof sqlOn>>) => sqlOn(server, "postgres")(...args);
   const as = async <T>(work: (client: pg.Client) => Promise<T>) => {
@@ -537,33 +537,41 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: version 3 of the witness", () => {
     expect(await as((client) => examine(client))).toMatchObject({ version: 2, problems: [], schema: "as released" });
   };
 
+  /** Version 3 as step 5 released it. */
+  const version3 = async () => {
+    await version2();
+    await sql(file("upgrades/0003_late_registration.sql"));
+    await sql("UPDATE canon_witness.state SET holder = NULL, epoch = NULL, lease_until = '-infinity'");
+    const { digest } = await as((client) => examine(client));
+    await sql("SELECT canon_witness._append('upgrade', '', $1, 'postgres')", [`2 3 ${digest}`]);
+    await confirm(sql as never);
+  };
+
   it("an upgrade from version 2 keeps every record, and can be undone until something is written", async () => {
     await version2();
     const before = await everything(sql as never);
     const { digest } = await as((client) => examine(client));
-    expect(await as((client) => migrate(client, "upgrade", {}))).toMatchObject({ from: 2, to: 3, digest });
+    expect(await as((client) => migrate(client, "upgrade", {}))).toMatchObject({ from: 2, to: WITNESS_VERSION, digest });
     const last = before.history.at(-1)!.seq;
     expect(await everything(sql as never, last)).toEqual(before);
-    expect(await as((client) => migrate(client, "downgrade", {}))).toMatchObject({ from: 3, to: 2 });
+    expect(await as((client) => migrate(client, "downgrade", {}))).toMatchObject({ from: WITNESS_VERSION, to: 2 });
     expect(await everything(sql as never, last)).toEqual(before);
     expect(await as((client) => examine(client, { until: Number(last) }))).toMatchObject({ version: 2, digest, problems: [], schema: "as released" });
     await as((client) => migrate(client, "upgrade", {}));
     await confirm(sql as never);
     await expect(rawApi(sql as never).open(2)).rejects.toMatchObject({ code: "CW011" });
     const api = rawApi(sql as never);
-    await api.open(3);
+    await api.open(WITNESS_VERSION);
     await late(api, "late");
     await api.leave();
     await expect(as((client) => migrate(client, "downgrade", {}))).rejects.toThrow(/only go forward/);
     // Not even by hand.
     await expect(sql(file("downgrades/0003_late_registration.sql"))).rejects.toThrow(/cannot keep their evidence/);
-    expect(await as((client) => examine(client))).toMatchObject({ version: 3, problems: [] });
+    expect(await as((client) => examine(client))).toMatchObject({ version: WITNESS_VERSION, problems: [] });
   }, 60_000);
 
   it("late records add up with the history through every hold, release and recovery, and a change to one is found", async () => {
-    await version2();
-    await as((client) => migrate(client, "upgrade", {}));
-    await confirm(sql as never);
+    await version3();
     const api = rawApi(sql as never);
     await api.open(3);
     for (const [i, key] of ["held", "answered", "refunded", "let go"].entries()) await late(api, key, i);
@@ -599,5 +607,9 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: version 3 of the witness", () => {
       await sql(`UPDATE canon_witness.payments SET ${back} WHERE key = 'held'`);
     }
     expect((await as((client) => examine(client))).digest).toBe(clean.digest);
+    // And the next version takes all of it as it is.
+    await sql("UPDATE canon_witness.state SET lease_until = '-infinity'");
+    expect(await as((client) => migrate(client, "upgrade", {}))).toMatchObject({ from: 3, to: WITNESS_VERSION, digest: clean.digest });
+    expect(await as((client) => examine(client))).toMatchObject({ version: WITNESS_VERSION, schema: "as released", problems: [] });
   }, 60_000);
 });

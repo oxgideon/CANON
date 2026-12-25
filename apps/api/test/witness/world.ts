@@ -4,6 +4,7 @@ import { PRICE, type Payment, authorize, send, vaultBalance } from "../attacks/c
 import { USDG } from "../harness.js";
 import { GENESIS, type Witness } from "../../src/witness.js";
 import { Server, installWitness } from "./cluster.js";
+import { spawnCli } from "./cli.js";
 import { startProxy } from "./proxy.js";
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -13,6 +14,20 @@ export async function until<T>(read: () => Promise<T> | T, good: (value: T) => b
     if (good(value)) return value;
     if (Date.now() > end) throw new Error(`waited too long, and it is still ${JSON.stringify(value)}`);
   }
+}
+
+/** Through the real commands, as two people. */
+export async function putBack(witness: (login: string) => string, primary: string, resume = true): Promise<string> {
+  const run = async (who: string, ...args: string[]) => {
+    const { code, output } = await spawnCli("witness", args, { WITNESS_OPERATOR_URL: witness(who), DATABASE_URL: primary });
+    if (code) throw new Error(output);
+    return output;
+  };
+  const agree = async (action: string) => run("bob", "approve", /approve (\d+)/.exec(await run("alice", action))![1] as string);
+  await run("alice", "freeze");
+  const done = await agree("import");
+  if (resume) await agree("resume");
+  return done;
 }
 
 export async function createWorld({ standby = false } = {}) {
@@ -83,6 +98,13 @@ export async function createWorld({ standby = false } = {}) {
       const [at] = await world.sql<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()", [], "alice");
       const [asked] = await world.sql<{ id: string }>("SELECT canon_witness.request($1, $2, $3, $4) AS id", [action, target, at!.seq, at!.seq === "0" ? GENESIS : at!.head], "alice");
       await world.sql("SELECT canon_witness.approve($1)", [asked!.id], "bob");
+    },
+    /** What operators do after records were lost: stop, put back what the primary database knows, look, and go on. */
+    async putBack({ resume = true } = {}): Promise<string> {
+      const done = await putBack(world.witness.url, primary.url(), resume);
+      // Stands in for the 16 minutes that this really takes.
+      await world.sql("UPDATE canon_witness.state SET min_valid_before = 0");
+      return done;
     },
     async close(): Promise<void> {
       await Promise.all([...apis].map((api) => api.close().catch(() => {})));

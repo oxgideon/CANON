@@ -1,9 +1,13 @@
 // Refunds, through the real commands, with a mock multisig and USDG stand-in on a local chain. No real multisig has been tested.
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { TRANSFER_WITH_AUTHORIZATION, randomNonce } from "@canon/core";
+import { eq } from "drizzle-orm";
 import { type Hex, concat, createWalletClient, encodeFunctionData, http, pad } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { usdgAbi } from "../../src/contracts.js";
-import { REVIEWED_USDG_CODE, Refunds, usdgCode } from "../../src/refunds.js";
+import { REVIEWED_USDG_CODE, Refunds, refundNonce, usdgCode } from "../../src/refunds.js";
 import { type Api, USDG, accounts, key } from "../harness.js";
 import { type Payment } from "../attacks/client.js";
 import { spawnCli } from "./cli.js";
@@ -28,7 +32,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
   afterAll(() => world?.close());
 
   const envFor = (who: string): Record<string, string> => ({
-    NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL as string, DATABASE_URL: world.primary.url(), WITNESS_OPERATOR_URL: world.witness.url(who), REFUND_WALLET_ADDRESS: wallet, TEST_USDG_CODE: code,
+    NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL as string, DATABASE_URL: world.primary.url(), WITNESS_OPERATOR_URL: world.witness.url(who), REFUND_WALLET_ADDRESS: wallet, TEST_USDG_CODE: code, X402_PAY_TO: world.chain.vault,
   });
   const run = async (who: string, command: string, args: string[], env: Record<string, string> = {}) => spawnCli(command, args, { ...envFor(who), ...env });
   const ok = async (...args: Parameters<typeof run>) => {
@@ -46,8 +50,9 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     await world.chain.test.mine({ blocks: 3 });
     await api.service.maintain();
     const { id } = await row(p);
-    await ok("alice", "refunds", ["close", id]);
-    await api.service.maintain();
+    const number = /approve (\d+)/.exec(await ok("alice", "refunds", ["close", id]))![1] as string;
+    await ok("bob", "witness", ["approve", number]);
+    for (let i = 0; i < 2; i++) await api.service.maintain();
     expect((await row(p)).status).toBe("refund_due");
     return { p, id };
   };
@@ -93,6 +98,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     expect(repeated.status).toBe("success"); // USDG says so, although it did nothing.
     await world.chain.test.mine({ blocks: 3 });
     expect(parse(await ok("alice", "refunds", ["check", id]))).toMatchObject({ status: "refunded" });
+    await api.service.maintain();
     expect((await row(p)).refundTransactionHash).toBe(paid.transactionHash);
     expect((await held(accounts.payer.address)) - before).toBe(PRICE + PRICE); // The stranger's gift, and one refund.
     expect((await world.ask(api, p)).body.error.message).toContain(paid.transactionHash);
@@ -108,6 +114,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     await world.chain.test.mine({ blocks: 3 });
     await world.primary.restoreDump("refund.dump");
     expect(await run("alice", "refunds", ["prepare", id])).toMatchObject({ code: 1, output: expect.stringMatching(/is refunded/) });
+    await api.service.maintain();
     expect(await row(p)).toMatchObject({ status: "refunded", refundTransactionHash: transactionHash });
     // From another wallet, the nonce would not have protected anyone. That is refused for another payment too.
     const other = await due();
@@ -173,5 +180,165 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     const weak = async (count: number, threshold: bigint) => attempt({ REFUND_WALLET_ADDRESS: await world.chain.deploy("Fixtures", "MockMultisig", [owners.slice(0, count).map((o) => o.address), threshold]) });
     expect(await weak(3, 1n)).toMatch(/at least 3 owners/);
     expect(await weak(2, 2n)).toMatch(/at least 3 owners/);
+  }, 60_000);
+});
+
+describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
+  let world: World;
+  let api: Api;
+  let wallet: Hex;
+  let code: Hex;
+  const secrets = { payer: `0x${"51".repeat(32)}`, vault: accounts.stranger.address } as const;
+  beforeAll(async () => {
+    world = await createWorld();
+    wallet = await world.chain.deploy("Fixtures", "MockMultisig", [[accounts.deployer, accounts.oracle, accounts.stranger].map((o) => o.address), 2n]);
+    await world.chain.send("MockUSDG", "MockUSDG", USDG, "mint", [wallet, 1_000_000n]);
+    api = await world.start();
+    code = await usdgCode(api.service.chain.client, USDG);
+    // Logins for people, exactly as DEPLOYMENT.md says.
+    const guide = readFileSync(new URL("../../../../docs/DEPLOYMENT.md", import.meta.url), "utf8");
+    const [, statements] = /-- operator logins\n([^]*?)```/.exec(guide) as unknown as [string, string];
+    await world.primary.sql(statements);
+    await world.primary.sql("CREATE ROLE alice LOGIN IN ROLE canon_operator; CREATE ROLE bob LOGIN IN ROLE canon_operator");
+  }, 90_000);
+  afterEach(() => void vi.restoreAllMocks());
+  afterAll(() => world?.close());
+
+  const run = (who: string, command: string, args: string[], env: Record<string, string> = {}) => spawnCli(command, args, {
+    NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL as string, DATABASE_URL: world.primary.url(who), WITNESS_OPERATOR_URL: world.witness.url(who), REFUND_WALLET_ADDRESS: wallet, TEST_USDG_CODE: code, X402_PAY_TO: world.chain.vault, ...env,
+  });
+  const ok = async (...args: Parameters<typeof run>) => {
+    const { code: exit, output } = await run(...args);
+    if (exit) throw new Error(output);
+    return output;
+  };
+  const numberIn = (output: string) => /approve (\d+)/.exec(output)![1] as string;
+  const row = async (id: string) => (await api.store.findPayment({ id }))!;
+  /** A genuine payment that was charged and not answered. */
+  const unanswered = async () => {
+    const p = await world.pay(api);
+    vi.spyOn(api.store, "saveCandidate").mockRejectedValueOnce(new Error("signer lost"));
+    expect((await world.ask(api, p)).status).toBe(502);
+    await world.chain.test.mine({ blocks: 3 });
+    await api.service.maintain();
+    return (await api.store.findPayment({ authorizationKey: p.key }))!;
+  };
+  const due = async () => {
+    const { id } = await unanswered();
+    await ok("bob", "witness", ["approve", numberIn(await ok("alice", "refunds", ["close", id]))]);
+    for (let i = 0; i < 2; i++) await api.service.maintain();
+    expect((await row(id)).status).toBe("refund_due");
+    return row(id);
+  };
+
+  it("an operator's login to the primary database reads everything, and changes nothing but refunds", async () => {
+    for (const table of ["payments", "witness_log", "candidates", "calls", "nonces", "gas_transactions", "deployment"])
+      for (const attempt of [`DELETE FROM ${table}`, `INSERT INTO ${table} SELECT * FROM ${table}`, `TRUNCATE ${table}`])
+        await expect(world.primary.sql(attempt, [], "alice"), attempt).rejects.toThrow(/permission denied/);
+    await expect(world.primary.sql("UPDATE payments SET status = 'refunded'", [], "alice")).rejects.toThrow(/permission denied/);
+    await expect(world.primary.sql("CREATE TABLE x (a int)", [], "alice")).rejects.toThrow(/permission denied/);
+    expect(await ok("alice", "refunds", ["list"])).toMatch(/signed/);
+  }, 30_000);
+
+  /** Signs a transfer that the payment on record did not agree to, or none. */
+  const transfer = async (nonce: Hex, to: Hex, value: bigint, validBefore: number) => {
+    const message = { from: accounts.payer.address, to, value, validAfter: 0n, validBefore: BigInt(validBefore), nonce };
+    const signature = await accounts.payer.signTypedData({ domain: { name: "Global Dollar", version: "1", chainId: 4663, verifyingContract: USDG }, types: TRANSFER_WITH_AUTHORIZATION, primaryType: "TransferWithAuthorization", message });
+    await world.chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [message.from, to, value, 0n, message.validBefore, nonce, signature]);
+  };
+  it.each<[string, { payTo?: Hex; asset?: Hex; moved?: [Hex | "vault", bigint] }, RegExp]>([
+    ["went to somebody else's address", { payTo: secrets.vault, moved: [secrets.vault, PRICE] }, /not a vault of CANON/],
+    ["was never made", {}, /No finalized block has this payment/],
+    ["was made to somebody else, although the record names the vault", { moved: [secrets.vault, PRICE] }, /shows something else.*2000 units to/],
+    ["was smaller than the record says", { moved: ["vault", 1n] }, /shows something else.*1 units to/],
+    ["was larger than the record says", { moved: ["vault", PRICE + 1n] }, /shows something else.*2001 units to/],
+    ["was made in another token", { asset: accounts.oracle.address }, /not made in/],
+  ])("an API that was taken over gets nobody to refund a payment that %s", async (_, { payTo = world.chain.vault, asset = USDG, moved }, why) => {
+    const nonce = randomNonce() as Hex;
+    const validBefore = Math.floor(Date.now() / 1000) + 600;
+    if (moved) await transfer(nonce, moved[0] === "vault" ? world.chain.vault : moved[0], moved[1], validBefore);
+    await world.chain.test.mine({ blocks: 3 });
+    // It writes what it likes into both databases, through its own logins.
+    const authorizationKey = `eip155:4663:${asset}:${accounts.payer.address}:${nonce}`.toLowerCase();
+    const known = { key: authorizationKey, validBefore, payer: accounts.payer.address, asset, payTo, amountUnits: String(PRICE) };
+    expect(await api.service.payments.decider.register(known, true)).toMatchObject({ held: null });
+    await world.witness.sql("UPDATE canon_witness.history SET at = now() - interval '31 days' WHERE key = $1", [authorizationKey]); // And it waits.
+    expect(await api.service.payments.decider.decide(known, "refund", null)).toMatchObject({ decision: "refund" });
+    const model = await unanswered();
+    const id = randomUUID();
+    await world.primary.sql("INSERT INTO payments SELECT (jsonb_populate_record(p, $1)).* FROM payments p WHERE id = $2", [
+      JSON.stringify({ id, authorization_key: authorizationKey, authorization_nonce: nonce, asset, pay_to: payTo, status: "refund_due", valid_before: validBefore, transaction_hash: `0x${randomUUID().replaceAll("-", "").repeat(2)}` }), model.id,
+    ]);
+    const refused = async (who: string, command: string, args: string[]) => expect(await run(who, command, args), `${command} ${args}`).toMatchObject({ code: 1, output: expect.stringMatching(why) });
+    await refused("alice", "refunds", ["request", id]);
+    // One operator goes round the command. The next one's command looks as well.
+    const [at] = await world.sql<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()", [], "alice");
+    const [asked] = await world.sql<{ id: string }>("SELECT canon_witness.request('refund', $1, $2, $3, $4) AS id", [authorizationKey, at!.seq, at!.head, wallet], "alice");
+    await refused("bob", "witness", ["approve", asked!.id]);
+    // Both go round it, and still the tool gives the owners nothing to sign, nor anyone something to submit.
+    await world.sql("SELECT canon_witness.approve($1)", [asked!.id], "bob");
+    await refused("alice", "refunds", ["prepare", id]);
+    const [state] = await world.sql<{ deployment: string }>("SELECT deployment FROM canon_witness.status()", [], "alice");
+    await api.store.startRefund({ paymentId: id, wallet, nonce: refundNonce(state!.deployment, authorizationKey), requestedBy: "alice", approvedBy: "bob", validBefore });
+    await refused("alice", "refunds", ["sign", id, "0x11"]);
+  }, 60_000);
+
+  it("refuses a payment whose payer or amount was changed in the primary database, or that asks for another wallet", async () => {
+    const genuine = await due();
+    for (const [change, back] of [[{ payer: accounts.stranger.address }, { payer: genuine.payer }], [{ amountUnits: "9999" }, { amountUnits: genuine.amountUnits }]] as const) {
+      const { payments } = api.store.t;
+      await api.store.db.update(payments).set(change).where(eq(payments.id, genuine.id));
+      expect(await run("alice", "refunds", ["request", genuine.id])).toMatchObject({ code: 1, output: expect.stringMatching(/Someone has changed it/) });
+      await api.store.db.update(payments).set(back).where(eq(payments.id, genuine.id));
+    }
+    const asked = numberIn(await ok("alice", "refunds", ["request", genuine.id]));
+    expect(await run("bob", "witness", ["approve", asked], { REFUND_WALLET_ADDRESS: accounts.stranger.address })).toMatchObject({ code: 1, output: expect.stringMatching(/asks to pay from/) });
+    // The vault moved since. Without the old one in their settings, operators do not know it as CANON's.
+    const moved = { X402_PAY_TO: accounts.oracle.address };
+    expect(await run("bob", "witness", ["approve", asked], moved)).toMatchObject({ code: 1, output: expect.stringMatching(/not a vault of CANON/) });
+    expect(await run("bob", "witness", ["approve", asked], { ...moved, X402_PREVIOUS_PAY_TO: `${accounts.stranger.address},${world.chain.vault}` })).toMatchObject({ code: 0 });
+  }, 60_000);
+
+  it("a refund that was only marked as made is reported, put back, and does not stop the real one", async () => {
+    const { id } = await due();
+    await ok("bob", "witness", ["approve", numberIn(await ok("alice", "refunds", ["request", id]))]);
+    const typed = JSON.parse(await ok("alice", "refunds", ["prepare", id]));
+    await world.primary.sql("UPDATE refunds SET status = 'refunded', reported_hash = '0xinvented' WHERE payment_id = $1", [id], "alice");
+    const errors: string[] = [];
+    vi.spyOn(api.service.log, "error").mockImplementation((...args: any[]) => void errors.push(String(args.at(-1))));
+    await api.service.maintain();
+    expect(errors.join("\n")).toMatch(/marked as paid, and the chain does not show it/);
+    expect((await row(id)).status).toBe("refund_due"); // Payers were never told that it was.
+    // Whoever writes to the primary database can change that too. The chain still decides.
+    await world.primary.sql("UPDATE payments SET status = 'refunded', refund_transaction_hash = '0xinvented' WHERE id = $1", [id]);
+    // Now both say so. The weekly check of all refunds asks the chain about these too.
+    expect(await ok("alice", "refunds", ["check"])).toMatch(/"status": "approved",\s+"note": "this was marked as refunded, and no finalized block shows it"/);
+    await api.service.maintain();
+    expect(await row(id)).toMatchObject({ status: "refund_due", refundTransactionHash: null });
+    // And one with no refund on record at all.
+    const other = await due();
+    await world.primary.sql("UPDATE payments SET status = 'refunded', refund_transaction_hash = '0xinvented-too' WHERE id = $1", [other.id]);
+    await api.service.maintain();
+    expect(await row(other.id)).toMatchObject({ status: "refund_due", refundTransactionHash: null });
+    const message = { ...typed.message, value: BigInt(typed.message.value), validAfter: 0n, validBefore: BigInt(typed.message.validBefore) };
+    const signatures = await Promise.all([accounts.deployer, accounts.oracle].sort((a, b) => (a.address.toLowerCase() < b.address.toLowerCase() ? -1 : 1)).map((o) => o.signTypedData({ ...typed, message })));
+    const call = JSON.parse(await ok("alice", "refunds", ["sign", id, concat(signatures)]));
+    const hash = await createWalletClient({ account: accounts.stranger, transport: http(world.chain.rpcUrl) }).sendTransaction({ to: call.to, data: call.data, chain: null });
+    await world.chain.test.mine({ blocks: 3 });
+    expect(JSON.parse(await ok("alice", "refunds", ["check", id]))).toMatchObject({ status: "refunded" });
+    await api.service.maintain();
+    expect(await row(id)).toMatchObject({ status: "refunded", refundTransactionHash: hash });
+  }, 100_000);
+
+  it("another amount that reached the vault stays undecided at the witness, and is on the operators' list", async () => {
+    const p = await world.pay(api);
+    vi.spyOn(api.service.payments, "settle").mockRejectedValueOnce(new Error("the process stopped"));
+    expect((await world.ask(api, p)).status).not.toBe(200);
+    await transfer(p.payload.payload.authorization.nonce, world.chain.vault, 7n, Number(p.payload.payload.authorization.validBefore));
+    await world.chain.test.mine({ blocks: 3 });
+    for (let i = 0; i < 2; i++) await api.service.maintain();
+    expect((await world.ask(api, p)).body).toMatchObject({ error: { code: "PAYMENT_HELD" }, payment: { status: "charged_final" } });
+    expect(await ok("alice", "refunds", ["list"])).toMatch(/"status": "paid_otherwise",\s+"arrivedUnits": "7"/);
+    expect(await world.sql("SELECT decision FROM canon_witness.payments WHERE key = $1", [p.key])).toEqual([{ decision: null }]);
   }, 60_000);
 });

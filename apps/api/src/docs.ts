@@ -149,6 +149,6 @@ Every error about a request with a payment holds \`payment\`: \`status\`, \`auth
 
 Only a request that proves to come from the payer (the same request, payment and retrieval nonce) gets the details of a payment on record. Others get \`may_be_charged\`. Keep a payment and its retrieval nonce until you have the response or the status is \`never_charged_final\`.
 
-An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched until its \`expiresAt\`. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
+An authorization is tied to the request it was first sent with, even if that failed. A signed response can be fetched again for 30 days. After its \`expiresAt\` it is authentic, but too old to act on. If a paid response could not be signed, it is kept for 30 days for you to collect; after that the operator owes you a refund, which is sent by hand.
 `;
 }

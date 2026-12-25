@@ -34,10 +34,10 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | Suite | Tests |
 | --- | --- |
 | Contracts (Foundry) | 38 |
-| Core | 90 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 224 |
-| The same on SQLite, without 7 that need a Postgres server | 217 |
-| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 118 |
+| Core | 92 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 233 |
+| The same on SQLite, without 7 that need a Postgres server | 226 |
+| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 146 |
 | Model of the witness's rules, which checks the design and not the code | 8 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
@@ -52,6 +52,8 @@ What the payment tests cover:
 - The retrieval nonce: missing, malformed or wrong, over REST and MCP, and its absence from responses, receipts, database and logs
 - The 30-day path, and refunds: two people, wrong signatures, a claimed transaction that is something else, repeated submission, expiry, a lost record, and a changed USDG
 - The witness: kills at each step, network faults, restores and snapshots of either database or both, two instances, a promoted standby, and the same attacks with a protection removed
+- Stopping, importing and resuming: everything that one operator's login can call, forged records, a contradiction in the last of 10,000, approvals for an older history, and each rule taken away in turn
+- Refunds that nobody is owed: made-up payments in both databases, another payee, amount or token, changed records, and a refund that was only marked as made
 - Late registration: wrong payments and evidence, a provider that lies or is behind, reorganizations, lost messages, attempts at the same time, and restores of either database or both
 - Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
 - One payment at two deployments

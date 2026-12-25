@@ -139,15 +139,27 @@ describe("attributing payments inside shared transactions", () => {
     expect(await row(cheat)).toMatchObject({ status: "void", payload: null });
     expect(await vault()).toBe(before + PRICE);
   });
-  it.each([["a smaller amount", () => chain.vault, PRICE - 1n], ["a larger amount", () => chain.vault, PRICE + 1n], ["another recipient", () => stranger.address, PRICE]] as const)(
-    "refuses an authorization that was spent on %s", async (_, to, value) => {
-      const p = await unanswered(await authorize());
-      await batch(await signedTransfer(to(), value, p.nonce), await signedTransfer(chain.vault, PRICE));
-      expect(await send(p)).toMatchObject(undecided);
-      await finalize();
-      expect((await send(p)).status).toBe(402);
-      expect((await row(p)).status).toBe("void");
-    });
+  it("refuses an authorization that was spent on another recipient", async () => {
+    const p = await unanswered(await authorize());
+    await batch(await signedTransfer(stranger.address, PRICE, p.nonce), await signedTransfer(chain.vault, PRICE));
+    expect(await send(p)).toMatchObject(undecided);
+    await finalize();
+    expect((await send(p)).status).toBe(402);
+    expect((await row(p)).status).toBe("void");
+  });
+  it.each([["a smaller amount", PRICE - 1n], ["a larger amount", PRICE + 1n]] as const)("delivers nothing for %s that reached the vault, and never says that nothing was charged", async (_, value) => {
+    const p = await unanswered(await authorize());
+    await batch(await signedTransfer(chain.vault, value, p.nonce), await signedTransfer(chain.vault, PRICE));
+    const early = await send(p);
+    expect(early.status).not.toBe(200);
+    expect((early.body as any).payment.status).not.toBe("never_charged_final");
+    await finalize();
+    await api.service.payments?.reconcile();
+    for (let i = 0; i < 2; i++) expect(await send(p)).toMatchObject({ status: 409, body: { error: { code: "PAYMENT_HELD", message: expect.stringContaining(`${value} units instead of the ${PRICE}`) }, payment: { status: "charged_final" } } });
+    expect(await row(p)).toMatchObject({ status: "paid_otherwise", paidUnits: String(value), envelope: null });
+    // Money came in, so an operator finds it on the list.
+    expect((await api.store.unsignedPayments()).map((r) => r.authorizationNonce)).toContain(p.nonce);
+  });
   it("gives at most one response per authorization and per transfer, over everything above", async () => {
     const rows = await api.store.db.select().from(api.store.t.payments);
     const signed = rows.filter((r) => r.status === "signed");
@@ -321,7 +333,13 @@ describe("recovery after a crash", () => {
     await first.close();
     const second = await startApi({ ...env, DATABASE_URL: file, ORACLE_PRIVATE_KEY: key(6) });
     expect((await send(done, second)).text).toBe(original.text);
-    await verified((await send(waiting, second)).body, stranger.address);
+    // The new process looks at open payments when it starts, and may be busy with this one.
+    let finished = await send(waiting, second);
+    for (let i = 0; i < 50 && finished.body.error?.code === "PAYMENT_IN_PROGRESS"; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      finished = await send(waiting, second);
+    }
+    await verified(finished.body, stranger.address);
     await second.close();
   });
   it("never signs a saved payload that was altered", async () => {
@@ -399,10 +417,18 @@ describe("the retrieval nonce", () => {
 });
 
 describe("retention and refunds", () => {
-  it("answers 410 after a response expires, and does not charge or sign again", async () => {
+  it("gives a payer who lost the answer the same bytes for 30 days, then 410, and does not charge or sign again", async () => {
     const [p, before] = [await authorize(), await vault()];
-    expect((await send(p)).status).toBe(200);
-    vi.useFakeTimers({ now: Date.now() + 301_000, toFake: ["Date"] });
+    const first = await send(p);
+    expect(first.status).toBe(200);
+    for (const later of [301_000, 29 * 86_400_000]) {
+      vi.useFakeTimers({ now: Date.now() + later, toFake: ["Date"] });
+      await api.service.maintain();
+      const again = await send(p);
+      vi.useRealTimers();
+      expect(again).toMatchObject({ status: 200, body: first.body });
+    }
+    vi.useFakeTimers({ now: Date.now() + 30 * 86_400_000 + 1_000, toFake: ["Date"] });
     expect(await send(p)).toMatchObject({ status: 410, body: { error: { code: "RESPONSE_EXPIRED", message: expect.stringMatching(/was charged, in transaction 0x.*cannot be charged again/) } } });
     await api.service.maintain();
     vi.useRealTimers();

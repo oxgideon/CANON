@@ -47,7 +47,7 @@ This proves who signed it, not that the data is right or that a payment happened
 
 ## Pay for a response
 
-Payments need `createCanonPayment` from `@canon/core/pay`. It ties the payment to this API and to a random secret of yours, which goes in `X-Canon-Retrieval-Nonce`. Ordinary x402 clients are refused before their payment is submitted. If the reply is lost, repeat the same request with the same payment and secret: you get the same response and are not charged again. [Payments](docs/ARCHITECTURE.md#payments) explains the rules.
+Payments need `createCanonPayment` from `@canon/core/pay`. It ties the payment to this API and to a random secret of yours, which goes in `X-Canon-Retrieval-Nonce`. You tell it which vault you mean to pay, from your own configuration, and it signs for no other. Ordinary x402 clients are refused before their payment is submitted. If the reply is lost, repeat the same request with the same payment and secret: you get the same response and are not charged again. [Payments](docs/ARCHITECTURE.md#payments) explains the rules.
 
 ## Commands
 

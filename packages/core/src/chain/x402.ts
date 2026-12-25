@@ -52,10 +52,11 @@ export interface CanonPayment {
 }
 
 export interface PaymentLimits {
-  /** What you agreed to: the chain, the token and the most to pay, in the token's units. Taken from your configuration, not from the response. */
+  /** What you agreed to: the chain, the token, the most to pay in the token's units, and the vault to pay. All from your configuration, and none from the response. */
   chainId: number;
   asset: Address;
   maxAmount: bigint;
+  payTo: Address;
   /** The API you mean to pay. If set, terms that name another one are refused. */
   api?: string;
 }
@@ -73,6 +74,9 @@ export async function createCanonPayment(required: PaymentTerms, signer: Payment
   const { name, version, canon } = (terms.extra ?? {}) as { name?: string; version?: string; canon?: PaymentBinding };
   if (!name || !version || canon?.scheme !== PAYMENT_SCHEME || !canon.api || !canon.deployment || !canon.epoch) throw new Error("The terms do not say which CANON deployment they are for");
   if (limits.api !== undefined && canon.api !== limits.api) throw new Error(`The terms are for ${canon.api}, not ${limits.api}`);
+  // Only money that reached CANON's own vault can ever buy a response or be refunded.
+  if (!limits.payTo) throw new Error("Set limits.payTo to the vault that you mean to pay");
+  if (!isAddressEqual(terms.payTo as Address, limits.payTo)) throw new Error(`The terms ask to pay ${terms.payTo}, not ${limits.payTo}`);
   const value = BigInt(terms.amount);
   if (value > limits.maxAmount) throw new Error("The price is over the limit");
   const retrievalNonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));

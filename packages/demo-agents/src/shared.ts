@@ -1,6 +1,6 @@
 import { type CanonPayment as Payment, type CanonicalEnvelope, type EndpointPath, ROBINHOOD_CHAIN_ID, ROBINHOOD_DEFAULTS, ReplayGuard, amountFromDecimal, amountFromUnits, createCanonPayment, useEnvironmentProxy, verifyCanonicalEnvelope } from "@canon/core";
 import type { PaymentRequired } from "@x402/core/types";
-import { type Hex, isAddressEqual } from "viem";
+import { type Hex, isAddress, isAddressEqual } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 const env = (name: string) => process.env[name] || undefined;
@@ -8,6 +8,7 @@ if (env("OUTBOUND_USE_ENV_PROXY") === "true") useEnvironmentProxy();
 export const API_URL = (env("CANON_API_URL") ?? "http://localhost:4000").replace(/\/$/, "");
 const NETWORK = `eip155:${ROBINHOOD_CHAIN_ID}` as const;
 const account = env("AGENT_PRIVATE_KEY") ? privateKeyToAccount(env("AGENT_PRIVATE_KEY") as Hex) : null;
+const vault = env("CANON_VAULT") as Hex | undefined;
 const maxPerCall = BigInt(amountFromDecimal(env("AGENT_MAX_USDG_PER_CALL") ?? "0.05", 6).units);
 const guard = new ReplayGuard();
 export type { Payment };
@@ -26,17 +27,18 @@ export async function trustedSigner(): Promise<string> {
 }
 
 /**
- * Signs a payment only if it is USDG on the expected chain and within the agent's own limit. The result holds a secret:
+ * Signs a payment only if it is USDG on the expected chain, to the vault this agent knows, and within its own limit. The result holds a secret:
  * whoever has it can fetch the response. So a real agent saves it before sending it, and shows it to nobody.
  */
 export async function pay(required: PaymentRequired): Promise<Payment> {
   if (!account) throw new Error("This API requires payment. Set AGENT_PRIVATE_KEY to a wallet that holds USDG.");
+  if (!vault || !isAddress(vault)) throw new Error("Set CANON_VAULT to the vault that CANON is paid at. Take it from CANON's documentation, not from the API's answer");
   const terms = required.accepts.find((t) => t.network === NETWORK && t.scheme === "exact" && isAddressEqual(t.asset as Hex, ROBINHOOD_DEFAULTS.usdg));
   if (!terms) throw new Error("The API did not offer USDG on Robinhood Chain");
   const price = amountFromUnits(BigInt(terms.amount), 6).decimal;
   if (BigInt(terms.amount) > maxPerCall) throw new Error(`Price ${price} USDG is over this agent's limit per call`);
   log("payment", `authorizing ${price} USDG from ${account.address}`);
-  return createCanonPayment(required, account, { chainId: ROBINHOOD_CHAIN_ID, asset: ROBINHOOD_DEFAULTS.usdg, maxAmount: maxPerCall });
+  return createCanonPayment(required, account, { chainId: ROBINHOOD_CHAIN_ID, asset: ROBINHOOD_DEFAULTS.usdg, maxAmount: maxPerCall, payTo: vault });
 }
 
 /**

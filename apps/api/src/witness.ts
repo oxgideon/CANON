@@ -10,7 +10,7 @@ export interface Standing {
   decision: Decision | null;
   /** Hash of the one response, if that was decided. */
   contentHash: string | null;
-  /** Why operators have to look at it first. */
+  /** Why operators have to look at it first. `closed`: they did, and gave up the response, so only a refund is left. */
   held: string | null;
 }
 export interface Registration {
@@ -85,7 +85,7 @@ export const PAYMENT_TIMEOUT_SECONDS = 120;
 export const MAX_SKEW_MS = 30_000;
 const PAGE = 5_000;
 /** The version of the witness's database that this software was made for: see witness-schema.ts. */
-export const WITNESS_VERSION = 3;
+export const WITNESS_VERSION = 4;
 const termsOf = ({ payer, asset, payTo, amountUnits }: Registration) => [payer, asset, payTo, amountUnits].join(",").toLowerCase();
 export const GENESIS = "0".repeat(64);
 
@@ -115,6 +115,40 @@ export async function compareHistories(store: Store, read: ReadEntries, extend: 
     if (extend) await store.copyWitness(theirs.filter(({ seq }) => !known.has(seq)));
     if (theirs.length < PAGE) return { ...at, problem: null };
   }
+}
+
+const RECORDS = ["register", "late", "decide", "correct"];
+/** One that was registered late again, in another epoch, is the same record. */
+const meaning = ({ kind, data }: Pick<WitnessEntry, "kind" | "data">) => (kind === "late" ? data.split(" ").filter((_, i) => i !== 1).join(" ") : data);
+
+/**
+ * What an import puts back: every payment, decision and correction in a copy of the history. The same records always
+ * give the same text, so that two people can compare its hash.
+ */
+export function canonicalRecords(records: Pick<WitnessEntry, "kind" | "key" | "data">[]): { text: string; digest: string } {
+  const lines = new Set(records.filter(({ kind }) => RECORDS.includes(kind)).map(({ kind, key, data }) => `${RECORDS.indexOf(kind)}${kind}\t${key}\t${data}`));
+  const text = [...lines].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map((line) => line.slice(1)).join("\n");
+  return { text, digest: createHash("sha256").update(text).digest("hex") };
+}
+
+/**
+ * After a loss, whether two operators approved an import that put back every record that our copy has. `at` is the last
+ * entry on which the witness and our copy agree, so an import from before the loss does not count.
+ */
+export async function importedSince(store: Store, read: ReadEntries, at: { seq: number }): Promise<boolean> {
+  const theirs = new Map<string, string>();
+  let [seq, head, imported] = [0, GENESIS, false];
+  for (;;) {
+    const entries = await read(seq);
+    for (const entry of entries) {
+      if (entry.seq !== seq + 1 || entry.head !== nextHead(head, entry)) return false;
+      [seq, head] = [entry.seq, entry.head];
+      if (RECORDS.includes(entry.kind)) theirs.set(`${entry.kind} ${entry.key}`, meaning(entry));
+      if (entry.kind === "import" && entry.seq > at.seq) imported = true;
+    }
+    if (entries.length < PAGE) break;
+  }
+  return imported && (await store.witnessedPayments()).every((record) => theirs.get(`${record.kind} ${record.key}`) === meaning(record));
 }
 
 /** What this witness is. One from before versions existed cannot say, and counts as version 1. */
@@ -328,6 +362,7 @@ export class Witness implements Decider {
     if (code === "CW002") this.#wait("another instance decides payments");
     if (code === "CW004") this.#halt("its history changed");
     if (code === "CW007") this.#block("it has no synchronous standby");
+    if (code === "CW014") this.#wait("an operator stopped all payments: see Stopping payments in docs/DEPLOYMENT.md");
     if (code === "CW011") this.#wait("it was upgraded or downgraded, and this software was made for another version");
   }
 
@@ -412,7 +447,20 @@ export class Witness implements Decider {
     if (about.version !== WITNESS_VERSION) return this.#wait(`it has version ${about.version}, and this software needs version ${WITNESS_VERSION}: see Upgrading the witness in docs/DEPLOYMENT.md`);
     // One with another identity gives refunds other nonces, so that one could be paid twice.
     if ((await this.store.witnessDeployment(about.deployment as string)) !== about.deployment) return this.#halt("it is another witness than the one that this database was used with");
-    const { problem, ...at } = await compareHistories(this.store, (after) => this.#entries(after), true);
+    const read = (after: number) => this.#entries(after);
+    let { problem, ...at } = await compareHistories(this.store, read, true);
+    if (problem && (await importedSince(this.store, read, at))) {
+      this.log.warn({ problem }, "operators put lost records back into the witness. All that our copy has is there, so it starts again from the witness's history");
+      await this.store.startWitnessCopy(async (save) => {
+        for (let after = 0; ; ) {
+          const entries = await read(after);
+          await save(entries);
+          if (entries.length < PAGE) return;
+          after = (entries.at(-1) as WitnessEntry).seq;
+        }
+      });
+      ({ problem, ...at } = await compareHistories(this.store, read, true));
+    }
     if (problem) return this.#halt(problem);
     const epoch = randomUUID();
     const [row] = (await this.#query("SELECT * FROM canon_witness.open($1, $2, $3)", [this.#holder, epoch, WITNESS_VERSION])) as [Row];
@@ -444,6 +492,7 @@ export class Witness implements Decider {
           const code = codeOf(error);
           if (code === "CW008") return null;
           if (code === "CW005") throw new CanonError("PAYMENT_MISMATCH", "This authorization cannot be accepted: it must expire within 900 seconds, and not be from before a loss of records", { cause: error });
+          if (code === "CW013") throw new CanonError("PAYMENT_HELD", "The payer can still collect the response, so no refund can be decided yet", { cause: error });
           if (code === "CW012") {
             this.log.error({ err: error, key: values[0] }, "what is asked for a payment contradicts its record at the witness. Nothing was changed, and people have to look at it");
             throw new CanonError("PAYMENT_HELD", "What CANON knows about this payment contradicts its record at the witness, so the operator has to look at it", { cause: error });

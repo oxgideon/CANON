@@ -10,7 +10,7 @@ let result = await mcp.callTool(call);
 
 if (result.isError && result.structuredContent?.x402Version) {
   // structuredContent holds the same terms as a REST 402 response.
-  // createCanonPayment is in @canon/core/pay. limits: the chain, the token and the most you will pay.
+  // createCanonPayment is in @canon/core/pay. limits: the chain, the token, the vault and the most you will pay.
   const { payload, retrievalNonce } = await createCanonPayment(result.structuredContent, account, limits);
   // Save call, payload and retrievalNonce here, and repeat exactly this call if there is no answer or an error.
   // An error says in payment.status what became of the payment. Do not sign another unless it is never_charged_final.

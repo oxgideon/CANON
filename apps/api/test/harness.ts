@@ -142,7 +142,7 @@ export async function deployMarket(chain: Chain) {
 /** Signs a payment as a client of CANON should. `seconds` shortens its validity. */
 export async function signPayment(terms: PaymentTerms, payer: LocalAccount = accounts.payer, seconds?: number): Promise<{ payload: any; retrievalNonce: Hex }> {
   const signing = seconds ? { ...terms, accepts: terms.accepts.map((a) => ({ ...a, maxTimeoutSeconds: seconds })) } : terms;
-  const { payload, retrievalNonce } = await createCanonPayment(signing, payer as never, { chainId: 4663, asset: USDG, maxAmount: 10n ** 9n });
+  const { payload, retrievalNonce } = await createCanonPayment(signing, payer as never, { chainId: 4663, asset: USDG, maxAmount: 10n ** 9n, payTo: terms.accepts[0]!.payTo as Hex });
   return { payload: { ...payload, accepted: terms.accepts[0] }, retrievalNonce };
 }
 

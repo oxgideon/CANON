@@ -14,8 +14,10 @@ import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqli
  *   claimed -> removed                         the same, and nothing was ever prepared
  *   claimed or settled -> refund_due -> refunded     paid, but never signed
  *   signed -> reversed                         delivered, but a reorganization undid the payment for good
+ *   any open one -> paid_otherwise             the authorization sent CANON another amount than was agreed. Money came in,
+ *                                              so this is not void, and people have to look at it
  */
-export const PAYMENT_STATUSES = ["claimed", "prepared", "settling", "settled", "signed", "void", "refund_due", "refunded", "reversed"] as const;
+export const PAYMENT_STATUSES = ["claimed", "prepared", "settling", "settled", "signed", "void", "refund_due", "refunded", "reversed", "paid_otherwise"] as const;
 
 export const payments = sqliteTable("payments", {
   id: text("id").primaryKey(),
@@ -42,7 +44,7 @@ export const payments = sqliteTable("payments", {
   responseNonce: text("response_nonce"),
   /** When the saved payload was read, in milliseconds. A response expires a fixed time after this. */
   readAt: integer("read_at"),
-  /** The complete response, kept until it expires. */
+  /** The complete response, kept for 30 days so that a payer who lost the answer can fetch the same bytes again. */
   envelope: text("envelope"),
   /** When the stored contents are removed, in milliseconds. */
   retainUntil: integer("retain_until"),
@@ -59,6 +61,8 @@ export const payments = sqliteTable("payments", {
   /** When the transfer was seen in a finalized block. Until then a reorganization could still undo it. */
   finalizedAt: integer("finalized_at"),
   claimedAtBlock: text("claimed_at_block").notNull(),
+  /** What arrived, if the authorization sent CANON another amount than was agreed. */
+  paidUnits: text("paid_units"),
   failureReason: text("failure_reason"),
   refundTransactionHash: text("refund_transaction_hash"),
   refundLogIndex: integer("refund_log_index"),

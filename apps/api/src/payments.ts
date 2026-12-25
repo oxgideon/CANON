@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { type ChainContext, CanonError, createChain, type EndpointPath, PAYMENT_SCHEME, type PaymentBinding, TRANSFER_WITH_AUTHORIZATION, amountFromUnits, matchPayment, paymentNonce, rpc } from "@canon/core";
+import { type ChainContext, CanonError, createChain, type EndpointPath, PAYMENT_SCHEME, type PaymentBinding, TRANSFER_WITH_AUTHORIZATION, amountFromUnits, authorizedTransfers, matchPayment, paymentNonce, rpc } from "@canon/core";
 import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
 import { type PaymentPayload, type PaymentRequired, type PaymentRequirements, SettleError } from "@x402/core/types";
 import { ExactEvmScheme as ExactServerScheme } from "@x402/evm/exact/server";
@@ -87,10 +87,14 @@ export const registration = (row: PaymentRow): Registration => ({ key: row.autho
 export const heldError = (row: Pick<PaymentRow, "authorizationNonce">) =>
   new CanonError("PAYMENT_HELD", `This payment waits for the operator, who has to make sure that nothing was decided about it before a restart. The operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
 
+const otherAmount = ({ amountUnits }: PaymentRow, paidUnits: string) => `The authorization was used to send CANON ${paidUnits} units instead of the ${amountUnits} that were agreed, so there is no response for it, and the operator has to look at it`;
+
 type Outcome =
   | ({ status: "paid" } & Transfer)
   /** Decided by a finalized block. */
   | { status: "void"; reason: string }
+  /** The authorization sent CANON something else than was agreed, and a finalized block has it. So money came in. */
+  | ({ status: "otherwise"; reason: string; paidUnits: string } & Transfer)
   /** It looks as if it will be void, but the block that says so could still be replaced. */
   | { status: "doomed"; reason: string }
   /** Seen, but not yet deep enough. */
@@ -476,6 +480,7 @@ export class PaymentGate {
       return finalized.timestamp >= validBefore ? never : { status: "not_submitted", mayPayAgain: true };
     }
     if (!same(row.signatureHash, signatureHash) || !isPayer(row)) return { because: "This request does not prove that it comes from the payer. That takes exactly the request, the payment and the retrieval nonce of the first time" };
+    if (row.paidUnits !== null) return { status: "charged_final", transactionHash: row.transactionHash, retry: false, because: otherAmount(row, row.paidUnits) };
     if (row.status === "void" || row.status === "reversed") return never;
     const retry = isOpen(row) || (row.status === "signed" && (row.retainUntil ?? 0) >= Date.now());
     // A response that was lost is marked as finished without a look at the chain.
@@ -487,6 +492,8 @@ export class PaymentGate {
         return { status: BigInt(outcome.blockNumber) <= finalized.number ? "charged_final" : "charged_not_final", transactionHash: outcome.transactionHash, retry };
       case "void":
         return never;
+      case "otherwise":
+        return { status: "charged_final", transactionHash: outcome.transactionHash, retry: false, because: otherAmount(row, outcome.paidUnits) };
       case "doomed":
         return { because: `It looks as if ${outcome.reason}, but that is not final yet` };
       case "confirming":
@@ -555,6 +562,7 @@ export class PaymentGate {
     if (resolved) return resolved;
     if (outcome.status === "doomed")
       throw new CanonError("PAYMENT_ERROR", `It looks as if ${outcome.reason}. This is certain only once the chain has finalized it, which can take 20 minutes or more. A retry with the same payment then says so, or delivers the response if the payment did arrive`);
+    if (outcome.status === "void") throw heldError(row);
     if (outcome.status === "confirming") throw new CanonError("PAYMENT_ERROR", "The payment is waiting for confirmations");
     throw new CanonError("PAYMENT_ERROR", `The payment has not settled yet${reason && ` (${reason})`}`);
   }
@@ -567,7 +575,16 @@ export class PaymentGate {
       const standing = await this.decider.decide(registration(row), "void", null);
       if (!standing || standing.decision === "void") return this.store.voidPayment(row.id, outcome.reason, row.status);
       if (standing.decision === "response") return this.store.reversePayment(row.id, outcome.reason);
-      throw new Error(`payment ${row.id} was never made, but the decision about it is ${standing.decision ?? "open"}`);
+      if (standing.decision === null) {
+        this.log.info({ payment: row.id, held: standing.held }, "a held payment was never made. Once two operators have released it, it is void");
+        return null;
+      }
+      throw new Error(`payment ${row.id} was never made, but the decision about it is ${standing.decision}`);
+    }
+    if (outcome.status === "otherwise") {
+      const { status: _, reason, ...transfer } = outcome;
+      this.log.error({ payment: row.id, was: row.status, agreed: row.amountUnits, ...transfer }, "an authorization sent CANON another amount than was agreed. Nothing is delivered or decided, and people have to look at it");
+      return this.store.markPaidOtherwise(row.id, transfer, reason);
     }
     if (outcome.status !== "paid") return null;
     const { status: _, ...transfer } = outcome;
@@ -592,7 +609,7 @@ export class PaymentGate {
     const deadline = Date.now() + CONFIRMATION_TIMEOUT_MS;
     for (;;) {
       const outcome = await this.#observe(row);
-      if (["paid", "void", "doomed"].includes(outcome.status) || Date.now() > deadline) return outcome;
+      if (["paid", "void", "otherwise", "doomed"].includes(outcome.status) || Date.now() > deadline) return outcome;
       // Unspent although the named transaction is mined means that it was some other transaction.
       if (outcome.status === "unused" && !(hint && (await this.#isPending(hint)))) return outcome;
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -645,6 +662,12 @@ export class PaymentGate {
       const receipt = await rpc(client.getTransactionReceipt({ hash: used.transactionHash }));
       const match = matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: row.payTo as Address, amount: BigInt(row.amountUnits), authorizationNonce: nonce });
       if (match) return { status: "paid", transactionHash: receipt.transactionHash, transferLogIndex: match.logIndex, blockNumber: receipt.blockNumber.toString() };
+      const [other] = authorizedTransfers(receipt.logs, address).filter((t) => t.authorizationNonce === nonce && isAddressEqual(t.authorizer, authorizer)).map((t) => t.transfer);
+      if (other && other.value > 0n && isAddressEqual(other.to, row.payTo as Address)) {
+        const reason = `the authorization sent ${other.value} units instead of ${row.amountUnits}, in ${receipt.transactionHash}`;
+        if (receipt.blockNumber > (known ?? (await this.#finalized())).number) return { status: "doomed", reason };
+        return { status: "otherwise", reason, paidUnits: other.value.toString(), transactionHash: receipt.transactionHash, transferLogIndex: other.logIndex, blockNumber: receipt.blockNumber.toString() };
+      }
       return never(`the payer's nonce was spent on something else, in ${receipt.transactionHash}`, (finalized) => receipt.blockNumber <= finalized.number);
     }
     // Spent, but the event is not visible yet, for example on a lagging RPC node.
@@ -691,8 +714,10 @@ export class PaymentGate {
       if (row.status !== "settled") return;
       const standing = (await this.decider.register(registration(row), false)) ?? (await this.#registerLate(row));
       if (!standing) return;
+      // Two operators gave it up. Once its block is final, the next round decides for a refund.
+      if (standing.held === "closed") await this.store.giveUp(id, "given up by two operators");
       // Nobody could collect one that was not registered, however long ago it was made.
-      if (standing.held) await this.store.pauseCollection(id, standing.held === "unregistered");
+      else if (standing.held) await this.store.pauseCollection(id, standing.held === "unregistered");
       else if (row.heldSince !== null) await this.store.resumeCollection(id);
     } finally {
       await this.store.unlease(id, lease);
@@ -707,7 +732,7 @@ export class PaymentGate {
       if (row.status === "prepared" || row.status === "settling") await this.#apply(row, await this.#observe(row, finalized));
       else if (row.status === "claimed") {
         const outcome = await this.#observe(row, finalized);
-        if (outcome.status === "void") await this.#apply(row, outcome);
+        if (outcome.status === "void" || outcome.status === "otherwise") await this.#apply(row, outcome);
         // Paid although no response was ready. The payer can still ask for one until a refund is due.
         if (outcome.status === "paid" && BigInt(outcome.blockNumber) <= finalized.number) await this.#apply(row, outcome);
       }
@@ -719,7 +744,7 @@ export class PaymentGate {
   async #finalize(row: PaymentRow, finalized: Finalized): Promise<void> {
     await this.store.touchPayment(row.id);
     const outcome = await this.#observe(row, finalized);
-    if (outcome.status === "void") return void (await this.#apply(row, outcome));
+    if (outcome.status === "void" || outcome.status === "otherwise") return void (await this.#apply(row, outcome));
     if (outcome.status !== "paid" || BigInt(outcome.blockNumber) > finalized.number) return void this.log.warn({ payment: row.id, status: outcome.status }, "a payment is no longer where it was confirmed");
     const { status: _, ...transfer } = outcome;
     if (transfer.transactionHash !== row.transactionHash) this.log.error({ payment: row.id, signed: row.transactionHash, now: transfer.transactionHash }, "a reorganization moved a payment to another transaction");

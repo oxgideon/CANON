@@ -4,8 +4,9 @@ import { CanonError, type OperatorList, signerOf } from "@canon/core";
 import type { FastifyBaseLogger } from "fastify";
 import type { Client } from "pg";
 import type { Address, Hex, LocalAccount } from "viem";
-import { type Also, OperatorSession, Operators, Past, type Pin, type SignedEntry, checkOperators, isSigned, readLists, readSigned } from "./authority.js";
+import { type Also, Grew, OperatorSession, Operators, Past, type Pin, type SignedEntry, checkOperators, isSigned, readLists, readSigned } from "./authority.js";
 import type { Store, WitnessEntry } from "./db/store.js";
+import type { ReleaseAnswer, ReleaseRequest } from "./release.js";
 
 /** Where a finalized block has a payment. */
 export interface Evidence {
@@ -529,7 +530,12 @@ export async function openSession(query: Query, pin: Pin, path = process.env.OPE
     const records = copy.entries.filter(({ kind }) => RECORDS.includes(kind));
     if (agreesUntil < copy.seq && !(await importedSince(records, chained(query), { seq: agreesUntil }))) lost = `your own copy has entries that the witness has lost or changed, from entry ${agreesUntil + 1} on`;
   }
-  return OperatorSession.open(query, { read: chained(query), page: PAGE, pin, version: WITNESS_VERSION, genesis: GENESIS, also: new Proofs(importedBy(query)), lost });
+  for (let tries = 1; ; tries++)
+    try {
+      return await OperatorSession.open(query, { read: chained(query), page: PAGE, pin, version: WITNESS_VERSION, genesis: GENESIS, also: new Proofs(importedBy(query)), lost });
+    } catch (error) {
+      if (!(error instanceof Grew) || tries === 5) throw error;
+    }
 }
 
 /** Checks everything, and gives a copy of it that this operator can sign. */
@@ -594,20 +600,22 @@ export interface CheckerClient {
   /** Asks it to look at what is proposed about a payment. A response or a correction comes with its text. */
   confirm(key: string, text?: Record<string, string>): Promise<CheckerAnswer>;
   late(payment: { key: string; validBefore: number; terms: string }): Promise<CheckerAnswer>;
+  /** Asks it to confirm to the keepers what the witness decided. */
+  release?(request: ReleaseRequest): Promise<ReleaseAnswer>;
 }
 /** How long the API waits for the checker, which looks at the chain through two providers. */
 const CHECKER_MS = 25_000;
 export const remoteChecker = (url: string, token: string): CheckerClient => {
-  const ask = async (path: string, body: unknown): Promise<CheckerAnswer> => {
+  const ask = async <T = CheckerAnswer>(path: string, body: unknown): Promise<T | { done: false; waits: boolean; why: string }> => {
     try {
       const answer = await fetch(`${url}${path}`, { method: "POST", body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(CHECKER_MS), headers: { "content-type": "application/json", authorization: `Bearer ${token}` } });
       if (!answer.ok) return { done: false, waits: true, why: `the checker answered ${answer.status}` };
-      return (await answer.json()) as CheckerAnswer;
+      return (await answer.json()) as T;
     } catch (error) {
       return { done: false, waits: true, why: `the checker did not answer: ${(error as Error).message}` };
     }
   };
-  return { confirm: (key, text) => ask("/confirm", { key, ...text }), late: (payment) => ask("/late", payment) };
+  return { confirm: (key, text) => ask("/confirm", { key, ...text }), late: (payment) => ask("/late", payment), release: (request) => ask<ReleaseAnswer>("/release", request) };
 };
 /** The checker says every 3 seconds that it is there. */
 const CHECKER_GONE_MS = 15_000;
@@ -1000,7 +1008,11 @@ export class Witness implements Decider {
       [after, more] = [ours.at(-1)?.seq ?? 0, ours.length === PAGE];
     }
     const proofs = this.#newProofs(strict);
-    const { operators, problem: wrong, ...at } = await checkOperators((text, values) => this.#query(text, values), read, PAGE, GENESIS, proofs);
+    const { operators, problem: wrong, ...at } = await checkOperators((text, values) => this.#query(text, values), read, PAGE, GENESIS, proofs).catch((error: Error) => {
+      if (error instanceof Grew) return { problem: null, operators: null, seq: 0, head: GENESIS };
+      throw error;
+    });
+    if (!operators) return this.#wait("its history grew while this instance was starting");
     if (wrong) return this.#halt(`its history cannot be believed: ${wrong}`);
     // Only what was checked gets into our copy, because later ones are compared with it.
     if (imported) {

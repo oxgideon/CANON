@@ -17,8 +17,8 @@ describe("payments to CANON", () => {
   it("binds the nonce to every part of the deployment and to the secret", () => {
     const nonce = paymentNonce(canon, secret);
     // Other languages have to compute the same value, so the encoding must not change.
-    expect(nonce).toBe(keccak256(encodeAbiParameters(parseAbiParameters("string, string, string, string, bytes32"), ["CANON payment/1", "https://api.example", "d1", "e1", secret as Hex])));
-    expect(nonce).toBe("0x400efc15ed7c2c656f92bede87e208311fadc0b7d8fb3d9c4e2292fe65b4b48d");
+    expect(nonce).toBe(keccak256(encodeAbiParameters(parseAbiParameters("string, string, string, string, bytes32"), ["CANON payment/2", "https://api.example", "d1", "e1", secret as Hex])));
+    expect(nonce).toBe("0xe2e4958ec781ddf9e949586c0b715bd16b2ce27ae20a5dc0be76f81329b110e5");
     const others = [{ ...canon, api: "https://api.exampl" }, { ...canon, deployment: "d2" }, { ...canon, epoch: "e2" }, { ...canon, deployment: "d1e", epoch: "1" }].map((b) => paymentNonce(b, secret));
     expect(new Set([nonce, ...others, paymentNonce(canon, `0x${"5f".repeat(32)}`)]).size).toBe(6);
   });
@@ -40,6 +40,8 @@ describe("payments to CANON", () => {
     ["no deployment", terms({}, {}), limits, /which CANON deployment/],
     ["another payee", terms({ payTo: `0x${"44".repeat(20)}` }), limits, /not 0x2222/],
     ["a payee that the caller never named", terms(), { ...limits, payTo: undefined as never }, /Set limits.payTo/],
+    ["an authorization that is good for too long", terms({ maxTimeoutSeconds: 901 }), limits, /901 seconds, and 900 is the most/],
+    ["an authorization for no time at all", terms({ maxTimeoutSeconds: 0 }), limits, /the most/],
     ["another API", terms(), { ...limits, api: "https://other.example" }, /not https:\/\/other/],
   ])("refuses to sign for %s", async (_, required, limit, message) => {
     await expect(createCanonPayment(required, account, limit)).rejects.toThrow(message);

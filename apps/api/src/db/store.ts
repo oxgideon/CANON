@@ -416,6 +416,24 @@ export class Store {
     return this.#current(id, moved);
   }
 
+  /** What the keepers signed about a response is the same for ever, so the first copy stays, unless its place in the register is `gone`. */
+  async recordRelease(id: string, release: string, gone: string | null = null): Promise<PaymentRow> {
+    const { payments } = this.t;
+    await this.db.update(payments).set({ release }).where(and(eq(payments.id, id), eq(payments.status, "signed"), gone === null ? isNull(payments.release) : eq(payments.release, gone)));
+    return this.#current(id, null);
+  }
+
+  /** Whether any paid response is from before there were keepers. */
+  async hasLegacy(): Promise<boolean> {
+    const { calls } = this.t;
+    return (await this.db.select({ id: calls.id }).from(calls).where(and(isNotNull(calls.paymentId), eq(calls.format, "canon/2"))).limit(1)).length > 0;
+  }
+  /** Every response ever signed in the first format, for the archive. */
+  async legacyCalls(): Promise<{ signature: string; signer: string; key: string | null }[]> {
+    const { calls, payments } = this.t;
+    return this.db.select({ signature: calls.signature, signer: calls.signer, key: payments.authorizationKey }).from(calls).leftJoin(payments, eq(calls.paymentId, payments.id)).where(eq(calls.format, "canon/2"));
+  }
+
   async recordCall(call: NewCall): Promise<string> {
     const id = randomUUID();
     await this.db.insert(this.t.calls).values({ ...call, id, createdAt: Date.now() });
@@ -476,7 +494,7 @@ export class Store {
   /** Applies the retention policy. What was signed for a payment stays while it is open, because it may have been decided on. */
   async purge(now = Date.now()): Promise<void> {
     const { payments, candidates } = this.t;
-    await this.db.update(payments).set({ envelope: null }).where(and(eq(payments.status, "signed"), sql`${payments.envelope} is not null`, lt(payments.retainUntil, now)));
+    await this.db.update(payments).set({ envelope: null, release: null }).where(and(eq(payments.status, "signed"), sql`${payments.envelope} is not null`, lt(payments.retainUntil, now)));
     const open = this.db.select({ id: payments.id }).from(payments).where(inArray(payments.status, OPEN));
     await this.db.delete(candidates).where(and(lt(candidates.createdAt, now - RESPONSE_RETENTION_MS), notInArray(candidates.paymentId, open)));
   }

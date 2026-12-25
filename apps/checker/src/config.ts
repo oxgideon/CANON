@@ -20,6 +20,8 @@ export interface Settings {
   /** Whose signature a paid response has. The API's word for it is not taken. */
   responseSigner: Address;
   confirmations: number;
+  /** The two keepers, first and second, whose journals it compares with the witness. */
+  keeperUrls: [string, string] | null;
 }
 
 /** Reads and checks the environment. Error messages name variables but never print their values. */
@@ -46,10 +48,14 @@ export function loadSettings(source: Record<string, string | undefined>): Settin
     confirmations: Number(need("X402_CONFIRMATIONS", /^[1-9]\d{0,3}$/, "a number from 1 to 9999", "10")),
     responseSigner: need("RESPONSE_SIGNER", /^0x[0-9a-fA-F]{40}$/, "an address").toLowerCase() as Address,
   };
+  const keepers = get("KEEPER_URLS")?.split(",").map((one) => one.trim()) ?? null;
+  if (keepers && (keepers.length !== 2 || keepers.some((one) => !url.test(one)))) problems.push("KEEPER_URLS: must be two URLs with a comma between them");
   const pin = parsePin(need("OPERATOR_LIST", /^[1-9]\d{0,8}:0x[0-9a-f]{64}$/, "a version and a hash, like 1:0x…"));
   const urls = ["CHECKER_RPC_URL", "CHECKER_RPC_URL_SECOND"].map((name) => need(name, url, "a URL"));
   if (urls.every((u) => URL.canParse(u)) && new URL(urls[0] as string).host === new URL(urls[1] as string).host) problems.push("CHECKER_RPC_URL_SECOND: must be another provider than CHECKER_RPC_URL, because it checks what that one says");
   if (production) {
+    if (!keepers) problems.push("KEEPER_URLS: required in production, because no paid response counts without both keepers");
+    if (keepers?.some((one) => !one.startsWith("https://"))) problems.push("KEEPER_URLS: https URLs are required in production");
     if (key) problems.push("CHECKER_PRIVATE_KEY: refused in production. The key has to stay in a service of its own: use CHECKER_SIGNER_URL");
     if (signerUrl && !signerUrl.startsWith("https://")) problems.push("CHECKER_SIGNER_URL: an https URL is required in production");
     if (urls.some((u) => !u.startsWith("https://"))) problems.push("CHECKER_RPC_URL and CHECKER_RPC_URL_SECOND: https URLs are required in production");
@@ -59,7 +65,7 @@ export function loadSettings(source: Record<string, string | undefined>): Settin
   if (problems.length || !pin) throw new Error(`Invalid configuration:\n${problems.map((p) => `  ${p}`).join("\n")}`);
   const { chain } = loadChain({ CHAIN_ID: get("CHAIN_ID"), USDG_ADDRESS: get("USDG_ADDRESS"), HTTP_TIMEOUT_MS: get("HTTP_TIMEOUT_MS") });
   return {
-    ...settings, pin, key: (key as Hex | undefined) ?? null, signer: signerUrl ? { url: signerUrl, token: get("CHECKER_SIGNER_TOKEN") } : null,
+    ...settings, keeperUrls: keepers as [string, string] | null, pin, key: (key as Hex | undefined) ?? null, signer: signerUrl ? { url: signerUrl, token: get("CHECKER_SIGNER_TOKEN") } : null,
     chains: urls.map((rpcUrl) => ({ ...chain, rpcUrl })) as [ChainConfig, ChainConfig],
   };
 }

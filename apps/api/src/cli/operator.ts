@@ -7,6 +7,12 @@
  *   operator propose <list file>         ask for another list: new operators, a revocation, or other terms
  *   operator suspend <person>            stop a person from approving anything until there is a new list. One is enough
  *   operator submit <file> <signature>   hand in what you signed on your own device
+ *   operator record <payment key>        ask for a refund to go on record at both keepers, before it can be paid
+ *   operator reopen                      ask for stopped keepers to go on, after you have looked at what was lost
+ *   operator cosign <file> [signature]   look for yourself, and add your signature to one of these. The second one hands it in
+ *   operator stop <reason>               stop the keepers. One operator is enough
+ *   operator publish                     give the keepers the newest lists of operators
+ *   operator archive <file>              write down everything from before there were keepers, for the list that names them
  *   operator audit [--since <entry>] [--freeze]   compare every decision with the chain, and stop everything if one is false
  *
  * Without the witness:
@@ -21,14 +27,16 @@
  *   operator establish <message file> <list file> <name>=<signature>...   put a first or recovered list in force
  */
 import { readFileSync, writeFileSync } from "node:fs";
-import { type Approval, MAX_APPROVAL_SECONDS, type OperatorList, ZERO_HASH, approvalDigest, approvalProblem, approvalTypedData, contentHash, createChain, enrolmentTypedData, listProblem, listText, parseList, randomNonce, useEnvironmentProxy } from "@canon/core";
+import { type Agreed, type Approval, MAX_APPROVAL_SECONDS, type OperatorList, ZERO_HASH, approvalDigest, approvalProblem, approvalTypedData, canonicalJson, contentHash, createChain, enrolmentTypedData, listProblem, listText, parseList, randomNonce, type RefundRecord, readJournal, useEnvironmentProxy } from "@canon/core";
+import { resolve } from "node:path";
 import pg from "pg";
 import { type Hex, hashTypedData } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
-import { type Unsigned, operatorKey, parsePin, signOrSave } from "../authority.js";
+import { type Unsigned, operatorKey, parsePin, readLists, readSigned, signOrSave } from "../authority.js";
 import { loadConfig } from "../config.js";
 import { openStore } from "../db/store.js";
-import { Refunds, checkBeforeSigning } from "../refunds.js";
+import { type Draft, cosign, decisionsIn, draftRecord, draftReopen, draftStop, hand, makeArchive, publishLists, typedDataOf } from "../journal.js";
+import { Refunds, checkBeforeSigning, recordFrom } from "../refunds.js";
 import { WITNESS_VERSION, openSession, readEntries } from "../witness.js";
 
 const argv = process.argv.slice(2).filter((arg) => arg !== "--");
@@ -45,6 +53,14 @@ const need = <T>(value: T | undefined | null, what: string): T => {
   return value;
 };
 const read = (path: string | undefined) => readFileSync(need(path, "a file"), "utf8").trim();
+const nameOf = (draft: Draft) => resolve(`journal-${draft.step}-${(draft.step === "stop" ? draft.message.request : draft.agreed.approval.requestId).slice(2, 10)}.json`);
+/** The device can sign the `typedData` of this file. */
+const save = (draft: Draft): string => {
+  const typed = typedDataOf(draft);
+  const path = nameOf(draft);
+  writeFileSync(path, JSON.stringify({ ...draft, digest: hashTypedData(typed as never), typedData: { ...typed, message: draft.step === "stop" ? draft.message : draft.agreed.approval } }, null, 2), { mode: 0o600 });
+  return path;
+};
 /** Only a list that this operator's settings name can be used without the witness. */
 const pinned = (path: string | undefined): OperatorList => {
   const document = read(path);
@@ -72,7 +88,7 @@ async function online(client: pg.Client): Promise<void> {
   const { list, operators } = session;
   const store = await openStore(env.DATABASE_URL, { readOnly: true });
   try {
-    const refunds = new Refunds(config, createChain(config.chain), store, query as never, operators);
+    const refunds = new Refunds(config, createChain(config.chain), store, query as never, operators, undefined, recordFrom(config));
     if (command === "list")
       return print({ version: list.version, hash: operators.hash, suspended: operators.suspended, operators: list.operators.map(({ person, login, key, from, until }) => ({ person, login, key, from: new Date(from * 1000).toISOString(), until: new Date(until * 1000).toISOString() })), revoked: list.revoked, terms: list.terms, rpc: { ...list.rpc, until: new Date(list.rpc.until * 1000).toISOString() }, note: "These are enrolled keys. That they belong to different people is for the enrolment officer to know" });
     if (command === "propose") {
@@ -88,6 +104,45 @@ async function online(client: pg.Client): Promise<void> {
       return console.log(`${args[0]} cannot approve anything until there is a new list, which takes two others. If more than this was lost, run \`witness freeze\``);
     }
     if (command === "submit") return console.log(await session.submit(JSON.parse(read(args[0])) as Unsigned, need(args[1], "the signature")));
+    if (["record", "reopen", "cosign", "stop", "publish"].includes(command)) {
+      const record = need(recordFrom(config), "KEEPER_URLS, and RPC_URL and RPC_URL_SECOND, two providers of your own");
+      const keeper = record.keepers[0];
+      if (command === "publish") return console.log(`${await publishLists(keeper, await readLists(query), await readSigned(query, 0))} lists were new to the keepers`);
+      const add = async (draft: Draft, signature: string): Promise<void> => {
+        const signed = await cosign(draft, signature, { list, look: async (asked) => (asked.step === "record" ? (await refunds.statement(asked.agreed.statement.key)).statement : ((await draftReopen(record)) as Extract<Draft, { step: "reopen" }>).agreed.statement) });
+        if (signed.complete) return console.log(await hand(signed.draft, keeper, env.CHECKER_URL));
+        console.log(`Another person now has to look for themselves, within the hour, and run: operator cosign ${save(signed.draft)}`);
+      };
+      const draft = command === "record" ? await draftRecord(refunds, need(args[0], "the payment's key")) : command === "reopen" ? await draftReopen(record) : command === "stop" ? await draftStop(keeper, need(args.join(" "), "a reason")) : (JSON.parse(read(args[0])) as Draft);
+      if (draft.step === "reopen") {
+        const { journal } = await readJournal(keeper, record.pin);
+        const missing: string[] = [];
+        for (const { kind, payment } of journal.recorded) {
+          const { response, refund } = journal.known.get(payment) ?? {};
+          const key = response?.bundle.key ?? (JSON.parse(refund?.body ?? "{}") as Partial<Agreed<RefundRecord>>).statement?.key;
+          const [row] = (await query("SELECT decision FROM canon_witness.payment($1)", [key])) as { decision: string | null }[];
+          if (!row?.decision) missing.push(`${kind} ${key}`);
+        }
+        print({ stoppedBecause: journal.frozen, ...draft.agreed.statement, decisionsThatTheWitnessLost: missing });
+      }
+      const signature = command === "cosign" && args[1] ? args[1] : account && (await account.signTypedData(typedDataOf(draft) as never));
+      if (signature) return add(draft, signature);
+      return console.log(`Not signed yet. Sign the \`typedData\` of ${save(draft)} with your key, compare its digest with one computed on another machine, and run within the hour: operator cosign <file> <signature>`);
+    }
+    if (command === "archive") {
+      const decided = new Map<string, "response" | "refund" | "void">();
+      const next = readEntries((text, values) => client.query(text, values));
+      for (let after = 0; ; ) {
+        const entries = await next(after);
+        for (const entry of entries) (after = entry.seq), decisionsIn(decided, entry);
+        if (!entries.length) break;
+      }
+      const { archive, notes } = await makeArchive(list, decided, store);
+      const text = canonicalJson(archive);
+      writeFileSync(need(args[0], "a file"), text, { flag: "wx" });
+      for (const note of notes) console.log(note);
+      return console.log(`${archive.responses.length} responses and ${archive.decisions.length} decisions. For terms.archive of the list that names the keepers: ${contentHash(text)}`);
+    }
     if (command === "audit") {
       const since = Number(rest[rest.indexOf("--since") + 1] ?? 0) || 0;
       const wrong: { seq: number; key: string; decision: string; problem: string }[] = [];
@@ -157,8 +212,9 @@ async function run(): Promise<void> {
   if (command === "check-refund") {
     const [path, key, transactionHash, listPath] = args;
     const code = env.NODE_ENV === "test" ? (process.env.TEST_USDG_CODE as Hex | undefined) : undefined;
-    const original = await checkBeforeSigning(createChain(config.chain), pinned(listPath), { key: need(key, "the payment's key"), transactionHash: need(transactionHash, "the transaction of the payment") as Hex, typed: JSON.parse(read(path)), ...(code && { reviewedCode: code }) });
-    console.log(`This returns ${original.amountUnits} units to ${original.payer}, who paid them to the vault ${original.vault} in ${original.transactionHash}. Your own provider says so. What this cannot show is whether a response was delivered for it: ask the operators why it is refunded.`);
+    const list = pinned(listPath);
+    const original = await checkBeforeSigning(createChain(config.chain), list, { key: need(key, "the payment's key"), transactionHash: need(transactionHash, "the transaction of the payment") as Hex, typed: JSON.parse(read(path)), record: recordFrom(config), ...(code && { reviewedCode: code }) });
+    console.log(`This returns ${original.amountUnits} units to ${original.payer}, who paid them to the vault ${original.vault} in ${original.transactionHash}. Your own provider says so. ${list.terms.register ? "Both keepers and the public register have this refund as its only outcome, by two providers of your own." : "What this cannot show is whether a response was delivered for it: ask the operators why it is refunded."}`);
     return;
   }
   if (command === "establish")

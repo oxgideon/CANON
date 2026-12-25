@@ -5,7 +5,8 @@ import { Code } from "./code";
 export const mcpConfig = JSON.stringify({ mcpServers: { canon: { type: "http", url: `${API_URL}/mcp` } } }, null, 2);
 export const cliConfig = `claude mcp add --transport http canon ${API_URL}/mcp`;
 export const x402Example = `import { createCanonPayment } from "@canon/core/pay";
-import { verifyCanonicalEnvelope } from "@canon/core/verify";
+import { followLists, verifyPaidResponse } from "@canon/core/register";
+import { createPublicClient, http } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 const account = privateKeyToAccount(process.env.AGENT_PRIVATE_KEY);
@@ -28,9 +29,14 @@ if (!response) throw new Error("no answer yet: repeat the saved request later");
 if (!response.ok) throw new Error(await response.text());
 const envelope = await response.json();
 
-// Take the signer from your own configuration, not from the response.
-const check = await verifyCanonicalEnvelope(envelope, process.env.CANON_SIGNER);
-if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
+// Whose signatures count follows from the list of operators in your own configuration. That the payment was made is
+// looked up at your own provider of the chain. Without one, the status is "payment not verified": do not rely on it.
+const [version, hash] = process.env.CANON_OPERATOR_LIST.split(":");
+const { lists } = await (await fetch("${API_URL}/v1/operators")).json();
+const rules = await followLists({ version: Number(version), hash }, lists);
+const client = createPublicClient({ transport: http(process.env.RPC_URL) });
+const check = await verifyPaidResponse(envelope, { rules, client, payer: account.address, endpoint: "/v1/quote" });
+if (check.status !== "valid" || check.expired) throw new Error(check.reason ?? "expired");
 console.log(envelope.data.price.decimal);`;
 
 export function Integration() {

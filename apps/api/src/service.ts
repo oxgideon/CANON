@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import {
-  type Attestation, type AttestationInput, type CanonicalEnvelope, type CanonicalPayload, type ChainContext, CanonError, type EndpointPath, type HandlerResult, type VerificationResult, amountFromUnits, buildPayload,
+  type Attestation, type AttestationInput, type CanonicalEnvelope, type CanonicalPayload, type ChainContext, CanonError, type EndpointPath, type HandlerResult, type PaymentBinding, type Release, type VerificationResult, amountFromUnits, buildPayload,
   canonicalJson, createChain, createParser, createQuoteReader, dexInput, hashPayload, normalize, normalizeInput, quoteInput, randomNonce, readDex, readTransaction, readWallet,
-  rpc, signAttestation, signEnvelope, optionalRead, txInput, verifyCanonicalEnvelope, walletInput, ATTESTATION_TYPES, attestationDomain, SCHEMA_VERSION, DEFAULT_HTTP,
+  rpc, signAttestation, signEnvelope, optionalRead, txInput, LEGACY_VERSION, checkAttestation, checkLegacyAttestation, verifyArchived, verifyCanonicalEnvelope, walletInput, ATTESTATION_TYPES, attestationDomain, SCHEMA_VERSION, DEFAULT_HTTP,
   type HttpOptions,
 } from "@canon/core";
 import type { PaymentRequired, SettleResponse } from "@x402/core/types";
@@ -20,6 +20,7 @@ import { type ErrorBody, publicError } from "./errors.js";
 import { type PaymentView, view, withPayment } from "./payment-state.js";
 import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, isPayer, registration } from "./payments.js";
 import { type Fate, refundFate, refundNonce } from "./refunds.js";
+import { Releaser, keepersAt } from "./release.js";
 import { PriorityScheduler } from "./scheduler.js";
 import { type Decider, PrimaryDecider, type Standing, Witness, localSigner, remoteChecker, remoteSigner } from "./witness.js";
 
@@ -111,6 +112,8 @@ export class CanonService {
   readonly access: AccessControl;
   readonly checkpoints: Checkpoints;
   readonly payments: PaymentGate;
+  /** Null without keepers, as in development. Then paid responses prove nothing to anyone. */
+  readonly releaser: Releaser | null = null;
   readonly #scheduler: PriorityScheduler;
   readonly #documents: PriorityScheduler;
   readonly #providers: Record<Provider, PriorityScheduler>;
@@ -136,7 +139,11 @@ export class CanonService {
       signer: env.HISTORY_PRIVATE_KEY ? localSigner(privateKeyToAccount(env.HISTORY_PRIVATE_KEY)) : remoteSigner(env.HISTORY_SIGNER_URL as string, env.HISTORY_SIGNER_TOKEN),
       checker: remoteChecker(env.CHECKER_URL as string, env.CHECKER_TOKEN as string) }) : new PrimaryDecider(store);
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) log.warn("WITNESS_DATABASE_URL is not set: restoring the database could undo decisions about payments");
-    this.payments = new PaymentGate(config, this.chain, store, decider, log);
+    if (env.KEEPER_URLS) {
+      const checker = remoteChecker(env.CHECKER_URL as string, env.CHECKER_TOKEN as string);
+      this.releaser = new Releaser({ keepers: keepersAt(env.KEEPER_URLS), pin: parsePin(env.OPERATOR_LIST as string) as Pin, signer, confirm: (request) => checker.release!(request), chain: this.chain, log, hasLegacy: () => store.hasLegacy() });
+    } else if (env.X402_ENFORCE) log.warn("KEEPER_URLS is not set: no client can check the payment of a response");
+    this.payments = new PaymentGate(config, this.chain, store, decider, log, this.releaser);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     this.#documents = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_DOCUMENTS, perCaller: env.MAX_DOCUMENTS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
     const provider = () => new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_PROVIDER_READS, perCaller: env.MAX_PROVIDER_READS_PER_CALLER, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
@@ -220,14 +227,14 @@ export class CanonService {
   async #signed(payload: CanonicalPayload, nonce: string, payment: AttestationInput["payment"], issuedAt = Date.now()): Promise<CanonicalEnvelope> {
     const signer = payment ? this.signer : this.#freeSigner;
     const envelope = await signEnvelope(payload, { chainId: this.config.chain.chainId, ttlSeconds: this.config.env.ENVELOPE_TTL_SECONDS, nonce, payment, now: new Date(issuedAt) }, signer);
-    const check = await verifyCanonicalEnvelope(JSON.parse(JSON.stringify(envelope)), signer.address);
+    const check = await checkAttestation(JSON.parse(JSON.stringify(envelope)), signer.address);
     if (!check.valid) throw new Error(`self-verification failed: ${check.reason}`);
     return envelope;
   }
 
-  #callRecord({ endpoint, isStale, attestation: a }: CanonicalEnvelope, transport: CallContext["transport"], started: number): NewCall {
+  #callRecord({ schemaVersion, endpoint, isStale, attestation: a }: CanonicalEnvelope, transport: CallContext["transport"], started: number): NewCall {
     return {
-      endpoint, transport, payloadHash: a.payloadHash, nonce: a.nonce, signer: a.signer, signature: a.signature, issuedAt: Date.parse(a.issuedAt),
+      format: schemaVersion, endpoint, transport, payloadHash: a.payloadHash, nonce: a.nonce, signer: a.signer, signature: a.signature, issuedAt: Date.parse(a.issuedAt),
       expiresAt: Date.parse(a.expiresAt), isStale, latencyMs: Date.now() - started, paymentId: null,
     };
   }
@@ -263,7 +270,11 @@ export class CanonService {
   async #paid(gate: PaymentGate, held: HeldPayment, request: PaidRequest, read: () => Promise<CanonicalPayload>, context: CallContext, started: number): Promise<CallResult> {
     let { row } = held;
     const record = { transport: context.transport, started };
+    const binding = gate.boundTo(held.payload);
     try {
+      // The payer could never open what the keepers get. So this is finished without a response, and ends as a refund.
+      if (this.releaser && !held.standing?.decision && !["signed", "void"].includes(row.status) && !this.releaser.isBound(row, binding, context.retrievalNonce))
+        throw new CanonError("PAYMENT_HELD", `This payment was not made from these terms and your retrieval nonce, as they are now, so it gets no response. If it was taken, it is refunded. Send exactly the payment that you made. Authorization nonce ${row.authorizationNonce}`);
       if (held.standing?.decision) row = await this.#follow(row, held.standing, record);
       if (row.status === "claimed") row = await this.#prepare(row, read, context);
     } catch (error) {
@@ -275,8 +286,9 @@ export class CanonService {
       if (row.status === "settled") {
         // Reading again happens only if the charge took very long, or was made while CANON could not answer.
         if (!this.#isFresh(row)) row = await this.#prepare(row, read, context);
-        row = await this.#signPaid(row, record);
+        row = await this.#signPaid(row, record, context.retrievalNonce);
       }
+      row = await this.#release(row, binding, context.retrievalNonce);
       return await this.#deliver(gate, row, request);
     } catch (error) {
       if (error instanceof CanonError || error instanceof PaymentRequiredError) throw error;
@@ -302,24 +314,27 @@ export class CanonService {
   /** A response expires a fixed time after its data was read. Is enough of that left for the client to use it? */
   #isFresh({ payload, readAt }: PaymentRow): boolean {
     const ttl = this.config.env.ENVELOPE_TTL_SECONDS * 1000;
-    return payload !== null && readAt !== null && readAt + ttl - Date.now() >= Math.min(30_000, ttl / 2);
+    // What was read before a change of the format is read again.
+    return payload !== null && readAt !== null && (JSON.parse(payload) as CanonicalPayload).schemaVersion === SCHEMA_VERSION && readAt + ttl - Date.now() >= Math.min(30_000, ttl / 2);
   }
 
   /**
    * Signs the saved payload, saves the result, and only then asks for the decision. Whatever was decided first stands. A
    * payment that a reorganization moves before the decision is signed for again. After it, the receipt is corrected.
    */
-  async #signPaid(row: PaymentRow, record: { transport: CallContext["transport"]; started: number }, tries = 3): Promise<PaymentRow> {
+  async #signPaid(row: PaymentRow, record: { transport: CallContext["transport"]; started: number }, secret: string | undefined, tries = 3): Promise<PaymentRow> {
     if (!row.payload || !row.responseNonce || !row.transactionHash || !row.readAt) throw new Error("the settled payment has no saved payload");
     const payload = JSON.parse(row.payload);
     if (hashPayload(payload) !== row.payloadHash) throw new Error("the saved payload no longer matches its hash");
-    const signed = await this.#signed(payload, row.responseNonce, { transactionHash: row.transactionHash, authorizationNonce: row.authorizationNonce }, row.readAt);
-    const envelope = JSON.stringify(signed);
+    const before = this.releaser && secret ? await this.releaser.recorded(row.authorizationKey, secret as Hex) : null;
+    const signed = before ? (JSON.parse(before) as CanonicalEnvelope) : await this.#signed(payload, row.responseNonce, { transactionHash: row.transactionHash, authorizationNonce: row.authorizationNonce }, row.readAt);
+    // The form that the keepers record as well, so that one hash names it everywhere.
+    const envelope = canonicalJson(signed);
     const hash = createHash("sha256").update(envelope).digest("hex");
     await this.store.saveCandidate({ hash, paymentId: row.id, envelope, transactionHash: row.transactionHash, expiresAt: Date.parse(signed.attestation.expiresAt) });
     const now = await this.store.findPayment({ id: row.id });
     if (now?.status !== "settled" || (now.transactionHash !== row.transactionHash && !tries)) throw new Error("the payment changed while its response was being signed");
-    if (now.transactionHash !== row.transactionHash) return this.#signPaid(now, record, tries - 1);
+    if (now.transactionHash !== row.transactionHash) return this.#signPaid(now, record, secret, tries - 1);
     return this.#follow(row, await this.payments.decider.decide(registration(row), "response", hash, envelope), record);
   }
 
@@ -336,6 +351,16 @@ export class CanonService {
     return this.store.recordSigned(row.id, candidate.envelope, this.#callRecord(JSON.parse(candidate.envelope), transport, started), candidate.transactionHash);
   }
 
+  /** Gets the signatures of both keepers and the entry in the public register, without which no client accepts a paid response. */
+  async #release(row: PaymentRow, binding: PaymentBinding | undefined, secret: string | undefined): Promise<PaymentRow> {
+    if (!this.releaser || row.status !== "signed" || !row.envelope || row.paidUnits !== null || (row.retainUntil ?? 0) < Date.now()) return row;
+    // Signed before there were keepers. It stays as it is, and is never signed again.
+    if ((JSON.parse(row.envelope) as CanonicalEnvelope).schemaVersion !== SCHEMA_VERSION) return row;
+    if (row.release && (await this.releaser.isPublic(JSON.parse(row.release) as Release))) return row;
+    if (!this.releaser.isBound(row, binding, secret)) throw new CanonError("INVALID_REQUEST", "Send exactly the payment that you made, with the terms that it was made for. Its response is on record");
+    return this.store.recordRelease(row.id, JSON.stringify(await this.releaser.release(row, binding as PaymentBinding, secret as Hex)), row.release);
+  }
+
   /** Sends only what is stored, so every retry gets the same bytes. */
   async #deliver(gate: PaymentGate, row: PaymentRow, request: PaidRequest): Promise<CallResult> {
     if (row.status === "void") throw await gate.voided(row, request);
@@ -350,7 +375,7 @@ export class CanonService {
     const receipt = await this.store.findReceipt({ paymentId: row.id });
     if (!receipt) throw new Error("the signed response has no receipt");
     return {
-      envelope: JSON.parse(row.envelope), receiptId: receipt.call.id,
+      envelope: { ...JSON.parse(row.envelope), ...(row.release && { release: JSON.parse(row.release) }) }, receiptId: receipt.call.id,
       settlement: { success: true, payer: row.payer, transaction: row.transactionHash, network: gate.network, amount: row.amountUnits },
     };
   }
@@ -395,7 +420,7 @@ export class CanonService {
    */
   async #correct({ call, payment }: { call: CallRow; payment: PaymentRow }): Promise<void> {
     // The key that signed the response is gone, so nobody could tie a correction to it.
-    if (call.signer !== this.signer.address) return;
+    if (call.signer !== this.signer.address || call.format !== SCHEMA_VERSION) return;
     const seconds = (ms: number) => `${new Date(ms).toISOString().slice(0, 19)}Z`;
     const unsigned: Omit<Attestation, "signature"> = {
       chainId: this.config.chain.chainId, signer: call.signer, payloadHash: call.payloadHash, nonce: call.nonce, paymentTransactionHash: payment.transactionHash,
@@ -412,17 +437,40 @@ export class CanonService {
   async verify(input: unknown) {
     const { envelope, expectedSigner: wanted } = verifyInput.parse(input);
     // Which of the two it has to be follows from whether it names a payment.
-    const isPaid = (envelope as { attestation?: { paymentTransactionHash?: unknown } }).attestation?.paymentTransactionHash;
+    const isPaid = !!(envelope as { attestation?: { paymentTransactionHash?: unknown } }).attestation?.paymentTransactionHash;
     const expectedSigner = wanted ?? (isPaid ? this.signer : this.#freeSigner).address;
-    const signature: VerificationResult = await verifyCanonicalEnvelope(envelope, expectedSigner);
+    const { release: _, ...signed } = envelope;
+    const isLegacy = envelope.schemaVersion === LEGACY_VERSION;
+    const signature: VerificationResult = await (isLegacy ? checkLegacyAttestation(envelope, expectedSigner) : isPaid ? checkAttestation(signed, expectedSigner) : verifyCanonicalEnvelope(envelope, expectedSigner));
     // The signature covers the hash, nonce and payment, so it identifies one receipt. Two receipts can share a payload.
     const known = signature.checks.signature ? await this.store.findReceipt({ signature: (envelope as unknown as CanonicalEnvelope).attestation.signature }) : null;
     return {
       signature: { ...signature, expectedSigner },
+      /** Whether it counts, by everything that a client can check. CANON's word for it is worth less than your own check. */
+      standing: await this.#standing(envelope, isLegacy, isPaid, signature.valid),
       receiptId: known?.call.id ?? null,
       paymentReceipt: known ? this.#payment(known) : null,
       checkpointProof: known ? await this.checkpoints.prove(known) : null,
     };
+  }
+
+  async #standing(envelope: Record<string, unknown>, isLegacy: boolean, isPaid: boolean, isSigned: boolean): Promise<{ status: string; reason: string | null }> {
+    if (isLegacy) {
+      const archive = (await this.releaser?.rules().catch(() => null))?.at(-1)?.list.terms.archive as Hex | undefined;
+      const text = archive ? await this.releaser!.options.keepers[0].archive(archive).catch(() => null) : null;
+      return archive && text ? verifyArchived(envelope, { text, hash: archive }) : { status: "not on record", reason: "It is in the first format, whose signature alone shows nothing, and there is no archive to compare it with" };
+    }
+    if (!isPaid) return isSigned ? { status: "free", reason: "Nobody paid for it, as it says itself. If you paid, this is not the response to your payment" } : { status: "invalid", reason: "It is not signed as it should be" };
+    if (!this.releaser) return { status: "payment not verified", reason: "This installation has no keepers, so nothing shows the payment" };
+    const checked = await this.releaser.verify(envelope);
+    return { status: checked.status, reason: "reason" in checked ? checked.reason : checked.expired ? "The payment is proven, and the data is too old to act on" : null };
+  }
+
+  /** What anyone needs to check a paid response: every list of the operators with its signatures, and where the keepers are. */
+  async operators() {
+    if (!this.releaser) throw new CanonError("NOT_FOUND", "This installation has no keepers");
+    const { keepers } = this.releaser.options;
+    return { keepers: this.config.env.KEEPER_URLS, lists: await keepers[0].lists().catch(() => keepers[1].lists()).catch((cause) => { throw new CanonError("UPSTREAM_UNAVAILABLE", "No keeper can be reached", { cause }); }) };
   }
 
   #payment({ payment }: Receipt) {
@@ -518,6 +566,7 @@ export class CanonService {
         enforced: env.X402_ENFORCE, protocol: "x402 v2", scheme: "exact (EIP-3009)", network: `eip155:${chain.chainId}`,
         asset: { address: chain.usdg, symbol: "USDG", decimals: 6 }, payTo: env.X402_PAY_TO ?? null,
         confirmations: env.X402_CONFIRMATIONS,
+        keepers: env.KEEPER_URLS ?? null, operatorList: env.OPERATOR_LIST ?? null,
         facilitator: !env.X402_ENFORCE ? null : (env.X402_FACILITATOR_URL ?? "self-hosted"),
       },
       endpoints: ENDPOINTS.map((e) => ({ method: e.method, path: e.path, tool: e.tool, price: amountFromUnits(config.prices[e.path], 6) })),

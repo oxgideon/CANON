@@ -1,4 +1,4 @@
-import { randomNonce, verifyCanonicalEnvelope, verifyMerkleProof } from "@canon/core";
+import { checkAttestation, randomNonce, verifyMerkleProof } from "@canon/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { decodePaymentRequiredHeader, decodePaymentResponseHeader, encodePaymentSignatureHeader } from "@x402/core/http";
@@ -52,7 +52,7 @@ describe("x402 over REST", () => {
     expect(response.status).toBe(200);
     const text = await response.text();
     const envelope = JSON.parse(text);
-    expect((await verifyCanonicalEnvelope(envelope, accounts.oracle.address)).valid).toBe(true);
+    expect((await checkAttestation(envelope, accounts.oracle.address)).valid).toBe(true);
     const settlement = decodePaymentResponseHeader(response.headers.get("payment-response") as string);
     expect(settlement).toMatchObject({ success: true, payer: accounts.payer.address });
     expect((await chain.test.getTransactionReceipt({ hash: settlement.transaction as Hex })).status).toBe("success");
@@ -319,7 +319,7 @@ describe("mcp", () => {
     expect(wrong).toMatchObject({ isError: true, content: [{ text: expect.stringMatching(/PAYMENT_MISMATCH/) }] });
     expect(JSON.stringify([paid, wrong])).not.toContain(_meta["canon/retrieval-nonce"]);
     expect(paid.isError).toBeFalsy();
-    expect((await verifyCanonicalEnvelope(paid.structuredContent, accounts.oracle.address)).valid).toBe(true);
+    expect((await checkAttestation(paid.structuredContent, accounts.oracle.address)).valid).toBe(true);
     expect(paid._meta?.["x402/payment-response"]).toMatchObject({ success: true });
     const report = await client.callTool({ name: "canon_verify_receipt", arguments: { envelope: paid.structuredContent } });
     expect(report.structuredContent).toMatchObject({ signature: { valid: true }, paymentReceipt: { status: "paid" } });

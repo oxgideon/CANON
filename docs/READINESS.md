@@ -4,7 +4,7 @@ Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no m
 
 ## Verdict
 
-**Not ready to launch.** A security review of commit `a244437` found launch blockers. Those are fixed and have regression tests, but some lower findings are still open, refunds are switched off until a real multisig has been tested, and the contracts have not been audited. [Security findings](SECURITY.md) lists each one with its status.
+**Not ready to launch, and not ready for production.** A security review of commit `a244437` found launch blockers. Those are fixed and have regression tests, but some lower findings are still open, refunds are switched off until a real multisig has been tested, the contracts have not been audited, and M11 and M-3 are open. [Security findings](SECURITY.md) lists each one with its status.
 
 ## Verified
 
@@ -62,6 +62,10 @@ What the payment tests cover:
 - Late registration: wrong payments and evidence, a provider that lies or is behind, reorganizations, lost messages, attempts at the same time, and restores of either database or both
 - The payment checker: what a stolen API, a stolen checker and both together can do, each row of the table of what can be void, a provider that lies or is silent, false expiries, recipients and amounts, a response with another key, payment, transaction or price, each case in which something could be stuck, a lost key, a witness that goes back under it, and responses, refunds and voids that race
 - Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
+- The keepers: every field of every signed message changed, another chain, deployment and purpose, stolen keys and lying providers in all 256 combinations, one login that tries to change the journal, and 1,000 payments with a response and a refund at the same moment
+- Rollbacks of the primary database, the witness and each keeper in all 15 combinations, a stop before and after each step, and the way back from each
+- A payer who gets the text with the API, the checker and both of CANON's databases off
+- The changeover, with real responses of the old kind: old records stay the same byte for byte, an old key sells nothing, and old clients sign no new terms. Checked in the API, on the web page and by an agent in a program of its own
 - One payment at two deployments
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
 
@@ -75,7 +79,10 @@ What the payment tests cover:
 - **Two real RPC providers.** Late registration was tested with one local chain behind two addresses, which could each fail or lie, and once with a real payment on mainnet, read twice from the public provider.
 - **The witness at a real provider.** Its tests use Postgres 16 servers on one machine. No managed service, no real network distance and no load has been tested.
 - **The payment checker on a server of its own.** In the tests it ran on the same machine as the API, with two addresses of one local chain.
-- **A managed key service for the API's or the checker's part of the history.** Only a stand-in on the same machine has signed.
+- **Protection against a rollback of everything (M11).** The keepers and the public register ran on one machine, with a local chain. CANON could turn that back. No register is on mainnet, no outside organisation runs a keeper, and no recovery has been rehearsed.
+- **What the public register costs, and how long it takes, under load.** One response took about 123,000 gas on a local chain, and about 2,700 each in a group of 200.
+- **A payout for a response that cannot be read.** The keepers put it on record, and the witness cannot approve it yet.
+- **A managed key service**, for the API, the checker or a keeper. Only a stand-in on the same machine has signed.
 - **Operators' devices.** Only keys in software have signed. No hardware wallet, and no managed key service.
 - **That the operators are different people (M-3)**, and that two RPC providers are independent. Software cannot show either.
 - **A real multisig.** Refunds have only been signed by a mock. This must be done before launch.
@@ -94,6 +101,8 @@ What the payment tests cover:
 | Three operators with a key each on a device of their own, an enrolment officer, and three recovery keys | `OPERATOR_LIST` | Production refuses to start with payments on |
 | A service that holds the key for the API's history, and signs with it | `HISTORY_SIGNER_URL`, `terms.historyKey` | Production refuses to start with payments on |
 | The payment checker on another server than the API, with a login, two RPC providers and a key of its own | `CHECKER_URL`, `CHECKER_TOKEN`, `WITNESS_CHECKER_URL`, `CHECKER_RPC_URL`, `CHECKER_RPC_URL_SECOND`, `CHECKER_SIGNER_URL`, `terms.checker` | Production refuses to start with payments on, and nobody is charged while it is gone |
+| Two keepers at two other administrators, each with a database, a key service and an RPC provider of its own | `KEEPER_URLS`, `terms.register.keepers` | Production refuses to start with payments on, and nobody is charged while one is gone |
+| A public register: a second `CanonRegistry` on mainnet, with a publisher's wallet that holds a little ETH | `terms.register`, `PUBLISHER_PRIVATE_KEY` | The same. Its deployment needs a decision of its own |
 | A key for responses that nobody paid for | `FREE_SIGNER_PRIVATE_KEY` | Production refuses to start with payments on |
 | Proof that the two RPC providers are independent | `rpc` on the list of operators | No new charges in production |
 | Refund wallet: a multisig with at least 3 owners, 2 of whom sign | `terms.refundWallet` on the list of operators | No refunds |

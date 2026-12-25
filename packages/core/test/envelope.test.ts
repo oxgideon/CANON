@@ -8,7 +8,8 @@ import {
 } from "../src/envelope.js";
 import { buildPayload } from "../src/payload.js";
 import { signAttestation, signEnvelope } from "../src/sign.js";
-import { ReplayGuard, attestationTypedData, hashPayload, verifyCanonicalEnvelope, verifyCorrection } from "../src/verify.js";
+import { ReplayGuard, attestationTypedData, checkAttestation, hashPayload, verifyCanonicalEnvelope, verifyCorrection } from "../src/verify.js";
+import { LEGACY_VERSION, checkLegacyAttestation } from "../src/legacy.js";
 
 const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
 const other = privateKeyToAccount(`0x${"22".repeat(32)}`);
@@ -31,7 +32,7 @@ const quote = (change: Partial<HandlerResult> = {}): CanonicalPayload =>
   });
 const sign = (payload: CanonicalPayload, paid: typeof payment | null = payment, key = account) =>
   signEnvelope(payload, { chainId: 4663, nonce: word("ab"), ttlSeconds: 300, payment: paid, now }, key);
-const check = (value: unknown, signer: string = account.address) => verifyCanonicalEnvelope(value, signer, { now });
+const check = (value: unknown, signer: string = account.address) => checkAttestation(value, signer, { now });
 const digestOf = ({ endpoint, attestation }: CanonicalEnvelope) => hashTypedData(attestationTypedData(endpoint, attestation) as never);
 
 describe("envelope verification", () => {
@@ -147,9 +148,13 @@ describe("envelope verification", () => {
     expect((await check(twin)).reason).toMatch(/canonical form/);
   });
   it("reports expiry separately from authenticity, and checks the chain when asked", async () => {
-    const later = await verifyCanonicalEnvelope(envelope, account.address, { now: new Date(now.getTime() + 301_000) });
+    const later = await checkAttestation(envelope, account.address, { now: new Date(now.getTime() + 301_000) });
     expect(later).toMatchObject({ valid: true, expired: true });
-    expect((await verifyCanonicalEnvelope(envelope, account.address, { now, expectedChainId: 1 })).valid).toBe(false);
+    expect((await checkAttestation(envelope, account.address, { now, expectedChainId: 1 })).valid).toBe(false);
+  });
+  it("takes no signature for a payment: a response that names one is refused, however well it is signed", async () => {
+    expect(await verifyCanonicalEnvelope(free, account.address, { now })).toMatchObject({ valid: true, reason: null });
+    expect(await verifyCanonicalEnvelope(envelope, account.address, { now })).toMatchObject({ valid: false, checks: { signature: true, signer: true }, reason: expect.stringMatching(/its signature alone does not prove one/) });
   });
   it("detects replays", () => {
     const guard = new ReplayGuard();
@@ -243,12 +248,12 @@ describe("freshness", () => {
   it("tells whether the data is stale now, apart from when it was fetched", async () => {
     const envelope = await sign(quote({ sources: [source({ maxAgeSeconds: 60 })] }));
     expect(await check(envelope)).toMatchObject({ valid: true, staleNow: false });
-    expect(await verifyCanonicalEnvelope(envelope, account.address, { now: new Date("2026-01-02T03:05:01Z") })).toMatchObject({ valid: true, expired: false, staleNow: true });
+    expect(await checkAttestation(envelope, account.address, { now: new Date("2026-01-02T03:05:01Z") })).toMatchObject({ valid: true, expired: false, staleNow: true });
   });
 });
 
-/** The published `canon/2` format. If this fails, the format has changed: that needs a new version, not a new expectation. */
-describe("envelope format canon/2", () => {
+/** The published formats. If this fails, a format has changed: that needs a new version, not a new expectation. */
+describe("envelope formats", () => {
   it("has exactly these fields", async () => {
     expect(Object.keys(envelopeSchema.shape)).toEqual(["schemaVersion", "endpoint", "sourceType", "request", "sources", "observedAt", "maxAgeSeconds", "isStale", "data", "validation", "attestation"]);
     expect(Object.keys(sourceSchema.shape)).toEqual(["name", "type", "role", "locator", "fetchedAt", "observedAt", "maxAgeSeconds", "latencyMs", "blockNumber", "contentHash"]);
@@ -258,15 +263,29 @@ describe("envelope format canon/2", () => {
     expect(Object.keys(await sign(quote()))).toEqual(Object.keys(envelopeSchema.shape));
   });
   // CanonRegistry.t.sol asserts the same digests and signatures.
-  it("matches the vectors shared with CanonRegistry.t.sol", async () => {
-    const [paid, free] = [await sign(quote()), await sign(quote(), null)];
-    expect([paid.attestation.payloadHash, digestOf(paid), paid.attestation.signature, digestOf(free), free.attestation.signature]).toEqual([
+  it("still reads canon/2, by the vectors shared with CanonRegistry.t.sol, and never takes it for canon/3", async () => {
+    const old = async (paid: typeof payment | null) => {
+      const { attestation: { signature: _, ...unsigned }, ...payload } = await sign(quote(), paid);
+      const before = { ...payload, schemaVersion: LEGACY_VERSION } as unknown as CanonicalPayload;
+      const attestation = { ...unsigned, payloadHash: hashPayload(before) };
+      const typed = attestationTypedData(payload.endpoint, attestation, { name: "CANON", version: "2", chainId: 4663 });
+      return { digest: hashTypedData(typed as never), envelope: { ...before, attestation: { ...attestation, signature: await account.signTypedData(typed as never) } } };
+    };
+    const [paid, free] = [await old(payment), await old(null)];
+    expect([paid.envelope.attestation.payloadHash, paid.digest, paid.envelope.attestation.signature, free.digest, free.envelope.attestation.signature]).toEqual([
       "0x4008673afb3085147ad5ba8377a3626c315fc4c6585325e4def9292aae292039",
       "0x0b888ffe05a5b56bc4b4d49139f9767d6aa68ec3d7d14c13cbaa2d71234e8748",
       "0xb3b5d6ee6045ae61ec4dc176bbf18662dc488b5faaaccc79edfa6162e87097467b42b81a935f3e691387b6d3639c9928104278663c2bf357ff5777bc2a5fff361c",
       "0xd3e5e4c8426ef2b309c031b05a6780438c40b88b9a692f9052810a0cf0aeab03",
       "0x97c0e9a9bfb94a27ee00131b8cfd0a47fe0aa7681b586db0bb49f13c967b3042023d21d8fb722fb953ffd1d31c3fa37a37101d60f1c5d740cf622d4195c8be621c",
     ]);
+    for (const { envelope } of [paid, free]) {
+      expect(await checkLegacyAttestation(envelope, account.address, { now })).toMatchObject({ valid: true });
+      expect((await check(envelope)).checks.schema).toBe(false);
+      // Not even if it says that it is a new one.
+      expect((await check({ ...envelope, schemaVersion: "canon/3" })).valid).toBe(false);
+    }
+    expect((await checkLegacyAttestation(await sign(quote()), account.address, { now })).checks.schema).toBe(false);
   });
   it("matches the example published in docs/ENVELOPE.md", async () => {
     const doc = readFileSync(new URL("../../../docs/ENVELOPE.md", import.meta.url), "utf8");
@@ -276,6 +295,6 @@ describe("envelope format canon/2", () => {
   });
   it("rejects another version, a renamed field and a missing field", async () => {
     const { data, ...rest } = await sign(quote());
-    for (const bad of [{ ...rest, data, schemaVersion: "canon/1" }, { ...rest, payload: data }, rest]) expect((await check(bad)).checks.schema).toBe(false);
+    for (const bad of [{ ...rest, data, schemaVersion: "canon/2" }, { ...rest, payload: data }, rest]) expect((await check(bad)).checks.schema).toBe(false);
   });
 });

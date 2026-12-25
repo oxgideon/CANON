@@ -1,7 +1,8 @@
-import { type ChainContext, CanonError, type OperatorList, REVIEWED_USDG_CODE, TRANSFER_WITH_AUTHORIZATION, authorizedTransfers, canonicalJson, claimOf, contentHash, judge, matchPayment, refundNonce, rpc, usdgCode } from "@canon/core";
+import { type Agreed, type ChainContext, CanonError, type Journal, type KeeperClient, type OperatorList, REVIEWED_USDG_CODE, type RefundRecord, type RegisterEntry, TRANSFER_WITH_AUTHORIZATION, authorizedTransfers, canonicalJson, claimOf, contentHash, createChain, judge, listText, matchPayment, paymentId, readJournal, readRegister, refundNonce, rpc, usdgCode } from "@canon/core";
 import { type Address, type Hex, encodeFunctionData, getAddress, isAddressEqual } from "viem";
-import { type Operators, chainTrust } from "./authority.js";
+import { type Operators, type Pin, chainTrust, parsePin } from "./authority.js";
 import type { Config } from "./config.js";
+import { keepersAt } from "./release.js";
 import { multisigAbi, usdgAbi } from "./contracts.js";
 import type { PaymentRow, RefundRow, Store } from "./db/store.js";
 
@@ -75,6 +76,78 @@ const NOT_FOUND = "No finalized block has this payment, so there is nothing to r
 export const evidenceContent = (original: Original): Hex => contentHash(canonicalJson({ ...original }));
 export const refundContent = (original: Original, wallet: Address, nonce: Hex): Hex => contentHash(canonicalJson({ original: { ...original }, wallet: wallet.toLowerCase(), nonce }));
 
+/** What two operators sign so that both keepers record a refund, before anyone can pay it. */
+export const recordOf = (original: Original, wallet: string, nonce: Hex, epoch: number): RefundRecord => ({
+  key: original.key, payer: original.payer.toLowerCase(), asset: original.asset.toLowerCase(), vault: original.vault.toLowerCase(), amountUnits: original.amountUnits, transactionHash: original.transactionHash, logIndex: original.logIndex, wallet: wallet.toLowerCase(), nonce, epoch,
+});
+
+/** Where the outcomes of payments are on record, and two providers that show the public register. */
+export interface OnRecord {
+  keepers: [KeeperClient, KeeperClient];
+  chains: [ChainContext, ChainContext];
+  pin: Pin;
+}
+/** From an operator's or owner's own settings. Null if they name no keepers. */
+export function recordFrom(config: Config): OnRecord | null {
+  const { KEEPER_URLS, RPC_URL_SECOND, OPERATOR_LIST } = config.env;
+  const pin = parsePin(OPERATOR_LIST ?? "");
+  if (!KEEPER_URLS || !RPC_URL_SECOND || !pin) return null;
+  return { keepers: keepersAt(KEEPER_URLS), pin, chains: [createChain(config.chain), createChain({ ...config.chain, rpcUrl: RPC_URL_SECOND })] };
+}
+/** Both journals, read and checked from the first entry. They have to be the same, and neither may be stopped. */
+export async function readBothJournals({ keepers, pin }: Pick<OnRecord, "keepers" | "pin">): Promise<Journal> {
+  for (let tries = 0; ; tries++) {
+    const [first, second] = await Promise.all(keepers.map((keeper) => readJournal(keeper, pin))).catch((error: Error) => {
+      throw new CanonError("UPSTREAM_UNAVAILABLE", `The journals of the keepers cannot be believed or read: ${error.message}`, { cause: error });
+    }) as [Awaited<ReturnType<typeof readJournal>>, Awaited<ReturnType<typeof readJournal>>];
+    if (first.journal.frozen !== null || second.journal.frozen !== null) throw refuse("The keepers were stopped, so nothing about payments is certain. Nothing can be refunded until two operators let them go on");
+    if (first.state.number === 1 && second.state.number === 2 && first.journal.head === second.journal.head) return first.journal;
+    // One of them can have been read a moment before the other.
+    if (tries >= 5) throw refuse("The two keepers have different histories");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+}
+
+/**
+ * Whether this refund is the one outcome of its payment, for everyone to see. Reads both journals and the whole public
+ * register, from two providers, up to a finalized block. After this no response to the payment can count any more, unless
+ * the payer has shown that it cannot be read.
+ */
+export async function assertRefundPublic(record: OnRecord, original: Original, wallet: Address, list: OperatorList): Promise<void> {
+  const { chains } = record;
+  const [one, two] = chains;
+  if (new URL(one.config.rpcUrl).host === new URL(two.config.rpcUrl).host) throw refuse("It takes two different providers of the chain. Set RPC_URL and RPC_URL_SECOND");
+  const journal = await readBothJournals(record);
+  if (contentHash(listText(journal.list)) !== contentHash(listText(list))) throw refuse("The keepers have another list of operators than you. Look at `operator list`, and use the newest");
+  const payment = paymentId(original.key);
+  const known = journal.known.get(payment);
+  if (!known?.refund) throw refuse(known?.response ? "The keepers have a response on record for this payment, so it is not refunded" : "The keepers have no refund on record for this payment. Two operators have to record it first, with `operator record`");
+  const { statement } = JSON.parse(known.refund.body) as Agreed<RefundRecord>;
+  if (canonicalJson(statement) !== canonicalJson(recordOf(original, wallet, refundNonce(journal.list.deployment, original.key), statement.epoch))) throw refuse("The refund that is on record at the keepers is another one");
+  const tag = journal.tag(payment);
+  const body = contentHash(known.refund.body);
+  const seen: RegisterEntry[][] = [];
+  for (const chain of chains) {
+    await chain.assertChain();
+    const { number } = await rpc(chain.client.getBlock({ blockTag: "finalized" }));
+    const { entries } = await readRegister(chain.client, journal.rules, { toBlock: number }).catch((error: Error) => {
+      throw new CanonError("UPSTREAM_UNAVAILABLE", `The public register cannot be read: ${error.message}`, { cause: error });
+    });
+    const { lost, unexplained } = journal.compare(entries);
+    if (unexplained.length) throw refuse(`Nobody can explain entry ${unexplained[0]} of the public register, so it could hide an outcome of this payment`);
+    if (lost.length) throw refuse(`The public register has outcomes that the keepers do not have, the first in entry ${lost[0]!.id}. Their records went back`);
+    const mine = entries.flatMap(({ id, kind, outcomes }) => outcomes.filter((o) => o.tag === tag).map((o) => ({ id, kind, body: o.body })));
+    const at = mine.findIndex((m) => m.kind === "refund" && m.body === body);
+    if (at < 0) throw refuse("No finalized block has this refund in the public register yet");
+    if (!known.unreadable && mine.slice(0, at).some((m) => m.kind === "response")) throw refuse("The public register has a response to this payment, from before the refund");
+    seen.push(entries);
+  }
+  // One of them can have finalized more. What both show has to be the same.
+  const [a, b] = seen as [RegisterEntry[], RegisterEntry[]];
+  const upTo = Math.min(a.length, b.length);
+  if (canonicalJson(a.slice(0, upTo)) !== canonicalJson(b.slice(0, upTo))) throw refuse("The two providers show different entries of the public register");
+}
+
 /** How long before its authorization expired a payment is searched for. CANON's own terms last 15 minutes at most. */
 const SEARCH_SECONDS = 86_400n;
 
@@ -89,7 +162,14 @@ export class Refunds {
     readonly operators: Pick<Operators, "current" | "refund" | "refunds" | "vaults" | "wallets">,
     /** Only tests on a local chain change this, because its USDG is a stand-in. */
     readonly reviewedCode: Hex = REVIEWED_USDG_CODE,
+    /** The keepers. Without them nothing can be prepared once the operators have named any. */
+    readonly record: OnRecord | null = null,
   ) {}
+
+  #record(): OnRecord {
+    if (!this.record) throw refuse("The operators have named keepers. Set KEEPER_URLS, and RPC_URL and RPC_URL_SECOND to two providers of your own");
+    return this.record;
+  }
 
   async #payment(id: string): Promise<PaymentRow> {
     const payment = await this.store.findPayment({ id });
@@ -199,6 +279,20 @@ export class Refunds {
     return refundContent(original, this.#wallet, refundNonce(this.#list.deployment, original.key));
   }
 
+  /** What two operators sign for the keepers, by this operator's own look at the witness, the chain and both journals. */
+  async statement(key: string): Promise<{ statement: RefundRecord; journal: Journal }> {
+    this.#assertClaims();
+    const [known] = await this.witness("SELECT decision, disproved FROM canon_witness.payment($1)", [key]);
+    const original = await this.original(key);
+    const journal = await readBothJournals(this.#record());
+    const about = journal.known.get(paymentId(key));
+    // The payer showed the whole world that the response on record is none.
+    if (known?.decision !== "refund" && !known?.disproved && !about?.unreadable) throw refuse(`The witness has no decision for a refund of this payment, but ${known?.decision ?? "none"}`);
+    if (about?.refund) throw refuse("The keepers have a refund on record for this payment already");
+    if (about?.response && !about.unreadable) throw refuse("The keepers have a response on record for this payment, so it cannot be refunded");
+    return { statement: recordOf(original, this.#wallet, refundNonce(this.#list.deployment, key), journal.epoch), journal };
+  }
+
   /** The first person. Returns the payment's key, and the hash of what there is to agree to. */
   async request(id: string): Promise<{ key: string; content: Hex }> {
     const payment = await this.#payment(id);
@@ -236,6 +330,7 @@ export class Refunds {
     const original = await this.#assertDue(payment);
     const [requestedBy, approvedBy] = this.#assertAgreed(original) as [string, string];
     await this.#assertUnpaidBefore(original);
+    if (this.#list.terms.register) await assertRefundPublic(this.#record(), original, wallet, this.#list);
     const nonce = refundNonce(this.#list.deployment, payment.authorizationKey);
     let before = await this.store.findRefund(id);
     if (before && !isAddressEqual(before.wallet as Address, wallet)) {
@@ -270,6 +365,7 @@ export class Refunds {
     const original = await this.#assertDue(payment);
     // What the owners signed has to be what was agreed, whatever became of our record since.
     this.#assertAgreed(original);
+    if (this.#list.terms.register) await assertRefundPublic(this.#record(), original, this.#wallet, this.#list);
     if (!isAddressEqual(row.wallet as Address, this.#wallet) || row.nonce !== refundNonce(this.#list.deployment, payment.authorizationKey)) throw refuse("The record of this refund says something else than two people agreed to");
     const typed = this.typedData(payment, row);
     if (row.validBefore <= now()) throw refuse("This expired before it was signed. Prepare it again");
@@ -383,7 +479,7 @@ export class Refunds {
  * What each owner of the multisig checks before signing, with nothing from CANON but the list of operators whose hash
  * they know: that this returns one finalized payment into a vault of CANON, whole, to whoever made it, and only once.
  */
-export async function checkBeforeSigning(chain: ChainContext, list: OperatorList, { key, transactionHash, typed, reviewedCode = REVIEWED_USDG_CODE }: { key: string; transactionHash: Hex; typed: any; reviewedCode?: Hex }): Promise<Original> {
+export async function checkBeforeSigning(chain: ChainContext, list: OperatorList, { key, transactionHash, typed, reviewedCode = REVIEWED_USDG_CODE, record = null }: { key: string; transactionHash: Hex; typed: any; reviewedCode?: Hex; record?: OnRecord | null }): Promise<Original> {
   await chain.assertChain();
   const { client } = chain;
   const parts = /^eip155:(\d+):(0x[0-9a-f]{40}):(0x[0-9a-f]{40}):(0x[0-9a-f]{64})$/.exec(key);
@@ -404,5 +500,10 @@ export async function checkBeforeSigning(chain: ChainContext, list: OperatorList
   for (const [field, value] of Object.entries(expected)) if (String(m?.[field]).toLowerCase() !== value) throw refuse(`${field} is ${m?.[field]}, and should be ${value}`);
   if (!(Number(m.validBefore) > now() && Number(m.validBefore) <= now() + VALID_SECONDS)) throw refuse("It has to expire within a day");
   if (await rpc(client.readContract({ address: asset, abi: usdgAbi, functionName: "authorizationState", args: [wallet, expected.nonce as Hex] }))) throw refuse("This refund was paid already, or its authorization was cancelled");
-  return { key, payer: getAddress(payer), asset: getAddress(asset), vault: paid.to, amountUnits: String(paid.value), transactionHash: receipt.transactionHash, logIndex: paid.logIndex };
+  const original = { key, payer: getAddress(payer), asset: getAddress(asset), vault: paid.to, amountUnits: String(paid.value), transactionHash: receipt.transactionHash, logIndex: paid.logIndex };
+  if (list.terms.register) {
+    if (!record) throw refuse("The operators have named keepers. Set KEEPER_URLS and RPC_URL_SECOND, so that you can see for yourself that no response was recorded for this payment");
+    await assertRefundPublic(record, original, wallet, list);
+  }
+  return original;
 }

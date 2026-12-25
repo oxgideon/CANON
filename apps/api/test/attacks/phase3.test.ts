@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { type CanonicalEnvelope, buildPayload, randomNonce, signEnvelope, verifyCanonicalEnvelope } from "@canon/core";
+import { type CanonicalEnvelope, LEGACY_VERSION, attestationTypedData, buildPayload, checkAttestation, checkLegacyAttestation, hashPayload, randomNonce, signEnvelope } from "@canon/core";
 import { eq, sql } from "drizzle-orm";
 import { type Hex, zeroHash } from "viem";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
@@ -53,6 +53,14 @@ async function forged(ttlSeconds: number) {
   });
   return signEnvelope(payload, { chainId: 4663, ttlSeconds, nonce: randomNonce(), payment: null }, accounts.oracle);
 }
+/** The same in the format before this one, which is the only one that the registry's contract can check. */
+async function forgedBefore(ttlSeconds: number): Promise<CanonicalEnvelope> {
+  const { attestation: { signature: _, ...unsigned }, ...payload } = await forged(ttlSeconds);
+  const before = { ...payload, schemaVersion: LEGACY_VERSION } as unknown as typeof payload;
+  const attestation = { ...unsigned, payloadHash: hashPayload(before) };
+  const signature = await accounts.oracle.signTypedData(attestationTypedData(payload.endpoint, attestation, { name: "CANON", version: "2", chainId: 4663 }) as never);
+  return { ...before, attestation: { ...attestation, signature } };
+}
 const onchain = ({ endpoint, attestation: a }: CanonicalEnvelope, signature = a.signature) =>
   registry("verifyAttestation", [
     { payloadHash: a.payloadHash, endpoint, nonce: a.nonce, paymentTransactionHash: a.paymentTransactionHash ?? zeroHash, paymentAuthorizationNonce: a.paymentAuthorizationNonce ?? zeroHash, issuedAt: BigInt(Date.parse(a.issuedAt) / 1000), expiresAt: BigInt(Date.parse(a.expiresAt) / 1000) },
@@ -60,8 +68,9 @@ const onchain = ({ endpoint, attestation: a }: CanonicalEnvelope, signature = a.
   ]);
 
 openFinding("M7: an envelope must not be valid for decades", /lives for 30 years/, async () => {
-  const envelope = await forged(30 * 365 * 86_400);
-  if ((await verifyCanonicalEnvelope(envelope, accounts.oracle.address)).valid || (await onchain(envelope))) throw new Error("an envelope that lives for 30 years was accepted");
+  const [envelope, before] = [await forged(30 * 365 * 86_400), await forgedBefore(30 * 365 * 86_400)];
+  if (!(await onchain(await forgedBefore(300)))) throw new Error("the registry refuses a genuine one as well");
+  if ((await checkAttestation(envelope, accounts.oracle.address)).valid || (await checkLegacyAttestation(before, accounts.oracle.address)).valid || (await onchain(before))) throw new Error("an envelope that lives for 30 years was accepted");
 });
 
 openFinding("M9: a checkpoint that a reorganization removed must be committed again", /never committed again/, async () => {
@@ -93,10 +102,14 @@ openFinding("M14: a filing that the caller made up must not pass as an SEC check
 });
 
 openFinding("L1: a rewritten signature must get the same answer offchain and onchain", /offchain true, onchain false/, async () => {
-  const envelope = await forged(300);
-  const twin = (envelope.attestation.signature.slice(0, -2) + (envelope.attestation.signature.endsWith("1b") ? "00" : "01")) as Hex;
-  const offchain = (await verifyCanonicalEnvelope({ ...envelope, attestation: { ...envelope.attestation, signature: twin } }, accounts.oracle.address)).valid;
-  const contract = await onchain(envelope, twin);
+  const twinOf = ({ attestation: { signature } }: CanonicalEnvelope) => (signature.slice(0, -2) + (signature.endsWith("1b") ? "00" : "01")) as Hex;
+  const rewritten = (envelope: CanonicalEnvelope) => ({ ...envelope, attestation: { ...envelope.attestation, signature: twinOf(envelope) } });
+  const [envelope, now] = [await forgedBefore(300), await forged(300)];
+  if (!(await onchain(envelope)) || !(await checkLegacyAttestation(envelope, accounts.oracle.address)).valid) throw new Error("the genuine one is not valid in both places");
+  // The registry's contract knows only the format before this one, and says no to every new response.
+  if (await onchain(now)) throw new Error("the registry checks the new format, and nothing says so");
+  const offchain = (await checkLegacyAttestation(rewritten(envelope), accounts.oracle.address)).valid;
+  const contract = await onchain(envelope, twinOf(envelope));
   if (offchain !== contract) throw new Error(`a rewritten signature is valid offchain ${offchain}, onchain ${contract}`);
 });
 
@@ -146,12 +159,13 @@ openFinding("L6: production must not send tokens or trust data over plain http",
     X402_FACILITATOR_TOKEN: "secret", RPC_URL: "https://rpc.example.com", X402_FACILITATOR_URL: "https://facilitator.example.com",
     DATABASE_URL: "postgres://api@db.example.com/canon", WITNESS_DATABASE_URL: "postgres://api@witness.example.org/canon", OPERATOR_LIST: `1:0x${"1".repeat(64)}`, HISTORY_SIGNER_URL: "https://signer.example.net",
     CHECKER_URL: "https://checker.example.net", CHECKER_TOKEN: "t".repeat(32), FREE_SIGNER_PRIVATE_KEY: key(3),
+    KEEPER_URLS: "https://keeper.example.net,https://keeper.example.org",
   };
   loadConfig(production);
-  for (const name of ["RPC_URL", "X402_FACILITATOR_URL", "CHECKER_URL"]) {
+  for (const name of ["RPC_URL", "X402_FACILITATOR_URL", "CHECKER_URL", "KEEPER_URLS"]) {
     const accepted = (() => {
       try {
-        return Boolean(loadConfig({ ...production, [name]: "http://insecure.example.com" }));
+        return Boolean(loadConfig({ ...production, [name]: name === "KEEPER_URLS" ? "http://keeper.example.net,https://keeper.example.org" : "http://insecure.example.com" }));
       } catch {
         return false;
       }

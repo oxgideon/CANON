@@ -89,7 +89,15 @@ export class Server {
     await run("rm", ["-f", join(this.dir, "postmaster.pid")]);
   }
   dump = async (file: string, database = "postgres") => void (await program("pg_dump", ["-h", "127.0.0.1", "-p", String(this.port), "-U", "postgres", "-Fc", "-f", join(this.base, file), database]));
-  restoreDump = async (file: string, database = "postgres") => void (await program("pg_restore", ["-h", "127.0.0.1", "-p", String(this.port), "-U", "postgres", "--clean", "--if-exists", "--single-transaction", "-d", database, join(this.base, file)]));
+  restoreDump = async (file: string, database = "postgres"): Promise<void> => {
+    // Whoever still reads there can stand in its way. All of it is one transaction, so nothing was changed.
+    for (let tries = 1; ; tries++)
+      try {
+        return void (await program("pg_restore", ["-h", "127.0.0.1", "-p", String(this.port), "-U", "postgres", "--clean", "--if-exists", "--single-transaction", "-d", database, join(this.base, file)]));
+      } catch (error) {
+        if (tries === 5 || !/deadlock detected/.test(String(error))) throw error;
+      }
+  };
   url = (login = "postgres", port = this.port, database = "postgres") => `postgres://${login}@127.0.0.1:${port}/${database}`;
   async sql<T = Record<string, unknown>>(text: string, values: unknown[] = [], login = "postgres"): Promise<T[]> {
     const client = new pg.Client({ connectionString: this.url(login) });

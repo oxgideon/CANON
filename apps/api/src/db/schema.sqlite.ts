@@ -46,6 +46,8 @@ export const payments = sqliteTable("payments", {
   readAt: integer("read_at"),
   /** The complete response, kept for 30 days so that a payer who lost the answer can fetch the same bytes again. */
   envelope: text("envelope"),
+  /** What both keepers signed about that response, and where it became public, as JSON. Without it no paid response is sent. */
+  release: text("release"),
   /** When the stored contents are removed, in milliseconds. */
   retainUntil: integer("retain_until"),
   /** Since when operators have to look at it first. `retainUntil` moves by as long as that takes. */
@@ -93,6 +95,8 @@ export const checkpoints = sqliteTable("checkpoints", {
 /** One row per signed response. It holds hashes and the signature, never the contents. */
 export const calls = sqliteTable("calls", {
   id: text("id").primaryKey(),
+  /** The format of the response, which says what its signature covers. */
+  format: text("format").notNull().default("canon/2"),
   endpoint: text("endpoint").notNull(),
   transport: text("transport", { enum: ["rest", "mcp"] }).notNull(),
   payloadHash: text("payload_hash").notNull(),

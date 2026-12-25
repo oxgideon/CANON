@@ -22,8 +22,8 @@ export const MAX_VALIDITY = 90 * DAY;
 const SKEW = 60;
 export const ZERO_HASH: Hex = `0x${"0".repeat(64)}`;
 
-/** What two operators can approve, and what is signed only to start or recover their list. */
-export const ACTIONS = ["confirm", "release", "refund", "close", "void", "resume", "import", "disprove", "list", "start", "recover"] as const;
+/** What two operators can approve, and what is signed only to start or recover their list. The last two are for the keepers. */
+export const ACTIONS = ["confirm", "release", "refund", "close", "void", "resume", "import", "disprove", "list", "start", "recover", "record", "reopen"] as const;
 export type Action = (typeof ACTIONS)[number];
 /** These need the history to be exactly the one that was signed. */
 export const EXACT_ACTIONS: readonly string[] = ["resume", "import", "list", "start", "recover"];
@@ -81,6 +81,22 @@ const list = z.strictObject({
     /** The full price of each endpoint in units, and what the holders of each tier are let off, in hundredths of a percent. */
     prices: z.record(z.string().regex(/^\/v1\/[a-z/]+$/), units),
     discountsBps: z.array(whole.max(10_000)).length(4),
+    /**
+     * Where the outcome of each payment is recorded and made public. From this list on, a response to a paid call counts
+     * only with the signatures of `api`, of the checker and of both keepers, and once `publisher` put it into `contract`.
+     */
+    register: z.strictObject({
+      contract: address,
+      /** The block in which the contract was made, which is where reading starts. */
+      since: whole,
+      publisher: address,
+      keepers: z.tuple([address, address]),
+      api: address,
+      /** Signs what nobody paid for. */
+      free: address,
+    }).optional(),
+    /** Hash of the archive: every response and decision from before there was a journal. It is fixed for good. */
+    archive: hash.optional(),
   }),
   /**
    * What is known about how independent the providers of the chain are. 0: nothing. 1: by their written answers. 2: one
@@ -216,7 +232,7 @@ export async function listProblem(next: OperatorList, previous: OperatorList | n
   if ((how === "start") !== (previous === null)) return "only the first list has none before it";
   for (const field of ["person", "login", "key"] as const) if (!distinct(operators.map((o) => o[field]))) return `two operators have the same ${field}`;
   const others = Object.values(recovery);
-  if (!distinct([...others, ...operators.map(({ key }) => key), ...(terms.checker ? [terms.checker] : []), ...(terms.historyKey ? [terms.historyKey] : [])])) return "one key has two roles";
+  if (!distinct([...others, ...operators.map(({ key }) => key), ...(terms.checker ? [terms.checker] : []), ...(terms.historyKey ? [terms.historyKey] : []), ...(terms.register ? [terms.register.publisher, terms.register.api, terms.register.free, ...terms.register.keepers] : [])])) return "one key has two roles";
   if (operators.some(({ key }) => revoked.some((r) => r.key === key))) return "a key that was revoked cannot come back";
   if (!distinct(revoked.map(({ key }) => key))) return "one key is revoked twice";
   for (const o of operators) {
@@ -234,6 +250,8 @@ export async function listProblem(next: OperatorList, previous: OperatorList | n
   if (next.version !== previous.version + 1 || next.previous !== contentHash(listText(previous))) return "it does not follow the newest list";
   if (next.deployment !== previous.deployment || next.chainId !== previous.chainId) return "it is for another deployment or chain";
   if (previous.terms.historyKey && !terms.historyKey) return "the API has to go on signing its history";
+  if (previous.terms.register && (terms.register?.contract !== previous.terms.register.contract || terms.register.since !== previous.terms.register.since)) return "the public register cannot be left or replaced, because it is what shows that something was lost";
+  if (previous.terms.register && terms.archive !== previous.terms.archive) return "the archive is fixed since there are keepers";
   if (!same(revoked.slice(0, previous.revoked.length), previous.revoked)) return "a revocation cannot be changed";
   const now = revoked.slice(previous.revoked.length);
   for (const r of now) if (r.version !== next.version || !previous.operators.some((o) => o.key === r.key && o.person === r.person)) return `${r.person} cannot be revoked by this list`;

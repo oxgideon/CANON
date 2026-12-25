@@ -18,7 +18,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { type OperatorSession, operatorKey, parsePin, signOrSave } from "../authority.js";
 import { loadConfig } from "../config.js";
 import { openStore } from "../db/store.js";
-import { Refunds, evidenceContent } from "../refunds.js";
+import { Refunds, evidenceContent, recordFrom } from "../refunds.js";
 import { openSession } from "../witness.js";
 
 const config = loadConfig({ ...process.env, X402_ENFORCE: "false", WITNESS_DATABASE_URL: undefined });
@@ -50,7 +50,7 @@ const heldFor = async (key: string): Promise<string | null> => {
   }
 };
 // The stand-in for USDG on a local test chain has other code. Outside one, refunds are refused before this is looked at.
-const make = (session: OperatorSession | null) => new Refunds(config, createChain(config.chain), store, query, session?.operators ?? { current: null, refund: () => null, refunds: [], vaults: [], wallets: [] }, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
+const make = (session: OperatorSession | null) => new Refunds(config, createChain(config.chain), store, query, session?.operators ?? { current: null, refund: () => null, refunds: [], vaults: [], wallets: [] }, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined, recordFrom(config));
 /** Checks who the operators are, and all that they approved. */
 const opened = async () => {
   const pin = parsePin(env.OPERATOR_LIST ?? "");

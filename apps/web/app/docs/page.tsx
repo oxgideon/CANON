@@ -5,7 +5,7 @@ import { Code } from "@/components/code";
 export const metadata: Metadata = { title: "API Docs" };
 
 const ENVELOPE = `{
-  "schemaVersion": "canon/2",
+  "schemaVersion": "canon/3",
   "endpoint": "/v1/quote",
   "sourceType": "web | onchain | inline | mixed",
   "request": { … },       // the request this answers
@@ -20,12 +20,16 @@ const ENVELOPE = `{
     "paymentTransactionHash": "0x…", "paymentAuthorizationNonce": "0x…", // null if free
     "issuedAt": "…", "expiresAt": "…",
     "signature": "0x…"    // EIP-712
-  }
+  },
+  "release": { … }        // paid responses only: what shows that this one counts
 }`;
-const VERIFY = `import { ReplayGuard, verifyCanonicalEnvelope } from "@canon/core/verify";
+const VERIFY = `import { followLists, verifyPaidResponse } from "@canon/core/register";
+import { ReplayGuard } from "@canon/core/verify";
 
-const check = await verifyCanonicalEnvelope(envelope, TRUSTED_SIGNER, { expectedChainId: 4663 });
-if (!check.valid) throw new Error(check.reason);        // forged or altered
+const { lists } = await (await fetch(API_URL + "/v1/operators")).json();
+const rules = await followLists(TRUSTED_LIST, lists);   // { version, hash } from your own configuration
+const check = await verifyPaidResponse(envelope, { rules, client, payer, endpoint }); // client: your own viem client
+if (check.status !== "valid") throw new Error(check.reason); // "invalid", or "payment not verified"
 if (check.expired) throw new Error("too old to act on"); // authentic, but past expiresAt
 if (!replayGuard.accept(envelope)) throw new Error("already used");`;
 const ACCESS = `const timestamp = Math.floor(Date.now() / 1000);
@@ -56,12 +60,13 @@ export default function Page() {
           </section>
           <section id="verify" className="stack">
             <h2>Verification</h2>
-            <p>Verification runs offline. Get the signer address from your own configuration or from the CanonRegistry contract, never from the response you are checking.</p>
+            <p>A paid response counts only if the API, the payment checker and two keepers all signed it, if your own provider of the chain shows the payment, and if the response is in the public register. Whose signatures count follows from the list of operators in your own configuration, never from the response that you are checking.</p>
+            <p>Without a connection to the chain the answer is <code>payment not verified</code>, and never <code>valid</code>. A response that nobody paid for has null payment fields and one signature, by another key: check that one with <code>verifyCanonicalEnvelope</code> from <code>@canon/core/verify</code>. If you paid, do not accept it.</p>
             <Code text={VERIFY} label="verification example" />
             <p>Three separate things can be proven, and none stands in for another:</p>
             <ol className="steps">
-              <li><strong>Signature.</strong> CANON produced this exact response. It does not prove that the source was right.</li>
-              <li><strong>Payment.</strong> A USDG transfer paid for the call. The signature names the transaction, but only the chain proves it.</li>
+              <li><strong>Signatures.</strong> CANON released this exact response. They do not prove that the source was right.</li>
+              <li><strong>Payment.</strong> A USDG transfer paid for the call. The response names the transaction, but only the chain proves it.</li>
               <li><strong>Checkpoint proof.</strong> The receipt was included in a Merkle root committed to the registry.</li>
             </ol>
           </section>

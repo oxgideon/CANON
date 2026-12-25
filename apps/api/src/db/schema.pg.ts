@@ -26,6 +26,7 @@ export const payments = pgTable("payments", {
   responseNonce: text("response_nonce"),
   readAt: integer("read_at"),
   envelope: text("envelope"),
+  release: text("release"),
   retainUntil: integer("retain_until"),
   heldSince: integer("held_since"),
   transactionHash: text("transaction_hash"),
@@ -63,6 +64,7 @@ export const checkpoints = pgTable("checkpoints", {
 
 export const calls = pgTable("calls", {
   id: text("id").primaryKey(),
+  format: text("format").notNull().default("canon/2"),
   endpoint: text("endpoint").notNull(),
   transport: text("transport", { enum: ["rest", "mcp"] }).notNull(),
   payloadHash: text("payload_hash").notNull(),

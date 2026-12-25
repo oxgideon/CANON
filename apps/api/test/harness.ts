@@ -43,7 +43,8 @@ export async function startChain(forkUrl?: string) {
   const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const chain = { id: 4663, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
-  const test = createTestClient({ mode: "anvil", chain, transport: http(rpcUrl, { retryCount: 0, timeout: 60_000 }) }).extend(publicActions);
+  // Without this, a transaction that is not in a block at the first look costs 4 seconds, which many tests do not have.
+  const test = createTestClient({ mode: "anvil", chain, pollingInterval: 50, transport: http(rpcUrl, { retryCount: 0, timeout: 60_000 }) }).extend(publicActions);
   for (let i = 0; ; i++) {
     try {
       await test.getChainId();

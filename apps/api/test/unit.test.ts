@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { parseEnv } from "node:util";
 import { PGlite } from "@electric-sql/pglite";
 import { createClient } from "@libsql/client";
@@ -73,7 +73,7 @@ describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] a
   });
   const call = (issuedAt: number) => ({
     endpoint: "/v1/quote", transport: "rest" as const, payloadHash: "same for all", nonce: randomUUID(), signer: "0xs", signature: randomUUID(), issuedAt, expiresAt: issuedAt + 1000,
-    isStale: false, latencyMs: 1, paymentId: null,
+    isStale: false, latencyMs: 1, paymentId: null, format: "canon/3",
   });
   const content = (n = "1") => ({ payload: `{"n":${n}}`, payloadHash: `ph${n}`, responseNonce: `rn${n}`, readAt: 1, clientNonce: false });
   const transfer = (tx = "0x1", transferLogIndex = 1) => ({ transactionHash: tx, transferLogIndex, blockNumber: "9" });
@@ -336,6 +336,21 @@ describe("migration from canon/1", () => {
     expect(payments.map((p) => Number(p.valid_before))).toEqual([4600, 4600, 4600, 4600]);
     const calls = await db.exec("SELECT endpoint, is_stale, payload_hash, signature, payment_id FROM calls ORDER BY id");
     expect(calls.map((c) => [c.endpoint, Boolean(c.is_stale), c.payload_hash, c.signature, c.payment_id])).toEqual([["/v1/quote", false, "p1", "g1", "paid"], ["/v1/normalize", true, "p2", "g2", null]]);
+    await db.close();
+  });
+  it.each(["sqlite", "pg"] as const)("0012 changes nothing that an older record says, and calls it what it is, on %s", async (dialect) => {
+    const db = await run[dialect]();
+    const names = readdirSync(new URL(`../migrations/${dialect}`, import.meta.url)).filter((name) => name.endsWith(".sql")).sort();
+    const last = names.indexOf("0012_keepers.sql");
+    expect(last).toBe(12);
+    for (const statement of [...file(dialect, names[0]!), ...seed, ...names.slice(1, last).flatMap((name) => file(dialect, name))]) if (statement.trim()) await db.exec(statement);
+    const all = async () => ({ calls: await db.exec("SELECT * FROM calls ORDER BY id"), payments: await db.exec("SELECT * FROM payments ORDER BY id") });
+    const before = await all();
+    expect([before.calls.length, before.payments.length]).toEqual([2, 4]);
+    for (const statement of file(dialect, names[last]!)) await db.exec(statement);
+    const after = await all();
+    expect(after.calls.map(({ format, ...rest }) => (expect(format).toBe("canon/2"), { ...rest }))).toEqual(before.calls.map((row) => ({ ...row })));
+    expect(after.payments.map(({ release, ...rest }) => (expect(release).toBeNull(), { ...rest }))).toEqual(before.payments.map((row) => ({ ...row })));
     await db.close();
   });
 });

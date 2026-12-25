@@ -10,19 +10,20 @@ REST routes and MCP tools both call `CanonService.call` (`apps/api/src/service.t
 4. Save the exact payload and its hash.
 5. Submit the payment, then wait until the chain shows it at the required depth.
 6. Sign the saved payload, have the witness record that this exact response is the one outcome of the payment, and save it together with its receipt.
-7. Return the saved response.
+7. Have both [keepers](#the-keepers) record the same outcome, and wait until it is in the public register.
+8. Return the saved response, with what they signed.
 
 A free call does steps 1 and 3, signs, records the receipt and returns.
 
-## Envelope (`canon/2`)
+## Envelope (`canon/3`)
 
 [Canonical envelope](ENVELOPE.md) lists every field, the signing rules, and what a signature does and does not prove. The design choices behind it:
 
 - `request` and `endpoint` are signed, so an answer cannot be presented as the answer to a different question.
 - The payment is in the signed attestation, not in the payload. That is what lets the payload be fixed before the payment exists.
-- The domain has no `verifyingContract`, so replacing the registry does not invalidate envelopes. `CanonRegistry.verifyAttestation` checks the same signature onchain.
+- The domain has no `verifyingContract`, so replacing the registry does not invalidate envelopes. The registry's own `verifyAttestation` knows only `canon/2`, and cannot check `canon/3`.
 - JSON numbers may only be safe integers. Everything else is a decimal string, so no language loses precision.
-- `valid` means authentic. `expired` and `staleNow` are reported separately, because an old response is still genuine.
+- For a free response `valid` means authentic. A paid one is `valid` only with what the keepers and the register say, and with the payment on the chain. `expired` and `staleNow` are reported separately, because an old response is still genuine.
 
 A caller can send its own nonce in `X-Canon-Nonce`, which proves the response was made for that request. Each such nonce works once. Clients can reject repeats with `ReplayGuard`.
 
@@ -30,7 +31,8 @@ A caller can send its own nonce in `X-Canon-Nonce`, which proves the response wa
 
 | Proof | Shows | Does not show |
 | --- | --- | --- |
-| Signature | CANON produced exactly this response | That the source was right |
+| Signature | The holder of CANON's key signed exactly this response | That the source was right, or that anyone paid |
+| `release`, checked with your own RPC | The call was paid for, and this response is the payment's one outcome | That the source was right |
 | Payment receipt | A USDG transfer paid for the call | Anything about the data |
 | Checkpoint proof | The receipt is in a Merkle root committed onchain | That the data was right |
 
@@ -62,7 +64,7 @@ Event order only decides which transfer belongs to the authorization. It is neve
 
 Steps 2 to 5 are database constraints or conditional updates, so they hold across crashes, concurrent requests and API instances that share a database. Two things need more than that:
 
-- **Another deployment** with the same `X402_PAY_TO` has another database. So the payment nonce is not random: it is a hash over the API's address, the deployment's id, its current epoch, the request, and the hash of the client's secret. A payment made for one deployment is refused by every other, before anything is charged. `paymentNonce` in `packages/core/src/chain/x402.ts` defines it, and `createCanonPayment` in `@canon/core/pay` makes such a payment. Ordinary x402 clients choose a random nonce, so they are refused without a charge.
+- **Another deployment** with the same `X402_PAY_TO` has another database. So the payment nonce is not random: it is a hash over the API's address, the deployment's id, its current epoch, and the client's secret. A payment made for one deployment is refused by every other, before anything is charged. `paymentNonce` in `packages/core/src/chain/x402.ts` defines it, and `createCanonPayment` in `@canon/core/pay` makes such a payment. Ordinary x402 clients choose a random nonce, so they are refused without a charge.
 - **A database that goes back in time**, through a restore or a failover, forgets what it decided. [The witness](#the-witness) is for that.
 
 ## The witness
@@ -125,8 +127,44 @@ Whatever is not certain waits: a provider that does not answer, two that contrad
 | The API is gone or stolen | Operators `freeze`. Two of them release a payment and give up its response, the checker confirms that it was paid, and a refund is due |
 | The API registered something false | The facts are those of the chain. No response is confirmed for other terms, and what came in can be refunded |
 | The checker is stolen, with its key | It can confirm only what is proposed. It can state a false fact about a payment, which nobody can change afterwards. `operator audit` compares every decision with the chain, and finds a false one **afterwards** |
-| **The API and the checker are both stolen**, with their keys | They can decide falsely. They can release no held payment and approve no refund, because that takes two operators. A client cannot tell yet that such a response was never paid for |
+| **The API and the checker are both stolen**, with their keys | They can decide falsely. They can release no held payment and approve no refund, because that takes two operators. The [keepers](#the-keepers) and every client look for the payment themselves, so an unpaid response still does not count |
 | The witness goes back in time | The checker stops for good, like the API |
+
+### The keepers
+
+`apps/keeper` is the last step before a paid response counts. Two of them run apart from each other and from everything else, each with its own database, key and RPC provider. They exist because everything above is CANON's: whoever holds the API and the checker, or puts both databases back, could otherwise sell what nobody paid for, or decide twice.
+
+```
+API signs a proposal → checker looks and confirms → keeper 1 looks, records and signs
+    → keeper 2 looks, records the same and signs → public register → the payer gets the response
+```
+
+Each keeper has a **journal**: a chain of entries in which one payment has one outcome, `response` or `refund`, for ever. The first keeper decides the order. The second one takes over nothing unchecked: it checks every signature and looks for the payment at its own provider. Its table refuses a second outcome too, and the service's login can change and delete nothing.
+
+| Rule | What it prevents |
+| --- | --- |
+| A keeper checks the signatures of the API and the checker, **and** finds one exact transfer: this nonce, this payer, a vault and a price that two operators approved | An API and a checker that were both taken over, and sell what was not paid for |
+| A refund goes on record only with the signatures of two operators, and only if there is no response. The tools prepare no refund that is not on record at both keepers and in the register | A response and a refund for the same payment |
+| Every outcome goes into the **public register**, and the first entry counts. The keepers compare it with their own records at each start and before they sign. If one is missing, they stop | Both databases of CANON's and both keepers going back to an earlier state, unnoticed |
+| The checker compares the keepers with the witness, and signs how far they were | Keepers and witness that drift apart |
+| Every message names the chain, the deployment, its purpose, a one-time number and its time | A signature that is used for something else |
+| The text is encrypted with the payer's retrieval nonce | A keeper that reads responses, or gives them to somebody else |
+| Whoever paid can show both keepers a text that nobody can open, by giving its secret away. Then a refund can go on record | A payer who got nothing readable, and can never get anything else |
+| Going on after a stop takes two operators **and** the checker, about exactly these positions and outcomes | Somebody who puts records back, and lets the keepers forget the rest |
+| Nobody new is charged unless both keepers answer | A payment whose response cannot be released |
+
+**The public register** is a `CanonRegistry` of its own, with the code that is in this repository. It numbers each entry and takes the same root only once. Responses go in together, up to 200 at a time, and each refund alone, under a root that there can be only once. What an entry is about follows the call, so everyone can read it from the chain, and it shows tags instead of payers. The publisher's key pays the gas and has no other power: with a stolen one, somebody can stop everything and make nothing count.
+
+| What fails | What happens |
+| --- | --- |
+| One keeper, or the register | Nobody new is charged. Payments that were made wait, and are answered later |
+| One keeper goes back in time | It takes over from the other what it lost |
+| Both go back | They see in the register what they lost, and stop. The register shows **which** payment had an outcome, and not the text. If both lost it, that payment can get no second outcome. The payer's own copy stays valid |
+| A reorganization takes an entry out of the register | The first keeper reads the register again and puts it in again. The payer repeats the request, or asks the keepers, and gets the same response with its new place |
+| The API, the checker and CANON's databases are gone | The payer gets the text from the keepers with `recoverResponse` |
+| The witness and the primary database lost a decision that the keepers have | The checker stops the keepers. After operators looked, the API gets the same response back from them, and the checker confirms no other |
+
+**What they cannot do.** They look at the payment, and not at the data. If both use providers that lie, they believe them; the client's own provider is then the last check. Two keepers under one administrator are one. And a register protects only if CANON cannot turn its chain back. **So far there has been only a local chain, and that shows the logic and not the protection.**
 
 ### Payment states
 
@@ -246,4 +284,4 @@ None of them can be upgraded or paused.
 
 ## Database
 
-Drizzle with SQLite by default, or Postgres if `DATABASE_URL` starts with `postgres`. Each has its own migrations, which run at startup, and the storage tests run on both. Contents of free responses are not stored. Paid ones are stored as plain text for as long as [Retention](#retention) says.
+Drizzle with SQLite by default, or Postgres if `DATABASE_URL` starts with `postgres`. Each has its own migrations, which run at startup, and the storage tests run on both. Contents of free responses are not stored. Paid ones are stored as plain text for as long as [Retention](#retention) says. The keepers keep them encrypted, and for good.

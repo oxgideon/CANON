@@ -87,6 +87,13 @@ const schema = z.object({
   CHECKER_URL: optional(httpUrl),
   CHECKER_TOKEN: optional(z.string().min(32, "must have at least 32 characters")),
 
+  // The two keepers, first and second, who record the outcome of each payment: see apps/keeper.
+  KEEPER_URLS: optional(z.string().transform((text, ctx): [string, string] => {
+    const urls = text.split(",").map((url) => url.trim().replace(/\/$/, ""));
+    if (urls.length !== 2 || urls.some((url) => !URL.canParse(url) || !/^https?:$/.test(new URL(url).protocol))) ctx.addIssue({ code: "custom", message: "must be two URLs with a comma between them" });
+    return urls as [string, string];
+  })),
+
   X402_ENFORCE: withDefault(flag, "false"),
   X402_PAY_TO: optional(address),
   X402_FACILITATOR_URL: optional(httpUrl),
@@ -158,6 +165,9 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
   if (env.X402_ENFORCE && env.WITNESS_DATABASE_URL && !env.OPERATOR_LIST) problems.push("OPERATOR_LIST: required with WITNESS_DATABASE_URL, because the witness cannot check who its operators are");
   if (env.X402_ENFORCE && env.WITNESS_DATABASE_URL && !env.HISTORY_PRIVATE_KEY === !env.HISTORY_SIGNER_URL) problems.push("HISTORY_SIGNER_URL or HISTORY_PRIVATE_KEY: set exactly one with WITNESS_DATABASE_URL");
   if (env.X402_ENFORCE && env.WITNESS_DATABASE_URL && !(env.CHECKER_URL && env.CHECKER_TOKEN)) problems.push("CHECKER_URL and CHECKER_TOKEN: required with WITNESS_DATABASE_URL, because the API cannot decide anything alone");
+  if (env.KEEPER_URLS && sameServer(...env.KEEPER_URLS)) problems.push("KEEPER_URLS: must be two keepers, on two servers");
+  if (env.X402_ENFORCE && env.KEEPER_URLS && !env.WITNESS_DATABASE_URL) problems.push("KEEPER_URLS: needs WITNESS_DATABASE_URL, because the keepers record what was decided there");
+  if (env.X402_ENFORCE && env.KEEPER_URLS && !env.ORACLE_PRIVATE_KEY) problems.push("KEEPER_URLS: needs ORACLE_PRIVATE_KEY, because the operators approve its address");
   if (env.HISTORY_PRIVATE_KEY && [env.ORACLE_PRIVATE_KEY, env.CHECKPOINT_PRIVATE_KEY, env.X402_FACILITATOR_PRIVATE_KEY].some((key) => key?.toLowerCase() === env.HISTORY_PRIVATE_KEY?.toLowerCase())) problems.push("HISTORY_PRIVATE_KEY: must be a key of its own");
   if (env.FREE_SIGNER_PRIVATE_KEY && [env.ORACLE_PRIVATE_KEY, env.CHECKPOINT_PRIVATE_KEY, env.X402_FACILITATOR_PRIVATE_KEY, env.HISTORY_PRIVATE_KEY].some((key) => key?.toLowerCase() === env.FREE_SIGNER_PRIVATE_KEY?.toLowerCase())) problems.push("FREE_SIGNER_PRIVATE_KEY: must be a key of its own");
   // The gas wallet's nonces are planned ahead, so nothing else may send transactions from it.
@@ -173,6 +183,8 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     if (!env.ORACLE_PRIVATE_KEY) problems.push("ORACLE_PRIVATE_KEY: required in production");
     if (env.X402_ENFORCE && !env.FREE_SIGNER_PRIVATE_KEY) problems.push("FREE_SIGNER_PRIVATE_KEY: required in production when X402_ENFORCE=true");
     if (env.CHECKER_URL && !env.CHECKER_URL.startsWith("https://")) problems.push("CHECKER_URL: an https URL is required in production");
+    if (env.X402_ENFORCE && !env.KEEPER_URLS) problems.push("KEEPER_URLS: required in production when X402_ENFORCE=true, because no paid response counts without both keepers");
+    if (env.KEEPER_URLS?.some((url) => !url.startsWith("https://"))) problems.push("KEEPER_URLS: https URLs are required in production");
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) problems.push("WITNESS_DATABASE_URL: required in production when X402_ENFORCE=true");
     if (env.WITNESS_DATABASE_URL && !env.DATABASE_URL.startsWith("postgres")) problems.push("DATABASE_URL: must be Postgres in production when payments are on");
     if (env.WITNESS_DATABASE_URL && sameServer(env.WITNESS_DATABASE_URL, env.DATABASE_URL)) problems.push("WITNESS_DATABASE_URL: must not be on the same server as DATABASE_URL, or one failure affects both");

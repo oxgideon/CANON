@@ -12,6 +12,7 @@ import { type Witness, localSigner } from "../../src/witness.js";
 import { Server, installWitness } from "./cluster.js";
 import { spawnCli } from "./cli.js";
 import * as operators from "./operators.js";
+import { FREE_KEY, type Keepers, createKeepers, deployRegister } from "./keepers.js";
 import { startProxy } from "./proxy.js";
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -47,7 +48,7 @@ export async function putBack(witness: (login: string) => string, primary: strin
   return done;
 }
 
-export async function createWorld({ standby = false } = {}) {
+export async function createWorld({ standby = false, keepers: withKeepers = false } = {}) {
   const [chain, primary, witness] = await Promise.all([
     startChain(),
     Server.create(),
@@ -63,7 +64,8 @@ export async function createWorld({ standby = false } = {}) {
   const proxy = await startProxy(witness.port);
   const owners = [accounts.deployer, accounts.oracle, accounts.stranger].map((o) => o.address);
   const refundWallet = await chain.deploy("Fixtures", "MockMultisig", [owners, 2n]);
-  const list = await operators.start((text, values, login) => witness.sql(text, values, login), { vaults: [chain.vault.toLowerCase() as `0x${string}`], refundWallet: refundWallet.toLowerCase() as `0x${string}` });
+  const list = await operators.start((text, values, login) => witness.sql(text, values, login), { vaults: [chain.vault.toLowerCase() as `0x${string}`], refundWallet: refundWallet.toLowerCase() as `0x${string}`, ...(withKeepers && { register: await deployRegister(chain) }) });
+  const keepers: Keepers | null = withKeepers ? await createKeepers(chain, list) : null;
   const checkerProxy = await startProxy(witness.port);
   const TOKEN = "test-token-of-the-checker-0123456789";
   const chainAt = (rpcUrl: string) => createChain({ ...loadConfig({}).chain, rpcUrl });
@@ -75,7 +77,7 @@ export async function createWorld({ standby = false } = {}) {
   const startChecker = async (more: Partial<Options> = {}) => {
     const checker = new Checker({
       witnessUrl: `postgres://checker@127.0.0.1:${checkerProxy.port}/postgres`, pin: operators.pinOf(list), signer: localSigner(operators.checkerKey), chains: [chainAt(chain.rpcUrl), chainAt(chain.rpcUrl.replace("127.0.0.1", "localhost"))],
-      responseSigner: accounts.oracle.address.toLowerCase() as `0x${string}`, confirmations: 1, production: false, log: { info: say("info"), warn: say("warn"), error: say("error") }, code, pace: { beat: 400, work: 400, retry: 400 }, ...more,
+      responseSigner: accounts.oracle.address.toLowerCase() as `0x${string}`, confirmations: 1, production: false, log: { info: say("info"), warn: say("warn"), error: say("error") }, code, pace: { beat: 400, work: 400, retry: 400, compare: 400 }, keepers: keepers && keepers.clients, ...more,
     });
     const server = createCheckerServer(checker, TOKEN);
     // Always at the same address, so that an API which runs already finds the next one.
@@ -95,12 +97,17 @@ export async function createWorld({ standby = false } = {}) {
   const env: Record<string, string> = {
     CHECKER_URL: checking.url, CHECKER_TOKEN: TOKEN,
     RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4), TIER_RATE_LIMITS: "9000,9000,9000,9000",
+    ...(keepers && { KEEPER_URLS: keepers.urls.join(), FREE_SIGNER_PRIVATE_KEY: FREE_KEY }),
     DATABASE_URL: primary.url(), WITNESS_DATABASE_URL: `postgres://api@127.0.0.1:${proxy.port}/postgres`, OPERATOR_LIST: operators.pinText(list), HISTORY_PRIVATE_KEY: operators.HISTORY_KEY,
   };
   const apis = new Set<Api>();
   const seen = new Map<string, { payment: Payment; bodies: Set<string>; statuses: string[] }>();
   const world = {
     code, checkerProxy, heard,
+    get keepers(): Keepers {
+      if (!keepers) throw new Error("this world has no keepers");
+      return keepers;
+    },
     get checker() {
       return checking;
     },
@@ -181,6 +188,7 @@ export async function createWorld({ standby = false } = {}) {
     async close(): Promise<void> {
       await Promise.all([...apis].map((api) => api.close().catch(() => {})));
       await checking?.stop();
+      await keepers?.close();
       proxy.close();
       checkerProxy.close();
       await Promise.all([primary.destroy(), witness.destroy()]);

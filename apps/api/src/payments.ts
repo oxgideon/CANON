@@ -121,6 +121,8 @@ export class PaymentGate {
     readonly store: Store,
     readonly decider: Decider,
     readonly log: FastifyBaseLogger,
+    /** The keepers, without whom no response would count. */
+    readonly keepers: { ready(): Promise<void> } | null = null,
   ) {
     const { env } = config;
     this.network = `eip155:${config.chain.chainId}`;
@@ -182,13 +184,13 @@ export class PaymentGate {
   }
 
   /** What a payment has to name to be taken here. */
-  async #binding(): Promise<PaymentBinding> {
+  async binding(): Promise<PaymentBinding> {
     const { id, epoch } = await this.decider.identity();
     return { scheme: PAYMENT_SCHEME, api: this.config.publicUrl, deployment: id, epoch };
   }
 
   async #requirements(units: bigint, payTo: string): Promise<PaymentRequirements[]> {
-    const canon = await this.#binding();
+    const canon = await this.binding();
     return this.#server.buildPaymentRequirements({
       scheme: "exact",
       network: this.network,
@@ -204,6 +206,7 @@ export class PaymentGate {
 
   async #demand(input: Pick<PaidRequest, "units" | "url" | "description">, error: string): Promise<PaymentRequiredError> {
     await this.ready();
+    await this.keepers?.ready();
     const accepts = await this.#requirements(input.units, this.#payTo);
     return new PaymentRequiredError(
       await this.#server.createPaymentRequiredResponse(accepts, { url: input.url, description: input.description, mimeType: "application/json" }, error),
@@ -217,6 +220,9 @@ export class PaymentGate {
     const parsed = authorizationSchema.safeParse((payment as PaymentPayload | undefined)?.payload);
     return parsed.success ? { key: this.#key(parsed.data.authorization.from, parsed.data.authorization.nonce), signatureHash: hashSignature(parsed.data.signature) } : null;
   }
+
+  /** What a payment was made for, as its payer says. The nonce of the payment shows whether that is true. */
+  boundTo = (payment: PaymentPayload): PaymentBinding | undefined => payment.accepted?.extra?.canon as PaymentBinding | undefined;
 
   /** The payment on record that this request holds, if there is still something to do or to collect. Proves nothing yet. */
   async collectable(payment: unknown): Promise<PaymentRow | null> {
@@ -261,9 +267,10 @@ export class PaymentGate {
       if (input.units === 0n) return null;
       const refuse = (reason: string) => this.#demand(input, reason);
       await this.ready();
+      await this.keepers?.ready();
       if (!isAddressEqual(authorization.to, this.#payTo)) throw await refuse("The payment does not match the current terms");
       if (!(await this.#genuine(signature as Hex, authorization))) throw await refuse("The payment signature is not valid");
-      const binding = await this.#binding();
+      const binding = await this.binding();
       const requirements = this.#server.findMatchingRequirements(await this.#requirements(input.units, this.#payTo), payload);
       const bound = paymentNonce(binding, retrievalNonce) === nonce;
       if (!bound || !requirements || authorization.value !== input.units) {
@@ -312,7 +319,7 @@ export class PaymentGate {
     const held = await this.store.lease(row.id, lease);
     if (!held) throw new CanonError("PAYMENT_IN_PROGRESS", "This payment is being processed; retry shortly with the same payment");
     const session = this.#hold(held, payload, lease);
-    const isBound = await this.#binding().then((binding) => paymentNonce(binding, retrievalNonce) === nonce).catch(async (error) => {
+    const isBound = await this.binding().then((binding) => paymentNonce(binding, retrievalNonce) === nonce).catch(async (error) => {
       await session.release();
       throw error;
     });
@@ -537,6 +544,7 @@ export class PaymentGate {
           const [requirements] = await this.#requirements(BigInt(row.amountUnits), row.payTo);
           // Do not take money while it could not be decided what to give for it.
           await this.decider.ready();
+          await this.keepers?.ready();
           const result = await this.#server.settlePayment(payload, requirements as PaymentRequirements);
           if (result.success && /^0x[0-9a-fA-F]{64}$/.test(result.transaction)) hint = result.transaction as Hex;
           else reason = result.errorReason ?? "";

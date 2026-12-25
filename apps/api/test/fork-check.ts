@@ -2,7 +2,7 @@
  * Pays for a call with the real USDG contract, on a private local copy of Robinhood Chain, then checkpoints the
  * receipt. Reads mainnet but sends nothing to it: every transaction stays in the local copy.
  */
-import { DEFAULT_EQUITIES, type OperatorList, REVIEWED_USDG_CODE, claimOf, createChain, judge, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
+import { DEFAULT_EQUITIES, type OperatorList, REVIEWED_USDG_CODE, claimOf, createChain, judge, randomNonce, readDex, useEnvironmentProxy, checkAttestation, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { type Address, type Hex, concat, createWalletClient, erc20Abi, http, toEventSelector } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -51,7 +51,7 @@ try {
   const text = await paid.text();
   ensure(paid.status === 200, `paid call failed: ${text}`);
   const body = JSON.parse(text);
-  ensure((await verifyCanonicalEnvelope(body, accounts.oracle.address)).valid, "the paid response does not verify");
+  ensure((await checkAttestation(body, accounts.oracle.address)).valid, "the paid response does not verify");
   const vaultBalance = () => chain.test.readContract({ address: USDG, abi: erc20Abi, functionName: "balanceOf", args: [chain.vault] });
   const received = await vaultBalance();
   ensure(received === BigInt(required.accepts[0]!.amount), `the fee vault received ${received}`);

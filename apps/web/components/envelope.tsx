@@ -1,41 +1,39 @@
 "use client";
-import { type CanonicalEnvelope, type VerificationResult, verifyCanonicalEnvelope } from "@canon/core/verify";
+import type { CanonicalEnvelope } from "@canon/core/verify";
 import { useEffect, useState } from "react";
-import { type Info, PINNED_SIGNER, short, useApi } from "@/lib/api";
+import { PINNED_SIGNER, short } from "@/lib/api";
+import { type Checked, checkResponse } from "@/lib/pay";
 import { Code } from "./code";
 import { Freshness } from "./receipts";
 
-/** Shows a response, with its signature checked in this browser rather than by the API. */
+/** Shows a response, checked in this browser rather than by the API. */
 export function EnvelopeView({ envelope }: { envelope: CanonicalEnvelope }) {
-  const { data: info, error } = useApi<Info>(PINNED_SIGNER ? null : "/v1/oracle/info");
-  const signer = PINNED_SIGNER ?? info?.signer.address;
-  const [result, setResult] = useState<VerificationResult | null>(null);
+  const [result, setResult] = useState<Checked | null>(null);
+  const [error, setError] = useState(false);
   const { attestation } = envelope;
   const [full, setFull] = useState(false);
   useEffect(() => {
-    if (!signer) return;
     let current = true;
-    const check = () => verifyCanonicalEnvelope(envelope, signer).then((r) => current && setResult(r));
+    const check = () => checkResponse(envelope).then((r) => current && setResult(r), () => current && setError(true));
     setResult(null);
     void check();
-    const timer = setInterval(check, 5000); // expiry changes while the page is open
+    const timer = setInterval(check, envelope.attestation.paymentTransactionHash ? 60_000 : 5_000); // expiry changes while the page is open
     return () => {
       current = false;
       clearInterval(timer);
     };
-  }, [envelope, signer]);
+  }, [envelope]);
 
   return (
     <div className="stack">
       <div className="badges" role="status">
-        {!result ? <span className="badge">{error ? "Signer unknown, not checked" : "Checking signature…"}</span>
-          : result.valid ? <span className="badge good">Signature verified</span> : <span className="badge bad">Signature invalid</span>}
+        {!result ? <span className="badge">{error ? "Not checked" : "Checking…"}</span> : <span className={`badge ${result.tone}`}>{result.label}</span>}
         <Freshness stale={envelope.isStale || Boolean(result?.staleNow)} />
         {result?.expired && <span className="badge warn">Expired</span>}
       </div>
-      {result && !result.valid && <p className="notice bad">{result.reason}</p>}
+      {result?.reason && <p className={`notice ${result.tone}`}>{result.reason}</p>}
       <dl className="facts">
-        <dt>Signer</dt><dd className="mono" title={attestation.signer}>{short(attestation.signer, 8, 6)} <span className="muted">({PINNED_SIGNER ? "pinned in this app" : "as published by this API"})</span></dd>
+        <dt>Signer</dt><dd className="mono" title={attestation.signer}>{short(attestation.signer, 8, 6)} <span className="muted">({attestation.paymentTransactionHash ? "as the response says" : PINNED_SIGNER ? "pinned in this app" : "as published by this API"})</span></dd>
         <dt>Payload hash</dt><dd className="mono" title={attestation.payloadHash}>{short(attestation.payloadHash, 10, 8)}</dd>
         <dt>Payment</dt><dd className="mono" title={attestation.paymentTransactionHash ?? undefined}>{attestation.paymentTransactionHash ? short(attestation.paymentTransactionHash, 10, 8) : "None"}</dd>
         <dt>Source</dt><dd>{envelope.sources.map((s) => s.name).join(", ")}, {envelope.sources.at(-1)?.latencyMs} ms{envelope.sources[0]?.blockNumber ? `, block ${envelope.sources[0].blockNumber}` : ""}</dd>

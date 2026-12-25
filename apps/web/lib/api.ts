@@ -4,7 +4,7 @@ import type { PaymentRequired } from "@x402/core/types";
 import { useCallback, useEffect, useState } from "react";
 
 export const API_URL = (process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000").replace(/\/$/, "");
-/** A signer set at build time is a stronger check than asking the API which signer to trust. */
+/** Who signs the responses that nobody paid for. Set at build time, it is a stronger check than asking the API. */
 export const PINNED_SIGNER = process.env.NEXT_PUBLIC_CANON_SIGNER || null;
 
 export interface Amount { decimal: string; units: string; decimals: number }
@@ -19,7 +19,7 @@ export interface Stats {
   checkpoint: { status: "ok" | "not_configured" | "unavailable"; latest: { id: string; root: string; leafCount: number; committedAt: string } | null };
 }
 export interface Info {
-  signer: { address: string; authorizedOnchain: boolean | null };
+  signer: { address: string; free: string; authorizedOnchain: boolean | null };
   chain: { id: number; explorerUrl: string };
   payments: { enforced: boolean; asset: { address: string }; payTo: string | null };
   endpoints: { method: string; path: string; tool: string; price: Amount }[];
@@ -69,6 +69,8 @@ export interface Payment { header: string; retrievalNonce: string }
 /** True if asking again with the same payment can still succeed. */
 export const canRetry = (error: ApiError) => error.status === 0 || error.status === 409 || error.status === 429 || error.status >= 500;
 
+const nonceOf = ({ header }: Payment) => (JSON.parse(atob(header)) as { payload: { authorization: { nonce: string } } }).payload.authorization.nonce;
+
 export async function callOracle(path: string, init: RequestInit = {}, payment?: Payment): Promise<CallOutcome> {
   const response = await send(path, { ...init, headers: { ...init.headers, ...(payment && { "PAYMENT-SIGNATURE": payment.header, "X-Canon-Retrieval-Nonce": payment.retrievalNonce }) } });
   if (response.status === 402) {
@@ -77,7 +79,10 @@ export async function callOracle(path: string, init: RequestInit = {}, payment?:
     });
     return { paymentRequired, payment: state };
   }
-  return { envelope: await unwrap<CanonicalEnvelope>(response), receiptId: response.headers.get("x-canon-receipt") };
+  const envelope = await unwrap<CanonicalEnvelope>(response);
+  // Whoever took over the API could answer a paid request with a response that says that nobody paid.
+  if (payment && envelope.attestation?.paymentAuthorizationNonce !== nonceOf(payment)) throw new ApiError("BAD_REPLY", "The CANON API answered with something else than the response to this payment");
+  return { envelope, receiptId: response.headers.get("x-canon-receipt") };
 }
 
 /** Loads a path, and reloads it on an interval while the tab is visible. Old data is kept if a reload fails. */

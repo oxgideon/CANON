@@ -11,7 +11,7 @@ function memory(): Storage {
     key: (i) => [...values.keys()][i] ?? null, getItem: (k) => values.get(k) ?? null, setItem: (k, v) => void values.set(k, v), removeItem: (k) => void values.delete(k), clear: () => values.clear(),
   };
 }
-const saved = (n = 1, path = "/v1/quote?symbol=AAPL"): Saved => ({ call: { path }, payment: { header: `payment-${n}`, retrievalNonce: `0x${String(n).padStart(64, "0")}` } });
+const saved = (n = 1, path = "/v1/quote?symbol=AAPL"): Saved => ({ call: { path }, payment: { header: btoa(JSON.stringify({ payload: { authorization: { nonce: `0x${n}` } } })), retrievalNonce: `0x${String(n).padStart(64, "0")}` } });
 let disk: Storage;
 let payments: UnresolvedPayments;
 /** What a page finds after a reload, or another tab. */
@@ -59,13 +59,19 @@ it("keeps the payment without an answer, or with one that was cut off, and drops
     await expect(ask(saved())).rejects.toBeInstanceOf(ApiError);
     expect([cut, reloaded().length]).toEqual([cut, 1]);
   }
-  answer(200, { endpoint: "/v1/quote" });
+  // Nor is it the response if it says that nobody paid, or that another payment was made.
+  for (const paymentAuthorizationNonce of [null, "0x2"]) {
+    answer(200, { endpoint: "/v1/quote", attestation: { paymentAuthorizationNonce } });
+    await expect(ask(saved())).rejects.toMatchObject({ code: "BAD_REPLY" });
+    expect(reloaded()).toHaveLength(1);
+  }
+  answer(200, { endpoint: "/v1/quote", attestation: { paymentAuthorizationNonce: "0x1" } });
   expect(await ask(saved())).toMatchObject({ envelope: { endpoint: "/v1/quote" } });
   expect(reloaded()).toEqual([]);
 });
 
 it("saves the payment before it is sent", async () => {
-  vi.stubGlobal("fetch", vi.fn(async () => (expect(reloaded()).toHaveLength(1), new Response("{}"))));
+  vi.stubGlobal("fetch", vi.fn(async () => (expect(reloaded()).toHaveLength(1), new Response(JSON.stringify({ attestation: { paymentAuthorizationNonce: "0x1" } })))));
   await ask(saved());
   expect(fetch).toHaveBeenCalledTimes(1);
 });
@@ -75,10 +81,10 @@ it("keeps several payments apart, also from different tabs, and finds the one fo
   payments.keep(saved(1));
   other.keep(saved(2, "/v1/tx/decode?hash=0x1"));
   expect(reloaded()).toHaveLength(2);
-  expect(payments.for({ path: "/v1/tx/decode?hash=0x1" })?.payment.header).toBe("payment-2");
+  expect(payments.for({ path: "/v1/tx/decode?hash=0x1" })?.payment).toEqual(saved(2).payment);
   expect(payments.for({ path: "/v1/quote?symbol=TSLA" })).toBeUndefined();
   other.forget(saved(1));
-  expect(payments.list().map((s) => s.payment.header)).toEqual(["payment-2"]);
+  expect(payments.list().map((s) => s.payment)).toEqual([saved(2).payment]);
 });
 
 it("holds a payment on the page, and says that it is only there, if the browser stores nothing", () => {

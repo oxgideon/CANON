@@ -1,7 +1,7 @@
 "use client";
-import { type VerificationResult, verifyCanonicalEnvelope } from "@canon/core/verify";
 import { type FormEvent, useState } from "react";
-import { type Info, PINNED_SIGNER, type PaymentView, getJson, postJson } from "@/lib/api";
+import { type PaymentView, postJson } from "@/lib/api";
+import { type Checked, checkResponse } from "@/lib/pay";
 
 interface Report { paymentReceipt: PaymentView | null; checkpointProof: { status: string; checkpointId?: string } | null }
 const CHECKPOINT: Record<string, [string, string]> = {
@@ -10,7 +10,7 @@ const CHECKPOINT: Record<string, [string, string]> = {
 };
 
 export function VerifyForm() {
-  const [local, setLocal] = useState<{ result: VerificationResult; signer: string } | null>(null);
+  const [local, setLocal] = useState<Checked | null>(null);
   const [report, setReport] = useState<Report | null>(null);
   const [error, setError] = useState<string | null>(null);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
@@ -26,8 +26,7 @@ export function VerifyForm() {
       } catch {
         throw new Error("That is not valid JSON");
       }
-      const signer = PINNED_SIGNER ?? (await getJson<Info>("/v1/oracle/info")).signer.address;
-      setLocal({ result: await verifyCanonicalEnvelope(envelope, signer), signer });
+      setLocal(await checkResponse(envelope));
       setReport(await postJson<Report>("/v1/verify", { envelope }));
     } catch (e) {
       setError((e as Error).message);
@@ -38,7 +37,7 @@ export function VerifyForm() {
   return (
     <div className="card split">
       <form onSubmit={submit}>
-        <label className="field"><span>Signed envelope</span><textarea name="envelope" required spellCheck={false} placeholder='{"schemaVersion":"canon/2", …}' /></label>
+        <label className="field"><span>Signed envelope</span><textarea name="envelope" required spellCheck={false} placeholder='{"schemaVersion":"canon/3", …}' /></label>
         <div><button className="button primary">Verify</button></div>
       </form>
       <div className="result" aria-live="polite">
@@ -46,9 +45,9 @@ export function VerifyForm() {
         {!local && !error && <div className="empty">The three results appear here.</div>}
         {local && (
           <dl className="facts" style={{ gap: "14px 20px" }}>
-            <dt>Signature</dt>
-            <dd><span className={`badge ${local.result.valid ? "good" : "bad"}`}>{local.result.valid ? "Verified" : "Invalid"}</span>{local.result.expired && <> <span className="badge warn">Expired</span></>}
-              <div className="muted">{local.result.reason ?? <>Signed by <span className="mono">{local.signer}</span>. Checked in your browser.</>}</div></dd>
+            <dt>Response</dt>
+            <dd><span className={`badge ${local.tone}`}>{local.label}</span>{local.expired && <> <span className="badge warn">Expired</span></>}
+              <div className="muted">{local.reason ?? "Checked in your browser."}</div></dd>
             {report && <>
               <dt>Payment receipt</dt>
               <dd>{!payment ? <span className="badge">No receipt here for this envelope</span> : payment.status === "paid" ? <><span className="badge good">Paid {payment.amount.decimal} USDG</span> <a className="link" href={payment.explorerUrl} target="_blank" rel="noreferrer">Transaction</a>{payment.signedTransactionHash && <div className="muted">A chain reorganization moved this payment. The envelope names a transaction that no longer exists.{payment.correction !== null && " The receipt holds an attestation that was signed again for the new one."}</div>}</> : <span className="badge">{payment.status === "reversed" ? "Payment undone by the chain" : "Not a paid call"}</span>}</dd>

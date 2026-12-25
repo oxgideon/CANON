@@ -2,6 +2,7 @@ import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { type Approval, EXACT_ACTIONS, MAX_APPROVAL_SECONDS, type OperatorList, ZERO_HASH, allowedPrices, approvalDigest, approvalProblem, approvalTypedData, companyOf, contentHash, isActive, listProblem, listText, parseList, randomNonce, rpcLevel, signerOf } from "@canon/core";
 import type { Address, Hex, LocalAccount } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import type { Config } from "./config.js";
 import type { WitnessEntry } from "./db/store.js";
 
@@ -80,6 +81,7 @@ export class Operators {
   /** Every list, and when it came into force, in seconds. */
   readonly lists: { list: OperatorList; since: number }[] = [];
 
+  isList = (version: number, hash: Hex): boolean => this.#hashes.get(version) === hash;
   get suspended(): string[] {
     return [...this.#suspended];
   }
@@ -190,12 +192,19 @@ export interface Also {
   importProblem(text: string, list: OperatorList): Promise<string | null>;
 }
 
+/** Something was recorded between two looks at the history. Another look from the start will do. */
+export class Grew extends Error {
+  constructor() {
+    super("its history grew while it was read. Try again");
+  }
+}
+
 /**
  * Reads the whole history, and checks every approval in it. `read` gives entries that were checked to follow from each
  * other. Throws if the reading fails, and returns why something cannot be believed.
  */
 export async function checkOperators(query: Query, read: (after: number) => Promise<WitnessEntry[]>, page: number, genesis: string, also: Also): Promise<{ operators: Operators; problem: string | null; seq: number; head: string }> {
-  // What is recorded later than the entries that are read here does not matter yet.
+  // Nothing may be missing from these that is in the entries, which are read later.
   const [signed, lists] = [new Map((await readSigned(query, 0)).map((s) => [s.seq, s])), await readLists(query)];
   const past = new Past(signed.values(), lists);
   const operators = new Operators();
@@ -203,6 +212,7 @@ export async function checkOperators(query: Query, read: (after: number) => Prom
   for (;;) {
     const entries = await read(at.seq);
     for (const entry of entries) {
+      if (isSigned(entry) && !signed.has(entry.seq) && (await readSigned(query, entry.seq - 1)).some(({ seq }) => seq === entry.seq)) throw new Grew();
       const problem = (await also.before(entry, at.head, operators)) ?? (await operators.follow(entry, past, signed.get(entry.seq), lists));
       if (problem) return { operators, problem: `entry ${entry.seq}: ${problem}`, ...at };
       also.after(entry, operators);
@@ -324,6 +334,16 @@ export function settingsProblem({ env, chain, prices }: Config, list: OperatorLi
   if (!terms.assets.includes(chain.usdg.toLowerCase() as Hex)) return "USDG_ADDRESS is not a token that the operators approved";
   for (const [endpoint, price] of Object.entries(prices)) if (allowedPrices(list, endpoint)[0] !== price) return `the price of ${endpoint} is not the one that the operators approved`;
   if (env.TIER_DISCOUNT_BPS.join() !== terms.discountsBps.join()) return "TIER_DISCOUNT_BPS is not what the operators approved";
+  const { register } = terms;
+  if (register && !env.KEEPER_URLS) return "the operators have named two keepers, and KEEPER_URLS is not set";
+  if (env.KEEPER_URLS) {
+    const [paid, free] = [env.ORACLE_PRIVATE_KEY, env.FREE_SIGNER_PRIVATE_KEY].map((key) => key && privateKeyToAccount(key).address.toLowerCase());
+    if (!register) return "the operators have named no keepers yet";
+    if (paid !== register.api) return "ORACLE_PRIVATE_KEY is not the key that the operators approved for responses";
+    if (free !== register.free) return "FREE_SIGNER_PRIVATE_KEY is not the key that the operators approved for free responses";
+    // Whatever else is in there would look like an outcome that both keepers lost, and stop them.
+    if (env.REGISTRY_ADDRESS?.toLowerCase() === register.contract) return "REGISTRY_ADDRESS is the public register of the keepers. Receipts are anchored in another one";
+  }
   if (env.NODE_ENV === "production") {
     if (!companyOf(list, env.RPC_URL)) return "RPC_URL has to be served by a company on the list of operators";
   }

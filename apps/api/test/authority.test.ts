@@ -1,8 +1,9 @@
 // The API's own checks of what operators signed, one rule at a time, on a history that is made up here.
 import { type Approval, type OperatorList, ZERO_HASH, contentHash, listText, rpcLevel } from "@canon/core";
-import type { Hex } from "viem";
+import { type Hex, getAddress } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { beforeAll, describe, expect, it } from "vitest";
-import { chainTrust, checkOperators, operatorKey, parsePin, settingsProblem } from "../src/authority.js";
+import { Grew, chainTrust, checkOperators, operatorKey, parsePin, settingsProblem } from "../src/authority.js";
 import { loadConfig } from "../src/config.js";
 import type { WitnessEntry } from "../src/db/store.js";
 import { GENESIS, nextHead, openSession } from "../src/witness.js";
@@ -178,6 +179,23 @@ describe("what the API makes of an approval", () => {
     expect(await agreed()).toEqual([["alice", "carol"], null, ["alice", "bob"]]);
   });
 
+  it("an approval that is recorded while the history is read is not an unsigned one, and an unsigned one still is", async () => {
+    const b = await book();
+    const before = [...b.signed];
+    await b.approve(b.message("close", "k"), ["alice", "carol"]);
+    // The signatures were read a moment before the entry was there.
+    let asked = 0;
+    const query = async (text: string) => (text.includes("evidence") && !asked++ ? before : b.query(text));
+    const read = async (after: number) => b.entries.slice(after, after + 3);
+    const also = { before: async () => null, after: () => {}, end: async () => null, importProblem: async () => null };
+    await expect(checkOperators(query, read, 3, GENESIS, also)).rejects.toThrow(Grew);
+    expect(await checkOperators(query, read, 3, GENESIS, also)).toMatchObject({ problem: null, seq: b.at.seq });
+    asked = 0;
+    expect((await openSession(query, pinOf(first))).at.seq).toBe(b.at.seq);
+    b.signed.pop();
+    expect(await b.problem()).toMatch(/entry 5: /);
+  });
+
   it("forgets what a revoked key proposed to the checker after it was last trusted, and no other proposal", async () => {
     const b = await book();
     await b.approve(b.message("close", "k"), ["alice", "carol"]);
@@ -268,6 +286,18 @@ describe("what the approved list says about an API", () => {
     expect(await problem(production)).toBeNull();
     expect(await problem({ ...production, RPC_URL: "https://three.test" })).toMatch(/a company on the list/);
     expect(await problem({}, {}, { checker: null })).toMatch(/no key for the payment checker/);
+    // Paid and free responses have a key each, and nothing but outcomes goes into the keepers' register.
+    const [one, two] = [`0x${"a".repeat(40)}` as Hex, `0x${"b".repeat(40)}` as Hex];
+    const register = { contract: `0x${"c".repeat(40)}` as Hex, since: 1, publisher: one, keepers: [one, two] as [Hex, Hex], api: privateKeyToAccount(loadConfig(base).env.ORACLE_PRIVATE_KEY as Hex).address.toLowerCase() as Hex, free: privateKeyToAccount(key(6)).address.toLowerCase() as Hex };
+    const kept = { KEEPER_URLS: "http://one.test,http://two.test", FREE_SIGNER_PRIVATE_KEY: key(6) };
+    const agreed = async (env: Record<string, string>, given: typeof register | undefined = register) => settingsProblem(loadConfig({ ...base, ...env }), { ...(await list()), terms: { ...(await list()).terms, register: given } } as OperatorList);
+    expect(await agreed(kept)).toBeNull();
+    expect(await agreed({})).toMatch(/KEEPER_URLS is not set/);
+    expect(await settingsProblem(loadConfig({ ...base, ...kept }), await list())).toMatch(/named no keepers/);
+    expect(await agreed(kept, { ...register, api: one })).toMatch(/^ORACLE_PRIVATE_KEY/);
+    expect(await agreed({ ...kept, FREE_SIGNER_PRIVATE_KEY: key(4) })).toMatch(/^FREE_SIGNER_PRIVATE_KEY/);
+    expect(await agreed({ ...kept, REGISTRY_ADDRESS: getAddress(register.contract) })).toMatch(/^REGISTRY_ADDRESS/);
+    expect(await agreed({ ...kept, REGISTRY_ADDRESS: getAddress(two) })).toBeNull();
     expect(settingsProblem(loadConfig(base), { ...(await list()), chainId: 1 })).toMatch(/for chain 1/);
     expect(USDG.toLowerCase()).toBe((await list()).terms.assets[0]);
     expect([parsePin("1:0x12"), parsePin(`0:0x${"1".repeat(64)}`), parsePin(`x1:0x${"1".repeat(64)}`)]).toEqual([null, null, null]);

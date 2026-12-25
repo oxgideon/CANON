@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { type OperatorList, REVIEWED_USDG_CODE, type Verdict, attestationSchema, attestationTypedData, type ChainContext, claimOf, companyOf, judge, refundNonce, rpcLevel, signerOf, verifyCanonicalEnvelope } from "@canon/core";
+import { type Agreed, type ChainContext, type Confirmation, Journal, type KeeperClient, type OperatorList, REVIEWED_USDG_CODE, type RefundRecord, type Reopen, type Statement, type Verdict, attestationSchema, attestationTypedData, canonicalJson, checkAttestation, claimOf, companyOf, contentHash, journalSigner, journalTypedData, judge, openText, paymentId, paymentNonce, proposalHash, randomNonce, refundNonce, rpcLevel, signerOf } from "@canon/core";
+import type { ReleaseAnswer, ReleaseRequest } from "@canon/api/release";
 import { Operators, Past, type Pin, checkOperators, isSigned } from "@canon/api/authority";
 import { type CheckerAnswer, GENESIS, type HistorySigner, PAGE, Proofs, WITNESS_VERSION, chained, entryTypedData, importedBy, isProposed, nextHead, readEntries } from "@canon/api/witness";
 import type { Client } from "pg";
@@ -16,7 +17,7 @@ import type { Address, Hex } from "viem";
 
 const [CALL_MS, QUERY_MS] = [5_000, 6_000];
 /** `retry`: how long to leave something alone about which nothing could be said. */
-const PACE = { beat: 3_000, work: 5_000, retry: 30_000 };
+const PACE = { beat: 3_000, work: 5_000, retry: 30_000, compare: 5_000 };
 /** A client agrees to 900 seconds at most, and clocks may differ by 60. */
 const MAX_VALIDITY = 960;
 
@@ -34,10 +35,12 @@ export interface Options {
   confirmations: number;
   production: boolean;
   log: Log;
+  /** The two keepers, first and second. Without them it only completes decisions. */
+  keepers?: [KeeperClient, KeeperClient] | null;
   /** Only tests on a local chain change this, because its USDG is a stand-in. */
   code?: Hex;
   /** In milliseconds. Only tests are in a hurry. */
-  pace?: typeof PACE;
+  pace?: Partial<typeof PACE>;
 }
 export type Text = { text?: string | undefined; endpoint?: string | undefined; attestation?: string | undefined };
 
@@ -61,6 +64,9 @@ const never = (why: string): CheckerAnswer => ({ done: false, waits: false, why 
 const small = (value: string) => value.toLowerCase();
 const factOf = (to: string, units: string, { transactionHash, logIndex, blockNumber, blockHash }: Extract<Verdict, { is: "paid" }>["place"]) => [small(to), units, transactionHash, logIndex, blockNumber, blockHash].join(" ");
 
+/** The keepers say something that cannot be true. Waiting does not help. */
+class Disagreement extends Error {}
+
 export class Checker {
   #connection: Promise<Client> | null = null;
   #turn: Promise<unknown> = Promise.resolve();
@@ -82,20 +88,22 @@ export class Checker {
   readonly #told = new Map<string, string>();
 
   constructor(readonly options: Options) {
-    this.#pace = options.pace ?? PACE;
+    this.#pace = { ...PACE, ...options.pace };
     if (options.chains.length < 2) throw new Error("The checker needs two providers");
+    this.#journals = [this.#newJournal(0), this.#newJournal(1)];
   }
 
   start(): void {
     const every = (ms: number, work: () => Promise<unknown>) => {
       const tick = () => void work().catch((err) => this.options.log.warn({ err }, "the checker could not go on")).finally(() => {
         if (!this.#closed) this.#timers.push(setTimeout(tick, ms));
-        this.#timers = this.#timers.slice(-4);
+        this.#timers = this.#timers.slice(-6);
       });
       this.#timers.push(setTimeout(tick, 0));
     };
     every(this.#pace.beat, () => this.beat());
     every(this.#pace.work, () => this.work());
+    if (this.options.keepers) every(this.#pace.compare, () => this.compare());
   }
 
   async close(): Promise<void> {
@@ -400,6 +408,10 @@ export class Checker {
       const wrong = what === "response" ? await this.#textProblem(given as string, rest[0] as string, { nonce: claim.nonce, transaction, units, registered: item.registered }) : await this.#correctionProblem(body, rest as [string, string], { nonce: claim.nonce, transaction, isFinal: !!facts.paid_final });
       if (wrong) return wrong;
     }
+    if (what === "response" || what === "refund" || what === "void") {
+      const against = await this.#againstKeepers(key, what, rest[0]);
+      if (against) return against;
+    }
     await this.#exclusive(() => this.#write(async () => {
       // Whatever was decided meanwhile stands.
       const [now] = await this.#query("SELECT why, seq FROM canon_witness.work(0, 10, $1) WHERE seq = $2", [key, seq]);
@@ -407,6 +419,20 @@ export class Checker {
       return { name: "confirm", kind: what === "correct" ? "correct" : "decide", key, data: what === "correct" ? rest.join(" ") : data, values: [key, seq] };
     }));
     return { done: true };
+  }
+
+  /** A witness that lost a decision must not make another one. The keepers can still have it. */
+  async #againstKeepers(key: string, what: string, hash: string | undefined): Promise<CheckerAnswer | null> {
+    if (!this.options.keepers || !this.#list.terms.register) return null;
+    try {
+      await (this.#comparing = this.#comparing.catch(() => {}).then(() => this.#followKeeper(0, this.#journals[0])));
+    } catch (error) {
+      return waits(`the first keeper cannot be asked: ${(error as Error).message}`);
+    }
+    const known = this.#journals[0].known.get(paymentId(key));
+    if (known?.refund && what !== "refund") return never("the keepers have a refund on record for this payment");
+    if (known?.response && !known.unreadable && !(what === "response" && known.response.bundle.proposal.content === `0x${hash}`)) return never("the keepers have a response on record for this payment, and this is something else");
+    return null;
   }
 
   /** The response is the one that was proposed, by the key for paid ones, about this payment, and the payment was enough. */
@@ -418,7 +444,7 @@ export class Checker {
     } catch {
       return never("the response cannot be read");
     }
-    const checked = await verifyCanonicalEnvelope(envelope, this.options.responseSigner, { expectedChainId: this.#list.chainId });
+    const checked = await checkAttestation(envelope, this.options.responseSigner, { expectedChainId: this.#list.chainId });
     if (!checked.valid) return never(`the response is not valid: ${checked.reason}`);
     if (envelope.attestation.paymentAuthorizationNonce !== nonce) return never("the response names another payment");
     // It could have moved a moment ago. Then the API signs again.
@@ -458,6 +484,163 @@ export class Checker {
     if (verdict.is === "never" && verdict.reason !== "expired") return never(`the authorization of this refund was used up without paying it back: ${verdict.reason}`);
     return waits("why" in verdict ? verdict.why : "the refund is not final yet");
   }
+
+  // --------------------------------------------------------------------------------------------------- the keepers
+
+  /**
+   * Confirms to the keepers that a response is the one that the witness decided on, that it was paid for, and that the
+   * payer can open what the keepers get. It confirmed the decision itself before, against both of its providers.
+   */
+  release = async ({ key, proposal, apiSignature, text, sealed, binding, secret }: ReleaseRequest): Promise<ReleaseAnswer> => {
+    const [no, wait] = [(why: string) => ({ done: false, waits: false, why }) as const, (why: string) => ({ done: false, waits: true, why }) as const];
+    if (this.status !== "active") return wait(this.status);
+    try {
+      const { register } = this.#list.terms;
+      if (!register) return wait("the operators have named no keepers");
+      const place = { deployment: this.#list.deployment, chainId: this.#list.chainId };
+      const payment = paymentId(key);
+      const content = contentHash(text);
+      if ((await journalSigner("Proposal", place, proposal, apiSignature)) !== register.api) return no("the API did not sign this proposal");
+      if (proposal.payment !== payment || proposal.content !== content || proposal.cipher !== contentHash(sealed)) return no("the proposal is about something else");
+      const now = Date.now() / 1000;
+      if (proposal.issuedAt > now + 60 || proposal.expiresAt <= now) return wait("the proposal is not from now");
+      const [known] = await this.#exclusive(async () => {
+        await this.#sync();
+        return this.#query("SELECT decision, content_hash, terms, valid_before FROM canon_witness.payment($1)", [key]);
+      });
+      if (known?.decision !== "response" || `0x${known.content_hash}` !== content) return no("the witness decided something else");
+      const envelope = JSON.parse(text);
+      const checked = await checkAttestation(envelope, this.options.responseSigner, { expectedChainId: place.chainId });
+      const claim = this.#claim({ key, terms: known.terms as string, validBefore: Number(known.valid_before) });
+      if (!checked.valid || !claim || envelope.attestation.paymentAuthorizationNonce !== claim.nonce || envelope.endpoint !== proposal.endpoint || canonicalJson(envelope) !== text) return no("the response is not one for this payment");
+      if (paymentNonce(binding, secret) !== claim.nonce) return no("the payment was not made from this secret");
+      if ((await openText(sealed, secret, payment).catch(() => null)) !== text) return no("the payer could not open what the keepers would get");
+      const verdict = await this.#judge(claim, { hint: envelope.attestation.paymentTransactionHash });
+      if (verdict.is === "waiting" || verdict.is === "unclear") return wait(verdict.why);
+      if (verdict.is !== "paid" || !this.#operators.vaults.includes(claim.payTo as Address)) return no("the chain does not show this payment");
+      const confirmation: Confirmation = { proposal: proposalHash(place, proposal), payment, content, transaction: verdict.place.transactionHash as Hex, epoch: proposal.epoch, expiresAt: proposal.expiresAt };
+      const checkerSignature = (await this.options.signer.sign(journalTypedData("Confirmation", place, confirmation) as never)) as Hex;
+      return { done: true, bundle: { key, proposal, apiSignature, confirmation, checkerSignature } };
+    } catch (error) {
+      return wait(`it could not be checked: ${(error as Error).message}`);
+    }
+  };
+
+  #newJournal = (i: 0 | 1): Journal => {
+    const keeper = this.options.keepers?.[i];
+    return new Journal(this.options.pin, { sealed: async (payment) => keeper?.text(payment as Hex) ?? null, archive: async (hash) => keeper?.archive(hash) ?? null, wasList: (version, hash) => this.#operators.isList(version, hash) });
+  };
+  #journals: [Journal, Journal];
+  #compared = [0, 0];
+  #comparing: Promise<unknown> = Promise.resolve();
+  /** What the keepers were told last, so that nothing is said twice. */
+  #disagreed: string | null = null;
+
+  /** Reads what is new at one keeper. Throws a `Disagreement` if it can only be wrong. */
+  async #followKeeper(i: 0 | 1, journal: Journal): Promise<Journal> {
+    const keeper = (this.options.keepers as [KeeperClient, KeeperClient])[i];
+    const state = await keeper.state();
+    if (state.seq < journal.seq || (state.seq === journal.seq && state.head !== journal.head)) throw new Disagreement(`the journal of keeper ${i + 1} went back or was changed: it had entry ${journal.seq}, and has ${state.seq}`);
+    while (journal.seq < state.seq) {
+      const entries = await keeper.entries(journal.seq);
+      if (!entries.length) throw new Error(`keeper ${i + 1} does not show its whole journal`);
+      for (const entry of entries) {
+        const problem = await journal.follow(entry);
+        if (problem) throw new Disagreement(`entry ${entry.seq} of keeper ${i + 1} cannot be believed: ${problem}`);
+      }
+    }
+    return journal;
+  }
+  /**
+   * Whether the witness decided the same, for every outcome that is new in the journal. It can have lost one of the first
+   * `agreed`, for which two operators have signed since. It never has anything else.
+   */
+  async #sameAsWitness(journal: Journal, from: number, agreed = journal.agreed): Promise<void> {
+    for (const [i, { kind, payment }] of journal.recorded.entries()) {
+      if (i < from) continue;
+      const known = journal.known.get(payment);
+      const key = kind === "response" ? known?.response?.bundle.key : known?.refund && (JSON.parse(known.refund.body) as Agreed<RefundRecord>).statement.key;
+      const [row] = await this.#exclusive(async () => {
+        await this.#sync();
+        return this.#query("SELECT decision, content_hash, disproved FROM canon_witness.payment($1)", [key]);
+      });
+      const same = kind === "response" ? row?.decision === "response" && `0x${row.content_hash}` === known?.response?.bundle.proposal.content : row?.decision === "refund" || row?.disproved === true || known?.unreadable === true;
+      if (!same && !row?.decision && i < agreed) {
+        this.options.log.warn({ key, kind }, "the witness lost this decision, and the keepers have it. It stands");
+        continue;
+      }
+      if (!same) throw new Disagreement(`the keepers have a ${kind} for ${key}, and the witness has ${row?.decision ?? "no decision"}`);
+    }
+  }
+
+  /**
+   * Compares both journals with each other and with the witness, and tells the keepers how far they are the same. If they
+   * are not, it stops the first keeper, and only two operators together with this checker can let it go on.
+   */
+  compare = (): Promise<void> => {
+    const next = this.#comparing.catch(() => {}).then(async () => {
+      const { keepers, signer } = this.options;
+      if (!keepers || this.status !== "active" || !this.#list.terms.register) return;
+      let journal: Journal | undefined;
+      try {
+        for (const i of [1, 0] as const) {
+          journal = await this.#followKeeper(i, this.#journals[i]);
+          // One that is stopped does not know yet what operators agree to. The second hears of it a moment after the first.
+          if (journal.frozen !== null) continue;
+          await this.#sameAsWitness(journal, this.#compared[i] as number);
+          this.#compared[i] = journal.recorded.length;
+        }
+        const [first, second] = this.#journals;
+        if (!first.knows(second.seq, second.head)) throw new Disagreement("the two keepers have different histories");
+        this.#disagreed = null;
+        for (const [i, { frozen, epoch, seq, head, outcomes, place }] of [first, second].entries()) {
+          if (frozen !== null) continue;
+          const message = { epoch, seq, head, outcomes, issuedAt: Math.floor(Date.now() / 1000) };
+          const answer = await keepers[i as 0 | 1].checkpoint({ message, signature: (await signer.sign(journalTypedData("Checkpoint", place, message) as never)) as Hex });
+          if (!answer.ok) this.options.log[answer.waits ? "warn" : "error"]({ keeper: i + 1, why: answer.why }, "a keeper does not accept what the checker found");
+        }
+      } catch (error) {
+        if (!(error instanceof Disagreement)) throw error;
+        const why = error.message;
+        if (this.#disagreed !== why) this.options.log.error({ why }, "the keepers and the witness contradict each other. People have to look at it");
+        this.#disagreed = why;
+        const state = await keepers[0].state();
+        if (state.frozen !== null) return;
+        const message = { request: randomNonce() as Hex, epoch: state.epoch, reason: why.slice(0, 480) };
+        await keepers[0].freeze({ message, signature: (await signer.sign(journalTypedData("Freeze", { deployment: state.deployment, chainId: state.chainId }, message) as never)) as Hex });
+      }
+    });
+    this.#comparing = next;
+    return next;
+  };
+
+  /**
+   * Signs that a journal may go on, if two operators agreed to it and all of its outcomes are those of the witness. What
+   * it knew of the journals before does not count any more, because the operators looked at what happened.
+   */
+  reopen = async (agreed: Agreed<Statement>): Promise<{ done: true; checkerSignature: Hex } | { done: false; why: string }> => {
+    if (this.status !== "active" || !this.options.keepers) return { done: false, why: this.status };
+    try {
+      return await (this.#comparing = this.#comparing.catch(() => {}).then(async () => {
+        // From the start, and forgets nothing of what it knew until all of this is in order. Anyone can ask.
+        const journal = await this.#followKeeper(0, this.#newJournal(0));
+        await this.#sameAsWitness(journal, 0, Number.POSITIVE_INFINITY);
+        const { statement } = agreed;
+        if (statement.outcomes !== journal.outcomes || statement.epoch !== journal.epoch) throw new Error("the operators signed for another journal");
+        const message: Reopen = { statement: contentHash(canonicalJson(statement)), epoch: journal.epoch, seq: journal.seq, head: journal.head, outcomes: journal.outcomes };
+        const checkerSignature = (await this.options.signer.sign(journalTypedData("Reopen", journal.place, message) as never)) as Hex;
+        const entry = journal.next("reopen", "", agreed.approval.requestId, canonicalJson({ ...agreed, checkerSignature }));
+        const problem = await journal.follow(entry, false);
+        if (problem) throw new Error(problem);
+        this.#journals = [journal, this.#newJournal(1)];
+        this.#compared = [journal.recorded.length, 0];
+        this.#disagreed = null;
+        return { done: true as const, checkerSignature };
+      })) as { done: true; checkerSignature: Hex };
+    } catch (error) {
+      return { done: false, why: (error as Error).message };
+    }
+  };
 
   /** A payment that the witness has no record of. It is recorded if the chain has it for good, and then it is held. */
   late = ({ key, validBefore, terms }: { key: string; validBefore: number; terms: string }): Promise<CheckerAnswer> => this.#guard(() => this.#alone(key, async () => {

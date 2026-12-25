@@ -558,7 +558,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
 });
 
 const production = {
-  CHECKER_URL: "https://checker.example.net", CHECKER_TOKEN: "t".repeat(32), FREE_SIGNER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
+  KEEPER_URLS: "https://one.example.net,https://two.example.org", CHECKER_URL: "https://checker.example.net", CHECKER_TOKEN: "t".repeat(32), FREE_SIGNER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
   NODE_ENV: "production", ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`, PUBLIC_API_URL: "https://api.example.com", X402_ENFORCE: "true", X402_PAY_TO: `0x${"5".repeat(40)}`, X402_FACILITATOR_URL: "https://facilitator.example.com",
   DATABASE_URL: "postgres://api@db.example.com/canon", WITNESS_DATABASE_URL: "postgres://api@witness.example.org/canon", OPERATOR_LIST: `1:0x${"1".repeat(64)}`,
 };

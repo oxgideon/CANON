@@ -14,7 +14,7 @@ pnpm dev            # API on :4000, dashboard on :3000
 
 With an empty `.env`, the API reads Robinhood Chain mainnet, charges nothing, and signs with a temporary key.
 
-To try payments, staking and checkpoints without real funds, run a throwaway local chain. It uses the real contracts with test prices:
+To try payments, staking and checkpoints without real funds, run everything on a throwaway local chain, with the witness, the payment checker and both keepers. It uses the real contracts with test prices, and needs the programs of a Postgres 16 server:
 
 ```bash
 pnpm stack:local    # API on :4000, and prints the command to run the demo agents
@@ -26,6 +26,7 @@ pnpm stack:local    # API on :4000, and prints the command to run the demo agent
 | --- | --- |
 | `packages/core` | Envelope format, signing and verification, document normalizers, chain readers, quote adapters |
 | `apps/api` | Fastify REST API, MCP server at `/mcp`, x402 payments, receipts, checkpoints |
+| `apps/checker`, `apps/keeper` | The payment checker and the keepers, which run apart from the API |
 | `apps/web` | Next.js dashboard, sandbox and documentation |
 | `packages/contracts` | `CanonRegistry`, `CanonFeeVault`, `CanonStaking`, tests and deployment script |
 | `packages/demo-agents` | Market sentinel (MCP) and treasury auditor (REST) |
@@ -34,6 +35,8 @@ Brand files are in `apps/web/public/brand`.
 
 ## Verify a response
 
+What to check depends on whether **you** paid. For a free call:
+
 ```ts
 import { verifyCanonicalEnvelope } from "@canon/core/verify";
 
@@ -41,9 +44,19 @@ const check = await verifyCanonicalEnvelope(envelope, TRUSTED_SIGNER, { expected
 if (!check.valid || check.expired) throw new Error(check.reason ?? "expired");
 ```
 
-`TRUSTED_SIGNER` must come from your own configuration or from `CanonRegistry.isSigner`, never from the response.
+`TRUSTED_SIGNER` must come from your own configuration, never from the response. For a paid call one signature proves nothing:
 
-This proves who signed it, not that the data is right or that a payment happened. [What the signature proves](docs/ENVELOPE.md#what-the-signature-proves) has the details.
+```ts
+import { followLists, verifyPaidResponse } from "@canon/core/register";
+
+const rules = await followLists(OPERATOR_LIST, lists); // The lists are at /v1/operators. You trust only the one that you know.
+const check = await verifyPaidResponse(response, { rules, client, payer, endpoint: "/v1/quote" }); // `client` is your own provider.
+if (check.status !== "valid") throw new Error(check.reason);
+```
+
+It checks that the API, the payment checker and two [keepers](docs/ARCHITECTURE.md#the-keepers) signed the same thing, that it is in the public register, and that the chain shows your payment. Without a connection to the chain it says `payment not verified`, and never `valid`.
+
+Neither shows that the data is right. [What the signature proves](docs/ENVELOPE.md#what-the-signature-proves) has the details.
 
 ## Pay for a response
 
@@ -62,6 +75,7 @@ Payments need `createCanonPayment` from `@canon/core/pay`. It ties the payment t
 | `pnpm --filter @canon/api operator` | Who the operators are, what they sign, and their daily check of every decision against the chain. See [Operators](docs/DEPLOYMENT.md#operators) |
 | `pnpm --filter @canon/api witness` | For the operators of [the witness](docs/ARCHITECTURE.md#the-witness), which holds the final decision about each payment |
 | `pnpm --filter @canon/checker start` | The [payment checker](docs/ARCHITECTURE.md#the-payment-checker), without which the API can decide nothing about a payment |
+| `pnpm --filter @canon/keeper start` | One of the two [keepers](docs/ARCHITECTURE.md#the-keepers), without which no paid response counts |
 | `pnpm --filter @canon/api checkpoint` | Commits waiting receipts to the registry. Sends a transaction |
 
 ## More

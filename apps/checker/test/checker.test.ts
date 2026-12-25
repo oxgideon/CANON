@@ -10,7 +10,7 @@ const base: Record<string, string> = {
   CHECKER_RPC_URL: "https://one.test", CHECKER_RPC_URL_SECOND: "https://two.test", RESPONSE_SIGNER: `0x${"Ab".repeat(20)}`, CHECKER_PRIVATE_KEY: key,
 };
 const { CHECKER_PRIVATE_KEY: _, ...withoutKey } = base;
-const production = { ...withoutKey, NODE_ENV: "production", CHECKER_SIGNER_URL: "https://signer.test", CHECKER_SIGNER_TOKEN: "signer" };
+const production = { ...withoutKey, NODE_ENV: "production", CHECKER_SIGNER_URL: "https://signer.test", CHECKER_SIGNER_TOKEN: "signer", KEEPER_URLS: "https://keeper.one.test,https://keeper.two.test" };
 
 describe("the settings of the payment checker", () => {
   it("reads them", () => {
@@ -31,6 +31,7 @@ describe("the settings of the payment checker", () => {
     for (const name of ["ORACLE_PRIVATE_KEY", "HISTORY_PRIVATE_KEY", "HISTORY_SIGNER_URL", "X402_FACILITATOR_PRIVATE_KEY", "WITNESS_DATABASE_URL", "DATABASE_URL"]) expect(() => loadSettings({ ...production, [name]: "x" }), name).toThrow(new RegExp(`${name}: belongs to the API`));
     expect(() => loadSettings({ ...withoutKey, NODE_ENV: "production", CHECKER_PRIVATE_KEY: key })).toThrow(/refused in production/);
     for (const name of ["CHECKER_SIGNER_URL", "CHECKER_RPC_URL", "CHECKER_RPC_URL_SECOND"]) expect(() => loadSettings({ ...production, [name]: "http://plain.test" }), name).toThrow(/https/);
+    for (const urls of [undefined, "http://plain.test,https://keeper.two.test", "https://keeper.one.test"]) expect(() => loadSettings({ ...production, KEEPER_URLS: urls }), String(urls)).toThrow(/KEEPER_URLS/);
   });
 
   it("never prints a value", () => {
@@ -49,6 +50,8 @@ describe("what the payment checker answers to", () => {
   const checker = {
     status: "active",
     confirm: async (k: string, text: unknown) => (seen.push(["confirm", k, text]), { done: true as const }),
+    release: async (asked: unknown) => (seen.push(["release", asked]), { done: false as const }),
+    reopen: async (agreed: unknown) => (seen.push(["reopen", agreed]), { done: false as const }),
     late: async (asked: unknown) => {
       seen.push(["late", asked]);
       throw new Error("secret detail");
@@ -71,7 +74,20 @@ describe("what the payment checker answers to", () => {
     expect(seen).toEqual([]);
   });
 
-  it("answers only two questions, and only if it can read them", async () => {
+  it("takes from anyone what two operators signed, up to a size, and from the API what it wants released", async () => {
+    expect(await ask("/reopen", { approval: 1 }, null)).toEqual({ status: 200, text: '{"done":false}' });
+    expect(seen.splice(0)).toEqual([["reopen", { approval: 1 }]]);
+    expect((await ask("/reopen", { more: "x".repeat(1_100_000) }, null).catch(() => ({ status: 500 }))).status).toBe(500);
+    const word = `0x${"1".repeat(64)}`;
+    const asked = { key: "k", proposal: { seq: 1, payment: word }, apiSignature: "0x", text: "t", sealed: "s", binding: { api: "a", deployment: "d", epoch: "e" }, secret: word };
+    expect(await ask("/release", asked, null)).toMatchObject({ status: 401 });
+    for (const change of [{ secret: "0x12" }, { text: undefined }, { more: 1 }, { binding: { api: "a" } }, { proposal: { seq: {} } }]) expect(await ask("/release", { ...asked, ...change }), JSON.stringify(change)).toMatchObject({ status: 400 });
+    expect(seen).toEqual([]);
+    expect(await ask("/release", asked)).toMatchObject({ status: 200 });
+    expect(seen.splice(0)).toEqual([["release", asked]]);
+  });
+
+  it("answers only what it knows, and only if it can read it", async () => {
     expect(await ask("/confirm", { key: "k", text: "{}" })).toEqual({ status: 200, text: '{"done":true}' });
     expect(seen).toEqual([["confirm", "k", { text: "{}" }]]);
     for (const [path, body] of [["/confirm", {}], ["/confirm", "{"], ["/confirm", ""], ["/confirm", { key: 1 }], ["/confirm", { key: "k", seq: 5 }], ["/confirm", { key: "k".repeat(301) }], ["/late", { key: "k" }], ["/late", { key: "k", validBefore: "1", terms: "" }], ["/late", { key: "k", validBefore: -1, terms: "" }]] as const) expect(await ask(path, body), JSON.stringify(body)).toMatchObject({ status: 400 });

@@ -58,7 +58,9 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | --- | --- |
 | Two logins were all that two operators needed, so whoever stole or held both could approve anything. The witness's owner could write approvals too | Each approval needs the signatures of two enrolled keys, which the API and every command check for themselves. That the keys belong to two people is **still open** (M-3). See [Operators](DEPLOYMENT.md#operators) |
 | Whoever owned the witness could write entries that the API was said to have made, with hashes that added up. Two operators could import decisions that never were | The API and the payment checker sign each entry with keys of their own, and nothing after the first list with those keys counts without them. Entries from before stay unsigned. A history that is cut off at its end is not found this way. See [The signed history](DEPLOYMENT.md#the-signed-history) |
-| An API that was taken over could decide anything: a response without a payment, a void for a payment that was made, a refund for one that never was | It can only propose. The [payment checker](ARCHITECTURE.md#the-payment-checker) looks for the payment by itself, and completes only what the chain shows. **If both are taken over, they can still decide falsely**, and a client cannot tell |
+| An API that was taken over could decide anything: a response without a payment, a void for a payment that was made, a refund for one that never was | It can only propose. The [payment checker](ARCHITECTURE.md#the-payment-checker) looks for the payment by itself, and completes only what the chain shows. **If both are taken over, they can still decide falsely.** But then no response counts, because the keepers and the client look for the payment themselves |
+| One signature was all that a client had to go by, so an API with its key could sell anything, and old responses looked like proof of payment | A paid response needs four signatures, an entry in a [public register](ARCHITECTURE.md#the-keepers), and the payment on the client's own view of the chain. `canon/2` is a record and proves no payment |
+| If the witness and the primary database went back together, nothing could tell | Two keepers and the public register show what was lost, and stop. **On a local chain only.** M11 stays open until a register that CANON cannot turn back is in use, and the recovery has been rehearsed |
 | One key signed paid and free responses | Fixed. Each has its own |
 | A decision that an API made up was never found, and a payment falsely called void could not be refunded | `operator audit` compares every decision with the chain. It finds a false one afterwards, and prevents none |
 | Vaults and the refund wallet came from each operator's own settings | Fixed. They are on the list that two operators signed |
@@ -142,13 +144,26 @@ The figures below the cap were measured with the real USDG contract on a private
 
 ### What the phase 2 fixes do not cover
 
+**The keepers and the public register (M11)**
+- **M11 is not solved.** The tests ran on one machine, with a local chain that CANON can turn back. They show that the logic finds a rollback of the primary database, the witness and both keepers in every combination. They do not show that a real chain, or keepers at other organisations, protect anyone. None of that exists.
+- Two keepers under one administrator are one. Nothing can check that they are apart.
+- If both keepers and the client use providers that lie, an unpaid response can count. Whoever pays has to choose a provider of their own.
+- They look at the payment, and not at the data. False data in a response that was paid for is not found.
+- The register shows which payment had an outcome, and not the text. If every copy is lost, the payer cannot be served again, and there is no refund by itself.
+- Whoever steals the publisher's key can stop all paid calls and refunds. So can one operator, on purpose. Going on takes two operators and the checker.
+- A response counts only once its entry is on the chain, so paid calls wait for a block, and stop with the register. Cost and delay under load have not been measured.
+- The keepers keep every text for good, encrypted with the payer's retrieval nonce. Whoever gets that nonce can read it.
+- **The owners of the refund wallet have to run the check.** The multisig does not enforce it, so enough of them can pay whatever they sign.
+- A response that a payer proved to be unreadable goes on record as a refund at the keepers, and the witness cannot approve the payout yet.
+- Old clients that only verify still believe the old key, also after it was revoked.
+
 **The witness (M11)**
-- No software can tell if the witness and the primary database both go back to before the same decision. The rules then depend on operators running `freeze` and `import`, and on two operators not confirming wrongly. A wrong confirmation can allow a second outcome.
+- The witness alone cannot tell if it and the primary database both go back to before the same decision. The keepers can, as far as they have it. For what they do not have, the rules depend on operators running `freeze` and `import`, and on two operators not confirming wrongly.
 - Nothing can check that the two databases are at different provider accounts. The API only refuses the same host.
 - The witness's owner login can change anything. So can its provider. Signatures show a changed, added or reordered entry to everyone, but not that the newest ones were removed. Only a copy shows that.
 - Paid calls stop if the witness, its standby or the network to it fails. After every restart, payments that were charged and undecided wait for two people.
 - Only one instance takes paid calls, and each needs several entries at the witness, one at a time, and a look at the chain by the checker. That limits throughput, and has not been load-tested.
-- A response that was decided, and whose text was lost with the primary database, cannot be delivered again. The payer gets `RESPONSE_EXPIRED`, and no refund.
+- A response that was decided, and whose text was lost with the primary database, comes back from the keepers. If it never reached them, it cannot be delivered. The payer gets `RESPONSE_EXPIRED`, and no refund.
 
 The tests in `apps/api/test/witness` run the real API and real Postgres servers through kills, network faults, restores, snapshots and promotions of a standby. They shorten some of the waiting times. `model.test.ts` is different: it tries every order of events in a small model of the rules, with one payment, two instances, two copies, two restores and at most six entries of history. It shows that the design holds within those bounds, and that each rule is needed. It says nothing about the code, and leaves out `import`, corrections and visible restarts.
 
@@ -158,7 +173,7 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 - `witness digest` reports what does not add up, and nothing repairs it.
 
 **The payment checker**
-- Whoever takes over the API **and** the checker, with both keys, can decide falsely. `operator audit` finds it afterwards. They can release nothing and approve no refund.
+- Whoever takes over the API **and** the checker, with both keys, can decide falsely at the witness. `operator audit` finds it afterwards. They can release nothing, approve no refund, and make no unpaid response count while a keeper or the client looks honestly.
 - It protects only if it runs apart from the API, with other credentials. Nothing can check that.
 - Whoever takes over the checker alone can stop payments, and can state false facts, which cannot be changed. A false `never_paid_final` keeps a payment from its response and from its refund: only two operators' `disprove` helps, once it was called void.
 - Its two providers have to be independent, which nobody has shown for any two real ones. If both lie in the same way, it confirms what they say. Nor can it know more than they do about USDG's rules, which are reviewed by hand for one version of its code.
@@ -185,6 +200,9 @@ The software knows keys, not people. **Two signatures are not proof of two peopl
 | `witness void`, two keys | Nothing by themselves. The payment checker has to find that the payment can never be made |
 | `import`, two keys | Put back only what the API and the payment checker signed. With both of their keys as well, anything |
 | `freeze`, **one** login | Stop all paid calls until two operators resume |
+| `operator stop`, **one** key's owner | Stop both keepers, until two operators and the checker let them go on |
+| `operator record`, two keys | Put a refund on record, so that no response can count for that payment. It pays nothing by itself |
+| `operator reopen`, two keys **and** the checker | Let the keepers go on without looking for what was lost. A payment whose outcome is in the register gets no second one, whatever they sign |
 | `operator suspend`, **one** key's owner | Keep another operator from approving, until two others make a new list |
 | A list of operators, two keys | Anything on it: another vault, price or refund wallet, or more operators, who then wait 24 hours. Everyone sees it in the history |
 | `recovery`, its three keys together | Replace all operators, while everything is stopped, and 72 hours before the new ones can act |

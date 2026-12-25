@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const SCHEMA_VERSION = "canon/2";
+export const SCHEMA_VERSION = "canon/3";
 /** The REST path names the operation. MCP tools use the same value, so one answer looks the same over both. */
 export const ENDPOINT_PATHS = ["/v1/normalize", "/v1/quote", "/v1/dex/liquidity", "/v1/wallet/state", "/v1/tx/decode"] as const;
 export type EndpointPath = (typeof ENDPOINT_PATHS)[number];

@@ -16,6 +16,7 @@ if (result.isError && result.structuredContent?.x402Version) {
   // An error says in payment.status what became of the payment. Do not sign another unless it is never_charged_final.
   result = await mcp.callTool({ ...call, _meta: { "x402/payment": payload, "canon/retrieval-nonce": retrievalNonce } });
 }
+// Then check it with verifyPaidResponse, as in the example above.
 const envelope = result.structuredContent;`;
 
 export default function Page() {

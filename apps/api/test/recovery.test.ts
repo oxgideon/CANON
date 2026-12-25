@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type CanonicalEnvelope, randomNonce, verifyCanonicalEnvelope, verifyEnvelopePayment } from "@canon/core";
+import { type CanonicalEnvelope, randomNonce, checkAttestation, verifyEnvelopePayment } from "@canon/core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
@@ -95,7 +95,7 @@ const batch = (...calls: Hex[]) => chain.send("Fixtures", "MockBatcher", batcher
 const finalize = () => chain.test.mine({ blocks: 2 });
 /** Not decided yet, and the payer is not told to pay again. */
 const undecided = { status: 502, body: { error: { code: "PAYMENT_ERROR", message: expect.stringMatching(/certain only once the chain has finalized/) } } };
-const verified = async (envelope: CanonicalEnvelope, signer = accounts.oracle.address) => expect((await verifyCanonicalEnvelope(envelope, signer)).reason).toBeNull();
+const verified = async (envelope: CanonicalEnvelope, signer = accounts.oracle.address) => expect((await checkAttestation(envelope, signer)).reason).toBeNull();
 
 describe("attributing payments inside shared transactions", () => {
   it("finds the exact transfer among unrelated authorizations and other transfers", async () => {
@@ -206,7 +206,9 @@ describe("a payment that never happens", () => {
     expect(again).toMatchObject({ status: 200, body: { attestation: { nonce: mine["x-canon-nonce"] } } });
   }, 20_000);
   it("is refused at once if it could stay open for long, and stays usable by the payer", async () => {
-    const p = await authorize(walletPath(), api, 3600);
+    await expect(authorize(walletPath(), api, 3600)).rejects.toThrow(/900 is the most/); // The client does not even sign it.
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 3_480_000);
+    const p = await authorize().finally(() => clock.mockRestore());
     expect(await send(p)).toMatchObject({ status: 402, body: { error: expect.stringMatching(/within 900 seconds/) } });
     expect(await row(p)).toBeNull();
   });
@@ -401,7 +403,7 @@ describe("the retrieval nonce", () => {
     seen.push(JSON.stringify(await logged.store.db.select().from(logged.store.t.payments)), JSON.stringify(await logged.store.db.select().from(logged.store.t.nonces)));
     await logged.close();
     expect(lines.length).toBeGreaterThan(5);
-    expect(seen.join()).toContain("canon/2");
+    expect(seen.join()).toContain("canon/3");
     const everything = [...seen, ...lines].join("\n").toLowerCase();
     expect(everything).not.toContain(p.secret.slice(2));
     expect(lines.join()).not.toContain(p.headers["payment-signature"]);

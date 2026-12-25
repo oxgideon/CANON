@@ -4,7 +4,7 @@ import { canonicalJson } from "./json.js";
 
 export type { CanonicalEnvelope } from "./envelope.js";
 
-/** CanonRegistry hashes this same type. Both test suites check one shared vector, so change them together. */
+/** CanonRegistry hashes this same type, under the domain of `canon/2`. So its `verifyAttestation` knows only those: see legacy.ts. */
 export const ATTESTATION_TYPES = {
   CanonAttestation: [
     { name: "payloadHash", type: "bytes32" },
@@ -17,7 +17,7 @@ export const ATTESTATION_TYPES = {
   ],
 } as const;
 
-export const attestationDomain = (chainId: number) => ({ name: "CANON", version: "2", chainId }) as const;
+export const attestationDomain = (chainId: number) => ({ name: "CANON", version: "3", chainId }) as const;
 
 export const unixSeconds = (iso: string): bigint => BigInt(Math.floor(Date.parse(iso) / 1000));
 
@@ -26,9 +26,9 @@ export function hashPayload(payload: CanonicalPayload): Hex {
 }
 
 /** No payment is null in JSON and zero in the signed message. */
-export function attestationTypedData(endpoint: string, attestation: Omit<Attestation, "signature">) {
+export function attestationTypedData(endpoint: string, attestation: Omit<Attestation, "signature">, domain: { name: string; version: string; chainId: number } = attestationDomain(attestation.chainId)) {
   return {
-    domain: attestationDomain(attestation.chainId),
+    domain,
     types: ATTESTATION_TYPES,
     primaryType: "CanonAttestation",
     message: {
@@ -59,15 +59,31 @@ export interface VerificationResult {
 const HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 
 /**
- * Verifies an envelope offline. `expectedSigner` must come from somewhere you trust (your configuration,
- * or CanonRegistry), never from the envelope being checked. To check that a payment really happened, also
- * use `verifyEnvelopePayment`.
+ * Verifies the answer to a call that nobody paid for, offline. `expectedSigner` must come from somewhere you trust, never
+ * from the envelope being checked. An answer that names a payment is refused, because no signature of the API can show
+ * that anyone paid: check that one with `verifyPaidResponse`. You know which of the two you asked for.
  */
-export async function verifyCanonicalEnvelope(
-  envelope: unknown,
-  expectedSigner: string,
-  options: { now?: Date; expectedChainId?: number } = {},
-): Promise<VerificationResult> {
+export async function verifyCanonicalEnvelope(envelope: unknown, expectedSigner: string, options: CheckOptions = {}): Promise<VerificationResult> {
+  const result = await checkAttestation(envelope, expectedSigner, options);
+  if (!result.valid || (envelope as CanonicalEnvelope).attestation.paymentTransactionHash === null) return result;
+  return { ...result, valid: false, reason: "This response names a payment, and its signature alone does not prove one. Check it with verifyPaidResponse" };
+}
+
+export interface CheckOptions {
+  now?: Date;
+  expectedChainId?: number;
+}
+/** Another format than the current one: see legacy.ts. */
+export interface Format {
+  schema: { safeParse(value: unknown): { success: true } | { success: false; error: { issues: { path: PropertyKey[]; message: string }[] } } };
+  version: string;
+}
+
+/**
+ * Whether an envelope is intact, and `expectedSigner` signed it. This is one step of checking a paid response, and shows
+ * nothing about the payment.
+ */
+export async function checkAttestation(envelope: unknown, expectedSigner: string, options: CheckOptions = {}, format: Format = { schema: envelopeSchema, version: "3" }): Promise<VerificationResult> {
   const now = options.now ?? new Date();
   const result: VerificationResult = {
     valid: false,
@@ -80,7 +96,7 @@ export async function verifyCanonicalEnvelope(
   };
   const fail = (reason: string) => ({ ...result, reason });
 
-  const parsed = envelopeSchema.safeParse(envelope);
+  const parsed = format.schema.safeParse(envelope);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     return fail(`Malformed envelope at ${issue?.path.join(".") || "root"}: ${issue?.message}`);
@@ -112,7 +128,7 @@ export async function verifyCanonicalEnvelope(
   try {
     // Rejecting the malleable high-s twin keeps one valid signature per message, as the contract does.
     if (BigInt(`0x${signature.slice(66, 130)}`) > HALF_ORDER) return fail("Signature is not in canonical form");
-    result.recoveredSigner = await recoverTypedDataAddress({ ...attestationTypedData(payload.endpoint, attestation), signature: signature as Hex });
+    result.recoveredSigner = await recoverTypedDataAddress({ ...attestationTypedData(payload.endpoint, attestation, { ...attestationDomain(attestation.chainId), version: format.version }), signature: signature as Hex });
   } catch {
     return fail("Signature is not recoverable");
   }
@@ -137,7 +153,7 @@ export async function verifyCanonicalEnvelope(
  */
 export async function verifyCorrection(envelope: unknown, correction: unknown, expectedSigner: string): Promise<{ valid: boolean; paymentTransactionHash: string | null; reason: string | null }> {
   const fail = (reason: string) => ({ valid: false, paymentTransactionHash: null, reason });
-  const original = await verifyCanonicalEnvelope(envelope, expectedSigner);
+  const original = await checkAttestation(envelope, expectedSigner);
   if (!original.valid) return fail(`The envelope is not valid: ${original.reason}`);
   const { attestation, endpoint } = envelope as CanonicalEnvelope;
   const parsed = attestationSchema.safeParse(correction);

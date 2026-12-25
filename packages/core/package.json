@@ -12,6 +12,14 @@
       "types": "./dist/verify.d.ts",
       "default": "./dist/verify.js"
     },
+    "./register": {
+      "types": "./dist/register.d.ts",
+      "default": "./dist/register.js"
+    },
+    "./legacy": {
+      "types": "./dist/legacy.d.ts",
+      "default": "./dist/legacy.js"
+    },
     "./pay": {
       "types": "./dist/chain/x402.d.ts",
       "default": "./dist/chain/x402.js"

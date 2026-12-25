@@ -185,6 +185,7 @@ export async function buildApp(config: Config, store: Store, logStream?: { write
 
   app.post("/v1/verify", metered, (request) => service.verify(request.body));
   app.get("/v1/oracle/info", metered, () => service.info());
+  app.get("/v1/operators", metered, () => service.operators());
   app.get("/v1/stats", metered, () => service.stats());
   app.get("/v1/receipts", metered, async (request) => {
     const { receipts, nextCursor } = await store.listReceipts(receiptsQuery.parse(request.query));

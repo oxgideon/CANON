@@ -205,6 +205,8 @@ describe("api behaviour", () => {
     const { body } = await get("/v1/quote?symbol=AAPL");
     expect(CanonicalEnvelope.required.slice().sort()).toEqual(Object.keys(body).sort());
     expect(CanonicalEnvelope.additionalProperties).toBe(false);
+    // A paid one has one part more, and a client that was generated from this must not refuse it.
+    expect(CanonicalEnvelope.properties.release.required).toEqual(["bundle", "receipt", "signatures", "register"]);
   });
   it("says that limits and priority apply to one instance", async () => {
     expect((await get("/v1/oracle/info")).body.capacity).toEqual({ scope: "instance", maxConcurrentReads: 32, maxConcurrentDocuments: 16, maxDocumentsPerCaller: 4, maxConcurrentReadsPerProvider: 8, maxProviderReadsPerCaller: 4, queueSize: 500, queueTimeoutMs: 10_000 });
@@ -214,7 +216,7 @@ describe("api behaviour", () => {
     expect(info.signer).toEqual({ address: accounts.oracle.address, free: accounts.oracle.address, authorizedOnchain: null });
     expect((await get("/health")).body).toMatchObject({ status: "ok", payments: "disabled" });
     const spec = (await get("/openapi.json")).body;
-    for (const path of ["/v1/normalize", "/v1/quote", "/v1/dex/liquidity", "/v1/wallet/state", "/v1/tx/decode", "/v1/oracle/info", "/v1/stats", "/v1/receipts", "/v1/verify", "/health"]) expect(spec.paths).toHaveProperty([path]);
+    for (const path of ["/v1/normalize", "/v1/quote", "/v1/dex/liquidity", "/v1/wallet/state", "/v1/tx/decode", "/v1/oracle/info", "/v1/stats", "/v1/operators", "/v1/receipts", "/v1/verify", "/health"]) expect(spec.paths).toHaveProperty([path]);
     expect(await (await fetch(`${api.url}/llms.txt`)).text()).toMatch(/canon_stock_quote/);
     expect((await get("/nope")).body.error.code).toBe("NOT_FOUND");
     expect((await get("/health")).headers.get("x-content-type-options")).toBe("nosniff");

@@ -19,8 +19,10 @@ Use a separate key for each role.
 | --- | --- | --- |
 | Contract owner | Nothing | Use a multisig. Can change signers, fee shares and tiers |
 | Deployer | ETH | Needed once |
-| Oracle signer | A little ETH | `ORACLE_PRIVATE_KEY`. Signs responses and sends checkpoints |
+| Oracle signer | A little ETH | `ORACLE_PRIVATE_KEY`. Signs paid responses and sends checkpoints |
 | Free signer | Nothing | `FREE_SIGNER_PRIVATE_KEY`. Signs only what nobody paid for |
+| Two keepers | Nothing | `KEEPER_SIGNER_URL`, one each, at two administrators who are not CANON's. See [The keepers](#the-keepers) |
+| Publisher | A little ETH | `PUBLISHER_PRIVATE_KEY`, at the first keeper. Pays for the public register, and has no other power |
 | Facilitator | A little ETH | `X402_FACILITATOR_PRIVATE_KEY`, only if self-hosted. Payers can waste some of it, so keep little there and alert on the balance |
 
 ## 3. Deploy the contracts
@@ -69,6 +71,7 @@ OPERATOR_LIST=<version>:<hash>
 HISTORY_SIGNER_URL=https://...
 CHECKER_URL=https://...
 CHECKER_TOKEN=...
+KEEPER_URLS=https://...,https://...
 ORACLE_PRIVATE_KEY=0x...
 FREE_SIGNER_PRIVATE_KEY=0x...
 RPC_URL=https://...
@@ -150,6 +153,55 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | `it is not final yet`, or that the providers contradict each other, for long | Nothing is decided meanwhile, and operators cannot overrule it. Find out which provider is wrong. Two operators can approve another one |
 
 If its key is lost or stolen, `witness freeze`, then two operators approve a list with another `terms.checker`. What the old key signed before that entry stays valid, so run `operator audit` and look at what it stated since it may have been stolen. A fact that it stated falsely cannot be changed. Restart the checker with the new key.
+
+### The keepers
+
+[The keepers](ARCHITECTURE.md#the-keepers) are two copies of `apps/keeper`. Without both of them nobody is charged, and without what they sign no client takes a paid response. They are worth something only if CANON cannot change them. **You have to make sure** that each one runs under another administrator, best another organisation, with its own database, key service and RPC provider. Nothing can check that.
+
+> **Nothing of this has ever run anywhere but on one machine, with a local chain as the public register.** CANON can turn a local chain back, so that shows how it works, and not that it protects. The register on mainnet needs a deployment of its own, which nobody has decided on yet.
+
+1. **The register**: a second `CanonRegistry`, only for this. Never use the one in `REGISTRY_ADDRESS`: receipts in it would look like lost outcomes, and stop the keepers. The API refuses that. Its owner allows the publisher's address with `setSigner`.
+2. **Each keeper, at its own administrator:**
+   - An empty Postgres database. Run `keeper install` with the owner's login in `KEEPER_ADMIN_URL`, then `CREATE ROLE <name> LOGIN PASSWORD '…' IN ROLE canon_keeper_service`. Commands are run as `pnpm --filter @canon/keeper keeper <command>`. Keep the owner's login offline.
+   - `KEEPER_NUMBER` (1 or 2), `KEEPER_DATABASE_URL`, `KEEPER_PEER_URL` (the other one), `KEEPER_RPC_URL`, `KEEPER_SIGNER_URL` and `OPERATOR_LIST`. The first one also gets `PUBLISHER_PRIVATE_KEY`. A keeper does not start in production with any key or database of the API's or the checker's in its settings.
+3. **Two operators approve a list** with `terms.register`: `contract`, `since` (the block at which to begin reading), `publisher`, `keepers` (both addresses, the first one first), `api` (the address of `ORACLE_PRIVATE_KEY`) and `free` (the address of `FREE_SIGNER_PRIVATE_KEY`). A later list can change the keys, and never leave the register or replace it. If there were payments before, the same list needs `terms.archive`: see [The changeover](#the-changeover).
+4. **Set `OPERATOR_LIST` to this list**, for the API, the checker, both keepers, the website, and in your documentation for clients. Set `KEEPER_LIST_FILE` at the first keeper to a file with it, for its first start.
+5. Run `pnpm --filter @canon/keeper start` at each, and put TLS in front. What they show is public, so clients can ask them too. Each needs the other one for its first start.
+6. Set `KEEPER_URLS` for the API and the checker, the first keeper first. Restart the checker, and then the API.
+7. After every later list, one operator runs `operator publish`. After a revocation, set `OPERATOR_LIST` everywhere again, because a client that trusts an older list follows it only by the signatures of the operators in it.
+
+Operators need `KEEPER_URLS`, and `RPC_URL` and `RPC_URL_SECOND`, two providers of their own.
+
+| What happened | What to do |
+| --- | --- |
+| A keeper or the register cannot be reached | Nobody new is charged. Payments that were made are answered once it is back |
+| The publisher's wallet is empty | The same. Alert on its balance |
+| One keeper lost its database | `keeper install` in an empty one, then start it. It takes everything over from the other, and checks it |
+| `this keeper could not go on`, because of a list to trust | It waits for the list in its `OPERATOR_LIST`. Run `operator publish` |
+| The keepers are stopped | See below |
+| One operator sees something wrong | `operator stop <reason>`. One is enough |
+
+**When the keepers are stopped**, they record nothing, for as long as two operators have not looked. The reason is in `GET /state`. Find out **what went back in time**, and keep every database as it is.
+
+1. If a keeper has lost entries, look for them in a backup of its database, and at the other keeper. The register shows how many there have to be.
+2. If the witness has lost decisions, put them back as in [Stopping payments and putting records back](#stopping-payments-and-putting-records-back).
+3. One operator runs `operator reopen`. It lists `decisionsThatTheWitnessLost`, and what is in the register and at no keeper. Such a payment can never get another outcome. Another operator looks for themselves, and runs `operator cosign <file>`. Then the checker compares as well, and signs last.
+
+If the witness lost a decision that the keepers have, the payer still gets the same response: the API gets it from them, once two operators have released the payment.
+
+### The changeover
+
+From `canon/2`, in which one signature was all that a response had, to `canon/3`. **The order matters**:
+
+1. **Release the new clients first**: `@canon/core`, the website and the agents. Old clients refuse the new terms before they sign a payment, so they pay for nothing that they cannot check.
+2. Stop the API, and wait until it has nothing open: `refunds` and `witness held` are empty. Payments that are still open afterwards end as refunds.
+3. One operator runs `operator archive <file>`. It writes down every old response, and every decision at the witness, and prints the hash. It names what contradicts itself, and repairs nothing. Another one makes the same file from their own copy of the database, and compares the hash.
+4. Two operators approve the list with `terms.register` and `terms.archive`, with **new keys** for `api` and `free`. The archive can never be changed again.
+5. Publish the archive file, and that list, next to your documentation.
+6. Start the keepers, and run `keeper archive <file>` at the first one. Then start the checker and the API. Nobody is charged before the archive is at both.
+7. **Destroy the old key**, and only then revoke it with `setSigner(old, false)`.
+
+No old record is changed or signed again, and payers can collect old responses as before. **What this cannot do:** an old client that only verifies goes on believing the old key, even after it was revoked. If somebody steals that key, only an update of the client helps.
 
 ### Operators
 
@@ -326,7 +378,7 @@ Balancer settings, sticky sessions and larger queues cannot give consistent prio
 
 ## 5. Run the web app
 
-Set `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_CANON_SIGNER` and `NEXT_PUBLIC_CANON_VAULT` before building, because they are compiled in. The page signs payments only to that vault, in USDG on Robinhood Chain, and up to `NEXT_PUBLIC_MAX_USDG_PER_CALL`, whatever the API answers. Without the vault it signs none.
+Set `NEXT_PUBLIC_API_URL`, `NEXT_PUBLIC_CANON_SIGNER` (the signer of **free** responses), `NEXT_PUBLIC_OPERATOR_LIST` and `NEXT_PUBLIC_CANON_VAULT` before building, because they are compiled in. Without the list the page never calls a paid response valid. It looks up payments at `NEXT_PUBLIC_RPC_URL`, which should be another provider than the API's. The page signs payments only to that vault, in USDG on Robinhood Chain, and up to `NEXT_PUBLIC_MAX_USDG_PER_CALL`, whatever the API answers. Without the vault it signs none.
 
 ```bash
 pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filter @canon/web start
@@ -340,9 +392,13 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 
 ## Changing the signer
 
-1. The owner calls `setSigner(newSigner, true)`.
-2. Tell consumers the new address, then change `ORACLE_PRIVATE_KEY` and `NEXT_PUBLIC_CANON_SIGNER`.
-3. After old envelopes have expired, call `setSigner(oldSigner, false)`. If a key has leaked, do this first.
+**For paid responses**, the operators' list says whose signature counts:
+
+1. The owner calls `setSigner(newSigner, true)`, if the key also sends checkpoints.
+2. Two operators approve a list with another `terms.register.api`, and one runs `operator publish`. Change `ORACLE_PRIVATE_KEY` for the API and `RESPONSE_SIGNER` for the checker, and restart both. Old responses stay valid, because the keepers and the register have them. A leaked key alone can make no new one.
+3. Call `setSigner(oldSigner, false)`. If the key has leaked, do this first.
+
+**For free responses**: a list with another `terms.register.free`, then `FREE_SIGNER_PRIVATE_KEY`, `NEXT_PUBLIC_CANON_SIGNER`, and the address in your documentation. Whoever has a leaked one can sign free responses until each client has the new address.
 
 ## Refunds
 
@@ -365,7 +421,8 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 | State | Meaning | Next |
 | --- | --- | --- |
 | `refund_due` | Decided by the witness | One person runs `refunds request <id>`, and another `witness approve <number>` |
-| `approved` | Agreed by two people | `refunds prepare <id>` prints what the multisig's owners sign. `refunds sign <id> <signature>` checks it, and prints what to submit |
+| `approved` | Agreed by two people, and not on record at the keepers yet | One runs `operator record <payment key>`, and another `operator cosign <file>`. Both look at the payment again. From then on no response can count for it |
+| `approved`, and on record | In the public register, in a finalized block | `refunds prepare <id>` prints what the multisig's owners sign. `refunds sign <id> <signature>` checks it, and prints what to submit |
 | `signed` | It can be on the chain from now on | Anyone submits it. Submitting it again is safe |
 | `sent` | Somebody says that they submitted it | Nothing depends on this. It is a note |
 | `refunded` | A finalized block shows it | Done |
@@ -374,7 +431,8 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 - **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send CANON another amount than was agreed. Money came in, so CANON never says that nothing was charged. It delivers nothing. Two operators can end it with `refunds close`, and then what came in is due for a refund.
 - `refunds check` compares every open refund with the chain. A refund that was only marked as `refunded` is reported and put back, and a real one is still possible. An authorization that expired unused, in a finalized block, can be prepared and signed again.
 - Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. So the wallet is part of the list of operators. A list with another one is refused while anything that the old one signed can still be paid. After the change, no refund is prepared for a day, and none that an old wallet has paid.
-- **Each owner of the multisig checks what they are to sign**, on a machine of their own: `operator check-refund <typed data file> <payment key> <transaction hash of the payment> <list file>`. It needs only the list, `OPERATOR_LIST` and an `RPC_URL`, and nothing from CANON's servers. It shows that this returns one finalized payment, whole, to whoever made it. It cannot show whether a response was delivered for it.
+- **Each owner of the multisig checks what they are to sign**, on a machine of their own: `operator check-refund <typed data file> <payment key> <transaction hash of the payment> <list file>`. It needs only the list, `OPERATOR_LIST` and an `RPC_URL`, and nothing from CANON's servers. It shows that this returns one finalized payment, whole, to whoever made it. With `KEEPER_URLS` and `RPC_URL_SECOND` it also shows that the refund is in the public register, and that no response came before it. **Nothing forces an owner to check**: the multisig does not know any of this.
+- **A payer who can prove that their response cannot be read** gets a refund on record at the keepers. Showing it gives away the retrieval nonce of that one payment. **The witness cannot approve the payout yet**, because its decision is a response, and that needs a change to the witness. Until then such a case stays open, and nothing is paid.
 - If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `packages/core/src/chain/evidence.ts`. The payment checker then confirms nothing either.
 - `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to CANON that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
 - All commands are run as `pnpm --filter @canon/api refunds <command>`. None holds a key or sends a transaction.
@@ -410,6 +468,8 @@ The migrations `0009_witness_identity` and `0010_held_since` each add one column
 The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 6, and the API a [service that signs its history](#the-signed-history): follow [Upgrading the witness](#upgrading-the-witness). Operators need [keys and a list](#operators), and `OPERATOR_LIST` takes the place of `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS`. Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
 
 The payment checker came after that: the witness needs version 7, and the API needs a running [checker](#the-payment-checker), `CHECKER_URL`, `CHECKER_TOKEN` and a `FREE_SIGNER_PRIVATE_KEY`. The API no longer uses `RPC_URL_SECOND`. Free responses now have another signer than paid ones: `/v1/oracle/info` shows both.
+
+Then came the keepers, and `canon/3`. The migration `0012_keepers` adds two columns at startup: in which format each receipt was signed, and what the keepers signed about a payment. Older rows keep every value. The witness stays at version 7. Follow [The keepers](#the-keepers) and [The changeover](#the-changeover). Paid calls need `KEEPER_URLS` in production, and clients `verifyPaidResponse`.
 
 ## Moving from SQLite to Postgres
 

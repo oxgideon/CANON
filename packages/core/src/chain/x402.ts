@@ -10,7 +10,10 @@ export interface PaymentBinding {
   /** Changes whenever the deployment may have forgotten payments. */
   epoch: string;
 }
-export const PAYMENT_SCHEME = "CANON payment/1";
+/** A client that knows only the first scheme refuses this one before it signs, so it cannot pay for a response that it could not check. */
+export const PAYMENT_SCHEME = "CANON payment/2";
+/** CANON takes no authorization that is good for longer, and a client should sign none. */
+export const MAX_AUTHORIZATION_SECONDS = 900;
 
 /**
  * The EIP-3009 nonce of a payment. It commits to the deployment, so no other one can take the payment for its own, and
@@ -79,6 +82,7 @@ export async function createCanonPayment(required: PaymentTerms, signer: Payment
   if (!isAddressEqual(terms.payTo as Address, limits.payTo)) throw new Error(`The terms ask to pay ${terms.payTo}, not ${limits.payTo}`);
   const value = BigInt(terms.amount);
   if (value > limits.maxAmount) throw new Error("The price is over the limit");
+  if (!Number.isInteger(terms.maxTimeoutSeconds) || terms.maxTimeoutSeconds < 1 || terms.maxTimeoutSeconds > MAX_AUTHORIZATION_SECONDS) throw new Error(`The terms ask for an authorization of ${terms.maxTimeoutSeconds} seconds, and ${MAX_AUTHORIZATION_SECONDS} is the most`);
   const retrievalNonce = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
   const message = {
     from: getAddress(signer.address), to: getAddress(terms.payTo), value, validAfter: 0n,

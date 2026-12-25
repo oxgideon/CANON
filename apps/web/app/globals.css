@@ -21,6 +21,10 @@ button, input, select, textarea { font: inherit; color: var(--ink); }
 .muted { color: var(--muted); }
 .link { color: var(--violet-deep); text-underline-offset: 3px; text-decoration-thickness: 1px; }
 
+.test-banner { position: sticky; top: 0; z-index: 11; min-height: 44px; padding: 8px 24px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 2px 14px; background: #ffc83d; color: #1c1b1f; font-size: 14px; line-height: 1.4; text-align: center; border-bottom: 2px solid #1c1b1f; }
+.test-banner strong { letter-spacing: .06em; font-weight: 700; }
+.test-banner ~ .nav { position: static; }
+
 .nav { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--paper) 92%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
 .nav .wrap { display: flex; align-items: center; gap: 36px; height: 68px; }
 .nav .brand { display: flex; color: var(--ink); }

@@ -3,7 +3,7 @@ import { type Approval, type Operator, type OperatorList, DAY, MAX_APPROVAL_SECO
 import type { Address, Hex, LocalAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { Pin } from "../../src/authority.js";
-import { USDG, accounts, key } from "../harness.js";
+import { LOCAL_CHAIN_ID, USDG, accounts, key } from "../harness.js";
 import type { WitnessEntry } from "../../src/db/store.js";
 import { GENESIS, WITNESS_VERSION, entryTypedData, nextHead } from "../../src/witness.js";
 
@@ -22,11 +22,11 @@ export const checkerKey = privateKeyToAccount(key(121));
 /** An operator who showed that the key is theirs. The person has the name of the login. */
 export async function enrol(deployment: string, name: string, change: Partial<Operator> = {}, account = keys[name] as LocalAccount): Promise<Operator> {
   const base = { person: name, login: name, key: small(account.address), from: seconds() - 60, until: seconds() + 80 * DAY, challenge: `0x${"ab".repeat(32)}` as Hex, enrolledAt: seconds() - 60, ...change };
-  return { ...base, proof: change.proof ?? (await account.signTypedData(enrolmentTypedData(deployment, 4663, base))) };
+  return { ...base, proof: change.proof ?? (await account.signTypedData(enrolmentTypedData(deployment, LOCAL_CHAIN_ID, base))) };
 }
 export async function firstList(deployment: string, terms: Partial<OperatorList["terms"]> = {}): Promise<OperatorList> {
   return {
-    format: "CANON operators/1", deployment, chainId: 4663, version: 1, previous: null, revoked: [],
+    format: "CANON operators/1", deployment, chainId: LOCAL_CHAIN_ID, version: 1, previous: null, revoked: [],
     operators: await Promise.all(["alice", "bob", "carol"].map((name) => enrol(deployment, name))),
     recovery: { officer: small(keys.officer!.address), witnessOwner: small(keys.witnessOwner!.address), deployer: small(keys.deployer!.address) },
     terms: {
@@ -46,7 +46,7 @@ export async function newest(sql: Sql): Promise<OperatorList | null> {
 export async function message(sql: Sql, action: string, target = "", change: Partial<Approval> = {}): Promise<Approval> {
   const [[at], list] = [await sql("SELECT deployment, seq, head FROM canon_witness.state"), await newest(sql)];
   return {
-    deployment: at.deployment, chainId: 4663, action, target, content: ZERO_HASH, seq: Number(at.seq), head: `0x${at.head}`, listVersion: list?.version ?? 0, listHash: list ? pinOf(list).hash : ZERO_HASH,
+    deployment: at.deployment, chainId: LOCAL_CHAIN_ID, action, target, content: ZERO_HASH, seq: Number(at.seq), head: `0x${at.head}`, listVersion: list?.version ?? 0, listHash: list ? pinOf(list).hash : ZERO_HASH,
     requestId: randomNonce() as Hex, issuedAt: seconds(), expiresAt: seconds() + MAX_APPROVAL_SECONDS, ...change,
   };
 }
@@ -97,7 +97,7 @@ export async function history(deployment: string, entries: { kind: string; key: 
     const head = nextHead(previous, { seq, ...entry });
     const by = actor === "checker" ? checker : account;
     const signs = (actor === "api" || actor === "checker") && seq > unsigned;
-    const typed = entryTypedData({ deployment, chainId: 4663, seq, previous, head, at, key: small(by.address), actor: actor === "checker" ? "checker" : "api" });
+    const typed = entryTypedData({ deployment, chainId: LOCAL_CHAIN_ID, seq, previous, head, at, key: small(by.address), actor: actor === "checker" ? "checker" : "api" });
     made.push({ seq, head, ...entry, actor: signs ? `${actor} ${at} ${await by.signTypedData(typed)}` : actor });
   }
   return made;

@@ -20,6 +20,10 @@ To try payments, staking and checkpoints without real funds, run everything on a
 pnpm stack:local    # API on :4000, and prints the command to run the demo agents
 ```
 
+This chain has the same ID as Robinhood Chain, so a payment signed here could count there too. **Never use a wallet that holds real USDG with it.** To see the banner on the website, set `NEXT_PUBLIC_TEST_ENVIRONMENT=true`.
+
+To show it to people elsewhere, behind a password and on a chain with an ID of its own, use `pnpm stack:staging`: see [docs/STAGING.md](docs/STAGING.md).
+
 ## Layout
 
 | Path | Contents |

@@ -3,10 +3,13 @@ import { GeistSans } from "geist/font/sans";
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 import { Nav } from "@/components/nav";
+import { TestBanner } from "@/components/test-banner";
+import { NETWORK } from "@/lib/network";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: { default: "CANON: signed data for AI agents", template: "%s | CANON" },
+  title: NETWORK.test ? { default: "TEST | CANON", template: "TEST | %s | CANON" } : { default: "CANON: signed data for AI agents", template: "%s | CANON" },
+  ...(NETWORK.test && { robots: { index: false, follow: false } }),
   description: "Web and Robinhood Chain data, normalized and cryptographically signed, over REST and MCP.",
 };
 export const viewport: Viewport = { themeColor: "#faf9f6" };
@@ -15,6 +18,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className={`${GeistSans.variable} ${GeistMono.variable}`}>
       <body>
+        <TestBanner />
         <Nav />
         <main>{children}</main>
         <footer className="footer">

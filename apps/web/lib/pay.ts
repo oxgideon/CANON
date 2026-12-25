@@ -5,6 +5,7 @@ import { type PublishedList, type Reader, followLists, verifyPaidResponse } from
 import { type CanonicalEnvelope, checkAttestation, verifyCanonicalEnvelope } from "@canon/core/verify";
 import type { PaymentRequired } from "@x402/core/types";
 import { type Info, type Payment, PINNED_SIGNER, getJson } from "./api";
+import { MAINNET_ID, NETWORK } from "./network";
 import { type EIP1193Provider, type Hex, createPublicClient, createWalletClient, custom, defineChain, http, isAddress, parseUnits } from "viem";
 
 declare global {
@@ -13,20 +14,27 @@ declare global {
   }
 }
 
-/** USDG on Robinhood Chain. */
-const CHAIN_ID = 4663;
+/** USDG on Robinhood Chain, and the test token on a test chain. */
+const CHAIN_ID = NETWORK.chainId;
 const USDG = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
-const RPC_URL = process.env.NEXT_PUBLIC_RPC_URL || "https://rpc.mainnet.chain.robinhood.com";
+const RPC_URL = NETWORK.rpcUrl;
 /** What this page may sign, fixed when it was built. An API that somebody took over must not be able to widen it. */
 export function limits(vault = process.env.NEXT_PUBLIC_CANON_VAULT, most = process.env.NEXT_PUBLIC_MAX_USDG_PER_CALL || "0.05"): PaymentLimits {
   if (!vault || !isAddress(vault)) throw new Error("This page was built without CANON's vault address, so it signs no payments");
   return { chainId: CHAIN_ID, asset: USDG, maxAmount: parseUnits(most, 6), payTo: vault };
 }
 
-export const hasWallet = () => typeof window !== "undefined" && Boolean(window.ethereum);
+/** On a test chain only the shared test wallet pays, so that nobody has to connect a wallet of their own there. */
+export const hasWallet = () => (NETWORK.chainId !== MAINNET_ID ? Boolean(NETWORK.walletKey) : typeof window !== "undefined" && Boolean(window.ethereum));
 
 /** Asks the browser wallet to sign the USDG authorization. The API submits it, so the payer needs no gas. */
 export async function signPayment(required: PaymentRequired, explorerUrl: string): Promise<Payment> {
+  if (CHAIN_ID !== MAINNET_ID) {
+    if (!NETWORK.walletKey) throw new Error("This test environment has no test wallet");
+    const { privateKeyToAccount } = await import("viem/accounts");
+    const { headers, retrievalNonce } = await createCanonPayment(required, privateKeyToAccount(NETWORK.walletKey), limits());
+    return { header: headers["PAYMENT-SIGNATURE"], retrievalNonce };
+  }
   if (!window.ethereum) throw new Error("No browser wallet was found");
   const agreed = limits();
   const id = agreed.chainId;

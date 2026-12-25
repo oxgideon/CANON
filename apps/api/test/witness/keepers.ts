@@ -8,7 +8,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { install } from "../../../keeper/src/schema.js";
 import { startKeeper } from "../../../keeper/src/service.js";
 import { loadConfig } from "../../src/config.js";
-import { type Chain, accounts, key } from "../harness.js";
+import { type Chain, LOCAL_CHAIN_ID, accounts, key } from "../harness.js";
 import { Server, freePort } from "./cluster.js";
 import { pinOf } from "./operators.js";
 
@@ -49,7 +49,7 @@ export async function createKeepers(chain: Chain, list: OperatorList, more: { lo
     clients: urls.map((url) => keeperClient(url)) as [KeeperClient, KeeperClient],
     settings: (i: 0 | 1) => ({
       production: false, number: (i + 1) as 1 | 2, host: "127.0.0.1", port: ports[i], databaseUrl: server.url("service", server.port, names[i]), peerUrl: urls[1 - i] as string, pin: pinOf(list), listFile,
-      key: KEEPER_KEYS[i] as Hex | null, signer: null, publisherKey: i === 0 ? PUBLISHER_KEY : null, chain: { ...loadConfig({}).chain, rpcUrl: chain.rpcUrl }, confirmations: 1, ...change[i],
+      key: KEEPER_KEYS[i] as Hex | null, signer: null, publisherKey: i === 0 ? PUBLISHER_KEY : null, chain: { ...loadConfig({}).chain, chainId: LOCAL_CHAIN_ID, rpcUrl: chain.rpcUrl }, confirmations: 1, ...change[i],
     }),
     async start(i: 0 | 1): Promise<void> {
       running[i] = await startKeeper(keepers.settings(i), { info: say("info"), warn: say("warn"), error: say("error") }, { followMs: 100, publishMs: 50 });

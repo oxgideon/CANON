@@ -6,7 +6,11 @@ import { privateKeyToAccount } from "viem/accounts";
 const env = (name: string) => process.env[name] || undefined;
 if (env("OUTBOUND_USE_ENV_PROXY") === "true") useEnvironmentProxy();
 export const API_URL = (env("CANON_API_URL") ?? "http://localhost:4000").replace(/\/$/, "");
-const NETWORK = `eip155:${ROBINHOOD_CHAIN_ID}` as const;
+/** Another chain than the real one, for a test environment. It needs a provider of its own, so that nothing is asked of the real chain. */
+const CHAIN_ID = Number(env("CANON_CHAIN_ID") ?? ROBINHOOD_CHAIN_ID);
+if (!Number.isSafeInteger(CHAIN_ID) || CHAIN_ID < 1) throw new Error("CANON_CHAIN_ID must be a chain ID");
+if (CHAIN_ID !== ROBINHOOD_CHAIN_ID && !env("CANON_RPC_URL")) throw new Error("Set CANON_RPC_URL as well when CANON_CHAIN_ID is set");
+const NETWORK = `eip155:${CHAIN_ID}` as const;
 const account = env("AGENT_PRIVATE_KEY") ? privateKeyToAccount(env("AGENT_PRIVATE_KEY") as Hex) : null;
 const vault = env("CANON_VAULT") as Hex | undefined;
 const maxPerCall = BigInt(amountFromDecimal(env("AGENT_MAX_USDG_PER_CALL") ?? "0.05", 6).units);
@@ -48,7 +52,7 @@ export async function pay(required: PaymentRequired): Promise<Payment> {
   const price = amountFromUnits(BigInt(terms.amount), 6).decimal;
   if (BigInt(terms.amount) > maxPerCall) throw new Error(`Price ${price} USDG is over this agent's limit per call`);
   log("payment", `authorizing ${price} USDG from ${account.address}`);
-  return createCanonPayment(required, account, { chainId: ROBINHOOD_CHAIN_ID, asset: ROBINHOOD_DEFAULTS.usdg, maxAmount: maxPerCall, payTo: vault });
+  return createCanonPayment(required, account, { chainId: CHAIN_ID, asset: ROBINHOOD_DEFAULTS.usdg, maxAmount: maxPerCall, payTo: vault });
 }
 
 /**
@@ -74,7 +78,7 @@ export async function accept(value: unknown, signer: string, expected: { endpoin
     const check = await verifyPaidResponse(value, { rules: await trustedRules(), client, payer: expected.payment.payload.payload.authorization.from, endpoint: expected.endpoint });
     if (check.status !== "valid") throw new Error(`Rejected response: ${check.reason}`);
   } else {
-    const check = await verifyCanonicalEnvelope(value, signer, { expectedChainId: ROBINHOOD_CHAIN_ID });
+    const check = await verifyCanonicalEnvelope(value, signer, { expectedChainId: CHAIN_ID });
     if (!check.valid) throw new Error(`Rejected response: ${check.reason}`);
   }
   if (envelope.endpoint !== expected.endpoint) throw new Error(`Rejected response: expected ${expected.endpoint}, got ${envelope.endpoint}`);

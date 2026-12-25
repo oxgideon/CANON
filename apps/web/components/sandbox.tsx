@@ -3,6 +3,7 @@ import type { CanonicalEnvelope } from "@canon/core/verify";
 import type { PaymentRequired } from "@x402/core/types";
 import { type FormEvent, type ReactNode, useEffect, useState } from "react";
 import { type ApiError, type Info, type Payment, type PaymentState, callOracle, useApi } from "@/lib/api";
+import { MAINNET_ID, NETWORK } from "@/lib/network";
 import { hasWallet, signPayment } from "@/lib/pay";
 import { type Call, type Saved, UnresolvedPayments, collect, mayPayAgain } from "@/lib/payments";
 import { EnvelopeView } from "./envelope";
@@ -140,7 +141,7 @@ export function Sandbox() {
         )}
         {tab === "dex" && (
           <form key="dex" onSubmit={submit((form) => get("/v1/dex/liquidity", form))}>
-            <Field label="Token address" hint="Filled in with WETH"><input className="mono" name="token" defaultValue="0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73" required spellCheck={false} /></Field>
+            <Field label="Token address" hint={NETWORK.sampleToken ? "Filled in with a test stock" : "Filled in with WETH"}><input className="mono" name="token" defaultValue={NETWORK.sampleToken ?? "0x0Bd7D308f8E1639FAb988df18A8011f41EAcAD73"} required spellCheck={false} /></Field>
             <Field label="Pair token address (optional)" hint="The price is given in this token. USDG if left empty"><input className="mono" name="pair" spellCheck={false} /></Field>
             <Field label="Venue"><select name="venue"><option value="all">All venues</option><option value="uniswap-v2">Uniswap v2</option><option value="uniswap-v3">Uniswap v3</option><option value="uniswap-v4">Uniswap v4</option><option value="aero">Aero</option><option value="ramses">Ramses</option></select></Field>
             {button}
@@ -213,9 +214,9 @@ function Unpaid({ terms, error, onPay }: { terms: PaymentRequired; error?: strin
     <div className="stack">
       {error && <p className="notice bad">{error}</p>}
       <div className="notice">
-        <strong>This call costs {price} USDG.</strong>
-        <p>Your wallet signs a one-time USDG authorization for exactly this amount. You pay no gas. CANON submits it once your response is ready. If the reply gets lost, this page keeps the payment, and you can ask again without paying twice.</p>
-        {hasWallet() ? <button type="button" className="button primary" onClick={onPay}>Pay {price} USDG</button> : <p style={{ marginTop: 8 }}>Install a browser wallet to pay here, or use an x402 client.</p>}
+        <strong>This call costs {price} {NETWORK.test ? "test USDG" : "USDG"}.</strong>
+        <p>{NETWORK.walletKey ? "The shared test wallet" : "Your wallet"} signs a one-time USDG authorization for exactly this amount. You pay no gas. CANON submits it once your response is ready. If the reply gets lost, this page keeps the payment, and you can ask again without paying twice.</p>
+        {hasWallet() ? <button type="button" className="button primary" onClick={onPay}>Pay {price} {NETWORK.walletKey ? "test USDG" : "USDG"}</button> : <p style={{ marginTop: 8 }}>{NETWORK.chainId !== MAINNET_ID ? "This test environment has no test wallet." : "Install a browser wallet to pay here, or use an x402 client."}</p>}
       </div>
       <dl className="facts">
         <dt>Network</dt><dd className="mono">{offer.network}</dd><dt>Token</dt><dd className="mono">{offer.asset}</dd><dt>Pay to</dt><dd className="mono">{offer.payTo}</dd>

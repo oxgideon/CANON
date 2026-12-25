@@ -1,7 +1,7 @@
 // Everything that a payment passes through, each on its own server: the API, its database, the witness and the chain.
 import type { AddressInfo } from "node:net";
 import { createChain, usdgCode } from "@canon/core";
-import { type Api, accounts, key, startApi, startChain } from "../harness.js";
+import { type Api, LOCAL_CHAIN_ID, accounts, key, startApi, startChain } from "../harness.js";
 import { Checker, type Options } from "../../../checker/src/checker.js";
 import { createCheckerServer } from "../../../checker/src/server.js";
 import { loadConfig } from "../../src/config.js";
@@ -68,7 +68,7 @@ export async function createWorld({ standby = false, keepers: withKeepers = fals
   const keepers: Keepers | null = withKeepers ? await createKeepers(chain, list) : null;
   const checkerProxy = await startProxy(witness.port);
   const TOKEN = "test-token-of-the-checker-0123456789";
-  const chainAt = (rpcUrl: string) => createChain({ ...loadConfig({}).chain, rpcUrl });
+  const chainAt = (rpcUrl: string) => createChain({ ...loadConfig({}).chain, chainId: LOCAL_CHAIN_ID, rpcUrl });
   const code = await usdgCode(chainAt(chain.rpcUrl).client, USDG);
   const heard: { level: string; about: any; message: string }[] = [];
   const say = (level: string) => (about: object, message: string) => void heard.push({ level, about, message });
@@ -96,7 +96,7 @@ export async function createWorld({ standby = false, keepers: withKeepers = fals
   let checking: Awaited<ReturnType<typeof startChecker>> | null = await startChecker();
   const env: Record<string, string> = {
     CHECKER_URL: checking.url, CHECKER_TOKEN: TOKEN,
-    RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4), TIER_RATE_LIMITS: "9000,9000,9000,9000",
+    RPC_URL: chain.rpcUrl, CHAIN_ID: String(LOCAL_CHAIN_ID), X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4), TIER_RATE_LIMITS: "9000,9000,9000,9000",
     ...(keepers && { KEEPER_URLS: keepers.urls.join(), FREE_SIGNER_PRIVATE_KEY: FREE_KEY }),
     DATABASE_URL: primary.url(), WITNESS_DATABASE_URL: `postgres://api@127.0.0.1:${proxy.port}/postgres`, OPERATOR_LIST: operators.pinText(list), HISTORY_PRIVATE_KEY: operators.HISTORY_KEY,
   };

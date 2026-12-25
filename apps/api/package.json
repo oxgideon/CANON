@@ -11,7 +11,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json",
     "start": "node --env-file-if-exists=../../.env dist/main.js",
-    "test": "vitest run", "stack:local": "tsx test/local-stack.ts",
+    "test": "vitest run", "stack:local": "tsx test/local-stack.ts", "stack:staging": "tsx test/staging-stack.ts",
     "checkpoint": "tsx --env-file-if-exists=../../.env src/cli/checkpoint.ts",
     "refunds": "tsx --env-file-if-exists=../../.env src/cli/refunds.ts",
     "witness": "tsx --env-file-if-exists=../../.env src/cli/witness.ts",

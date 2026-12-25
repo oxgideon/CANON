@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { ApiReference } from "@/components/api-reference";
 import { Code } from "@/components/code";
+import { NETWORK } from "@/lib/network";
 
 export const metadata: Metadata = { title: "API Docs" };
 
@@ -14,7 +15,7 @@ const ENVELOPE = `{
   "data": { … },          // the normalized result
   "validation": { "status": "passed", "checks": [ … ], "warnings": [ … ] },
   "attestation": {
-    "chainId": 4663, "signer": "0x…",
+    "chainId": ${NETWORK.chainId}, "signer": "0x…",
     "payloadHash": "0x…", // keccak256 of the RFC 8785 form of everything above
     "nonce": "0x…",
     "paymentTransactionHash": "0x…", "paymentAuthorizationNonce": "0x…", // null if free
@@ -34,7 +35,7 @@ if (check.expired) throw new Error("too old to act on"); // authentic, but past 
 if (!replayGuard.accept(envelope)) throw new Error("already used");`;
 const ACCESS = `const timestamp = Math.floor(Date.now() / 1000);
 const signature = await account.signTypedData({
-  domain: { name: "CANON Access", version: "1", chainId: 4663 },
+  domain: { name: "CANON Access", version: "1", chainId: ${NETWORK.chainId} },
   types: { AccessRequest: [
     { name: "wallet", type: "address" },
     { name: "audience", type: "string" },   // this API's public URL

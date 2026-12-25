@@ -4,15 +4,18 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { type PaymentTerms, createCanonPayment, v4PoolId } from "@canon/core";
-import { type Abi, type Address, type Hex, type LocalAccount, createTestClient, createWalletClient, getAddress, http, publicActions, toHex, zeroAddress } from "viem";
+import { type Abi, type Address, type Hex, type LocalAccount, createTestClient, createWalletClient, getAddress, http, publicActions, keccak256, toHex, zeroAddress } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import pg from "pg";
 import { buildApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openStore } from "../src/db/store.js";
 
-// Local-only keys, generated from small numbers. They must never hold real funds.
-export const key = (n: number): Hex => toHex(n, { size: 32 });
+// Local-only keys, generated from small numbers. They must never hold real funds. The staging stack, which others can reach,
+// sets a random seed instead, because anybody can guess the small numbers. It also sets another chain ID than the real one.
+const SEED = process.env.LOCAL_KEY_SEED;
+export const key = (n: number): Hex => (SEED ? keccak256(toHex(`${SEED}:${n}`)) : toHex(n, { size: 32 }));
+export const LOCAL_CHAIN_ID = Number(process.env.LOCAL_CHAIN_ID ?? 4663);
 export const accounts = {
   deployer: privateKeyToAccount(key(1)), oracle: privateKeyToAccount(key(2)), payer: privateKeyToAccount(key(3)),
   facilitator: privateKeyToAccount(key(4)), stranger: privateKeyToAccount(key(6)),
@@ -40,9 +43,9 @@ async function freePort(): Promise<number> {
 export async function startChain(forkUrl?: string) {
   const port = await freePort();
   const bin = fileURLToPath(new URL("../node_modules/@foundry-rs/anvil/bin.mjs", import.meta.url));
-  const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
+  const anvil = spawn(process.execPath, [bin, "--chain-id", String(LOCAL_CHAIN_ID), "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(SEED ? ["--accounts", "0"] : []), ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
   const rpcUrl = `http://127.0.0.1:${port}`;
-  const chain = { id: 4663, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
+  const chain = { id: LOCAL_CHAIN_ID, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
   // Without this, a transaction that is not in a block at the first look costs 4 seconds, which many tests do not have.
   const test = createTestClient({ mode: "anvil", chain, pollingInterval: 50, transport: http(rpcUrl, { retryCount: 0, timeout: 60_000 }) }).extend(publicActions);
   for (let i = 0; ; i++) {

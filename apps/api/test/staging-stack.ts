@@ -1,0 +1,132 @@
+/**
+ * The local stack for people who are somewhere else: one address with a password, on a chain that is not Robinhood Chain,
+ * with keys that are made at every start. All data is test data, and is gone when it stops. See docs/STAGING.md.
+ */
+import { type ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { type Hex, toHex } from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+
+/** Not in use by any public chain that viem knows. A signature for it is worth nothing on Robinhood Chain. */
+const STAGING_CHAIN_ID = 846_630_999;
+const FORBIDDEN = [4663, 46630]; // Robinhood Chain and its public testnet
+const HEARTBEAT_MS = 30_000;
+
+const fail = (why: string): never => {
+  console.error(why);
+  process.exit(1);
+};
+const url = (process.env.STAGING_URL || "http://localhost:8080").replace(/\/$/, "");
+if (!URL.canParse(url) || new URL(url).origin !== url) fail("STAGING_URL must be an address without a path, like https://staging.example.com");
+const { protocol, hostname } = new URL(url);
+const isLocal = ["localhost", "127.0.0.1"].includes(hostname);
+const password = process.env.STAGING_PASSWORD || null;
+const host = process.env.STAGING_HOST || "127.0.0.1";
+const [port, apiPort, webPort] = [process.env.STAGING_PORT || 8080, process.env.STAGING_API_PORT || 4100, process.env.STAGING_WEB_PORT || 3100].map(Number) as [number, number, number];
+if ([port, apiPort, webPort].some((p) => !Number.isInteger(p) || p < 1 || p > 65_535)) fail("STAGING_PORT, STAGING_API_PORT and STAGING_WEB_PORT must be ports");
+if (!isLocal && protocol !== "https:") fail("STAGING_URL must start with https:// unless it is localhost, because the password would be readable on the way");
+if ((!isLocal || host !== "127.0.0.1") && (password?.length ?? 0) < 12) fail("Set STAGING_PASSWORD, with at least 12 characters, before others can reach this");
+
+// Before anything else is loaded: the chain ID, and keys that nobody can guess.
+process.env.LOCAL_CHAIN_ID = String(STAGING_CHAIN_ID);
+process.env.LOCAL_KEY_SEED = randomBytes(32).toString("hex");
+const { USDG, deployMarket, key } = await import("./harness.js");
+const { HAS_CLUSTERS } = await import("./witness/cluster.js");
+const { FREE_KEY } = await import("./witness/keepers.js");
+const { pinText } = await import("./witness/operators.js");
+const { createWorld } = await import("./witness/world.js");
+const { startGateway } = await import("./staging-gateway.js");
+if (!HAS_CLUSTERS) fail("This needs the programs of a Postgres server. Install Postgres 16, or set PG_BIN to the folder with initdb");
+
+const world = await createWorld({ keepers: true });
+const { chain } = world;
+const children = new Set<ChildProcess>();
+let gateway: Awaited<ReturnType<typeof startGateway>> | null = null;
+let stopping = false;
+const stop = async (code = 0) => {
+  if (stopping) return;
+  stopping = true;
+  for (const child of children) child.kill("SIGTERM");
+  await gateway?.close();
+  await world.close();
+  process.exit(code);
+};
+process.once("SIGINT", () => void stop());
+process.once("SIGTERM", () => void stop());
+
+try {
+  // Asked of the chain itself, and not taken from the settings.
+  const running = await chain.test.getChainId();
+  if (running !== STAGING_CHAIN_ID || FORBIDDEN.includes(running)) throw new Error(`The chain says that its ID is ${running}, and it must be ${STAGING_CHAIN_ID}`);
+
+  const market = await deployMarket(chain);
+  // For the website. Every visitor can read this key, and it has never been used anywhere else.
+  const walletKey = generatePrivateKey();
+  const wallet = privateKeyToAccount(walletKey).address;
+  await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [wallet, 1_000_000_000n]);
+  await chain.test.setBalance({ address: wallet, value: 10n ** 18n });
+
+  const { feed } = (JSON.parse(market.env.EQUITY_LISTINGS) as { AAPL: { feed: Hex } }).AAPL;
+  // A chain on which nobody does anything makes no blocks, and its data would look old. `updatedAt` is the third value of MockFeed.
+  const beat = async () => {
+    await chain.test.setStorageAt({ address: feed, index: 2, value: toHex(Math.floor(Date.now() / 1000), { size: 32 }) });
+    await chain.test.mine({ blocks: 1 });
+  };
+  await beat();
+  setInterval(() => void beat().catch((error: Error) => !stopping && console.error(`heartbeat: ${error.message}`)), HEARTBEAT_MS).unref();
+
+  await world.start(/^active$/, {
+    ...market.env, PORT: String(apiPort), LOG_LEVEL: "warn", PUBLIC_API_URL: `${url}/api`, CORS_ORIGINS: url, REGISTRY_ADDRESS: chain.registry, STAKING_ADDRESS: chain.staking, CHECKPOINT_INTERVAL_SECONDS: "15",
+  });
+
+  const agents = {
+    CANON_CHAIN_ID: String(running), CANON_API_URL: `http://127.0.0.1:${apiPort}`, CANON_RPC_URL: chain.rpcUrl, CANON_SIGNER: privateKeyToAccount(FREE_KEY).address,
+    CANON_OPERATOR_LIST: pinText(world.list), CANON_VAULT: chain.vault, AGENT_PRIVATE_KEY: key(3), TREASURY_ADDRESS: chain.vault,
+  };
+  const agentFile = join(tmpdir(), "canon-staging-agents.env");
+  writeFileSync(agentFile, Object.entries(agents).map(([name, value]) => `${name}=${value}\n`).join(""), { mode: 0o600 });
+
+  const web = fileURLToPath(new URL("../../web/", import.meta.url));
+  const next = (...args: string[]) => {
+    const child = spawn(process.execPath, [join(web, "node_modules/next/dist/bin/next"), ...args], {
+      cwd: web, stdio: ["ignore", "inherit", "inherit"],
+      env: {
+        PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1",
+        NEXT_PUBLIC_API_URL: `${url}/api`, NEXT_PUBLIC_RPC_URL: `${url}/rpc`, NEXT_PUBLIC_CHAIN_ID: String(running), NEXT_PUBLIC_CANON_SIGNER: agents.CANON_SIGNER,
+        NEXT_PUBLIC_OPERATOR_LIST: agents.CANON_OPERATOR_LIST, NEXT_PUBLIC_CANON_VAULT: chain.vault, NEXT_PUBLIC_TEST_WALLET_KEY: walletKey, NEXT_PUBLIC_TEST_TOKEN: market.stock,
+      } as unknown as NodeJS.ProcessEnv,
+    });
+    children.add(child);
+    return child;
+  };
+  // The addresses and keys are new, and the website has them fixed when it is built.
+  const built = await new Promise<number | null>((resolve) => next("build").once("exit", resolve));
+  if (stopping) await new Promise(() => {});
+  if (built !== 0) throw new Error("The website could not be built");
+  next("start", "-H", "127.0.0.1", "-p", String(webPort)).once("exit", (code) => !stopping && (console.error(`The website stopped with code ${code}`), void stop(1)));
+  for (let i = 0; !(await fetch(`http://127.0.0.1:${webPort}/`).then((r) => r.ok, () => false)); i++) {
+    if (i > 100) throw new Error("The website did not start");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  gateway = await startGateway({ host, port, web: `http://127.0.0.1:${webPort}`, api: `http://127.0.0.1:${apiPort}`, rpc: chain.rpcUrl, password });
+
+  console.log(`
+CANON staging: TEST DATA on chain ${running}, which is not Robinhood Chain (4663).
+
+  Open      ${url}${password ? "   (any user name, and STAGING_PASSWORD)" : ""}
+  API       ${url}/api
+  RPC       ${url}/rpc   (reading, and signed transactions only)
+  Listens   ${host}:${port}
+
+Run both demo agents, on this machine:
+
+  env $(cat ${agentFile}) pnpm demo
+`);
+} catch (error) {
+  console.error((error as Error).message);
+  await stop(1);
+}

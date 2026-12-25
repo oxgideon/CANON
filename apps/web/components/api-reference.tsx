@@ -41,7 +41,7 @@ export function ApiReference({ part }: { part: "endpoints" | "tiers" }) {
           const example = EXAMPLES[path];
           return (
             <article className="endpoint" key={method + path}>
-              <header><span className="badge">{method.toUpperCase()}</span><h3 className="mono">{path}</h3><span className={`badge ${op["x-price-usdg"] ? "violet" : ""}`}>{op["x-price-usdg"] ? `${op["x-price-usdg"]} USDG` : "Free"}</span></header>
+              <header><span className="badge">{method.toUpperCase()}</span><h3 className="mono">{path}</h3><span className={`badge ${op["x-price-usdg"] ? "accent" : ""}`}>{op["x-price-usdg"] ? `${op["x-price-usdg"]} USDG` : "Free"}</span></header>
               <p>{(op.description ?? op.summary).replaceAll("`", "")}</p>
               {inputs.length > 0 && (
                 <dl className="facts">{inputs.map((i) => (

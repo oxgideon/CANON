@@ -64,7 +64,7 @@ What the payment tests cover:
 - Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
 - The keepers: every field of every signed message changed, another chain, deployment and purpose, stolen keys and lying providers in all 256 combinations, one login that tries to change the journal, and 1,000 payments with a response and a refund at the same moment
 - Rollbacks of the primary database, the witness and each keeper in all 15 combinations, a stop before and after each step, and the way back from each
-- A payer who gets the text with the API, the checker and both of CANON's databases off
+- A payer who gets the text with the API, the checker and both of KYRO's databases off
 - The changeover, with real responses of the old kind: old records stay the same byte for byte, an old key sells nothing, and old clients sign no new terms. Checked in the API, on the web page and by an agent in a program of its own
 - One payment at two deployments
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
@@ -79,7 +79,7 @@ What the payment tests cover:
 - **Two real RPC providers.** Late registration was tested with one local chain behind two addresses, which could each fail or lie, and once with a real payment on mainnet, read twice from the public provider.
 - **The witness at a real provider.** Its tests use Postgres 16 servers on one machine. No managed service, no real network distance and no load has been tested.
 - **The payment checker on a server of its own.** In the tests it ran on the same machine as the API, with two addresses of one local chain.
-- **Protection against a rollback of everything (M11).** The keepers and the public register ran on one machine, with a local chain. CANON could turn that back. No register is on mainnet, no outside organisation runs a keeper, and no recovery has been rehearsed.
+- **Protection against a rollback of everything (M11).** The keepers and the public register ran on one machine, with a local chain. KYRO could turn that back. No register is on mainnet, no outside organisation runs a keeper, and no recovery has been rehearsed.
 - **What the public register costs, and how long it takes, under load.** One response took about 123,000 gas on a local chain, and about 2,700 each in a group of 200.
 - **A payout for a response that cannot be read.** The keepers put it on record, and the witness cannot approve it yet.
 - **A managed key service**, for the API, the checker or a keeper. Only a stand-in on the same machine has signed.
@@ -124,7 +124,7 @@ What the payment tests cover:
 
 ## Known limits
 
-- **Trust.** A signature proves what CANON reported, not that the source was right.
+- **Trust.** A signature proves what KYRO reported, not that the source was right.
 - **Stock Token prices are per token, not per share.** They include reinvested dividends. `basis` and `uiMultiplier` say so in each response.
 - **Quotes are marked stale after 24 hours.** Stock feeds follow market hours, so weekend and holiday quotes will be stale. The sequencer uptime feed is not checked.
 - **EIP-7702 wallets.** Payments are refused if the payer's wallet has delegated code that does not accept the signature.
@@ -133,13 +133,13 @@ What the payment tests cover:
 - **Aero and Ramses stable-curve pools** are not read. Ramses v3 spacings enabled after 2026-12-24 need a code change.
 - **A leaked oracle key** can also commit false checkpoints until the owner revokes it.
 - **No unstaking delay** means one stake can be moved between wallets, giving each a tier for up to 10 seconds.
-- **Refunds are switched off in production.** CANON decides when one is due and proves whether it was paid, but never sends one. See [Refunds](DEPLOYMENT.md#refunds).
-- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. CANON notices once later blocks are finalized. It marks the receipt `reversed` and leaves it out of checkpoints, or signs a correction if the payment landed in another transaction.
+- **Refunds are switched off in production.** KYRO decides when one is due and proves whether it was paid, but never sends one. See [Refunds](DEPLOYMENT.md#refunds).
+- **A reorganization deeper than `X402_CONFIRMATIONS`** could remove a payment after its response was signed. The signed transaction hash would then not be on the chain. KYRO notices once later blocks are finalized. It marks the receipt `reversed` and leaves it out of checkpoints, or signs a correction if the payment landed in another transaction.
 - **An expired or cancelled payment** is confirmed as such only by a finalized block, about 18 minutes later when measured.
 - **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
 - **Ordinary x402 clients** are refused when they pay, before the payment is submitted. Payments must be made with `createCanonPayment`. Clients that sign a new payment on every retry can pay twice.
 - **One instance takes paid calls**, and after it restarts, payments that were charged and undecided wait for two operators.
-- **Operators lapse after 90 days** at most, and so does the record about the RPC providers. In production CANON takes no payments after that until two operators have renewed it.
+- **Operators lapse after 90 days** at most, and so does the record about the RPC providers. In production KYRO takes no payments after that until two operators have renewed it.
 - **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.
 - **Paid responses are stored unencrypted** while they are kept. See [Retention and backups](DEPLOYMENT.md#retention-and-backups).
 - **Rate limits and the priority queue** are per API instance. Run one active instance for strict tier priority. See [Running several API instances](DEPLOYMENT.md#running-several-api-instances).

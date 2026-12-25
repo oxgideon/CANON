@@ -197,7 +197,7 @@ describe("the archive", () => {
     const terms = (scheme: string) => ({ x402Version: 2, accepts: [{ scheme: "exact", network: "eip155:4663", asset: USDG, amount: "5000", payTo: `0x${"22".repeat(20)}`, maxTimeoutSeconds: 120, extra: { name: "Global Dollar", version: "1", canon: { scheme, api: "a", deployment: "d", epoch: "e" } } }] });
     const signTypedData = vi.fn();
     const limits = { chainId: 4663, asset: USDG as Hex, maxAmount: 5000n, payTo: `0x${"22".repeat(20)}` as Hex };
-    await expect(createCanonPayment(terms("CANON payment/1"), { address: accounts.payer.address, signTypedData } as never, limits)).rejects.toThrow(/which CANON deployment/);
+    await expect(createCanonPayment(terms("CANON payment/1"), { address: accounts.payer.address, signTypedData } as never, limits)).rejects.toThrow(/which KYRO deployment/);
     expect(signTypedData).not.toHaveBeenCalled();
   });
 });

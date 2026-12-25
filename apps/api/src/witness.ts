@@ -1076,7 +1076,7 @@ export class Witness implements Decider {
           if (code === "CW013") throw new CanonError("PAYMENT_HELD", "The payer can still collect the response, so no refund can be decided yet", { cause: error });
           if (code === "CW012") {
             this.log.error({ err: error, key: values[0] }, "what is asked for a payment contradicts its record at the witness. Nothing was changed, and people have to look at it");
-            throw new CanonError("PAYMENT_HELD", "What CANON knows about this payment contradicts its record at the witness, so the operator has to look at it", { cause: error });
+            throw new CanonError("PAYMENT_HELD", "What KYRO knows about this payment contradicts its record at the witness, so the operator has to look at it", { cause: error });
           }
           // The lease ran out, which a renewal repairs, or an operator did something, which the renewal reads.
           const renew = code === "CW003" || code === "CW004";

@@ -250,7 +250,7 @@ export class Refunds {
     // What was registered can be false. What came in is what goes back, and only what came into a vault.
     const moved = match ? { to: getAddress(payTo), value: BigInt(amountUnits as string), logIndex: match.logIndex } : receipt.status === "success" ? authorizedTransfers(receipt.logs, address).find((t) => t.authorizationNonce === nonce && isAddressEqual(t.authorizer, authorizer))?.transfer : undefined;
     if (!moved || moved.value === 0n) throw refuse(`The chain shows something else than the record of this payment: nothing was moved, in ${receipt.transactionHash}`);
-    if (!terms.vaults.some((vault) => isAddressEqual(vault, moved.to))) throw refuse(`This payment went to ${moved.to}, which is not a vault of CANON. There is nothing to refund, and the record of it is false`);
+    if (!terms.vaults.some((vault) => isAddressEqual(vault, moved.to))) throw refuse(`This payment went to ${moved.to}, which is not a vault of KYRO. There is nothing to refund, and the record of it is false`);
     return { key, payer: authorizer, asset: address, vault: getAddress(moved.to), amountUnits: moved.value.toString(), transactionHash: receipt.transactionHash, logIndex: moved.logIndex };
   }
 
@@ -491,7 +491,7 @@ export async function checkBeforeSigning(chain: ChainContext, list: OperatorList
   if (receipt.status !== "success" || receipt.blockNumber > final.number) throw refuse("That transaction is not in a finalized block");
   const paid = authorizedTransfers(receipt.logs, getAddress(asset)).find((t) => t.authorizationNonce.toLowerCase() === nonce)?.transfer;
   if (!paid || !isAddressEqual(paid.from, payer)) throw refuse("That transaction does not have this payment");
-  if (!list.terms.vaults.some((vault) => isAddressEqual(vault, paid.to))) throw refuse(`This payment went to ${paid.to}, which is not a vault of CANON`);
+  if (!list.terms.vaults.some((vault) => isAddressEqual(vault, paid.to))) throw refuse(`This payment went to ${paid.to}, which is not a vault of KYRO`);
   const { terms: { refundWallet: wallet } } = list;
   const { domain, primaryType, types, message: m } = typed ?? {};
   const expected = { from: wallet, to: payer, value: String(paid.value), validAfter: "0", nonce: refundNonce(list.deployment, key) };

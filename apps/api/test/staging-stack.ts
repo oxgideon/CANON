@@ -123,7 +123,7 @@ try {
   gateway = await startGateway({ host, port, web: `http://127.0.0.1:${webPort}`, api: `http://127.0.0.1:${apiPort}`, rpc: chain.rpcUrl, password });
 
   console.log(`
-CANON staging: TEST DATA on chain ${running}, which is not Robinhood Chain (4663).
+KYRO staging: TEST DATA on chain ${running}, which is not Robinhood Chain (4663).
 
   Open      ${url}${password ? "   (any user name, and STAGING_PASSWORD)" : ""}
   API       ${url}/api

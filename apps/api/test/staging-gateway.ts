@@ -90,7 +90,7 @@ export async function startGateway(options: GatewayOptions) {
     const path = url.split("?")[0] as string;
     if (path === "/healthz") return pass(incoming, response, options.api, "/health");
     if (!isAllowed(incoming.headers.authorization, options.password)) {
-      response.writeHead(401, { "www-authenticate": 'Basic realm="CANON test environment", charset="UTF-8"', "content-type": "text/plain" }).end("This test environment needs the shared password");
+      response.writeHead(401, { "www-authenticate": 'Basic realm="KYRO test environment", charset="UTF-8"', "content-type": "text/plain" }).end("This test environment needs the shared password");
       return;
     }
     if (path === "/rpc") return void rpc(incoming, response, options.rpc).catch(() => response.destroy());

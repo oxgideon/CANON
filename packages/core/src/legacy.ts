@@ -28,5 +28,5 @@ export async function verifyArchived(envelope: unknown, { text, hash }: { text: 
   const checked = await checkLegacyAttestation(envelope, signer, { expectedChainId: archive.chainId });
   if (!checked.valid) return no(checked.reason ?? "It cannot be read");
   if (!archive.responses.includes(contentHash(attestation!.signature))) return no("It is not in the archive. Its signature alone shows nothing, because the key could have been stolen since");
-  return { status: "genuine record", reason: "CANON sent this response before the changeover. This does not show that anyone paid for it" };
+  return { status: "genuine record", reason: "KYRO sent this response before the changeover. This does not show that anyone paid for it" };
 }

@@ -75,7 +75,7 @@ export async function createCanonPayment(required: PaymentTerms, signer: Payment
   const terms = required.accepts.find((t) => t.scheme === "exact" && t.network === network && isAddressEqual(t.asset as Address, limits.asset));
   if (required.x402Version !== 2 || !terms) throw new Error("The API did not offer the expected token on the expected chain");
   const { name, version, canon } = (terms.extra ?? {}) as { name?: string; version?: string; canon?: PaymentBinding };
-  if (!name || !version || canon?.scheme !== PAYMENT_SCHEME || !canon.api || !canon.deployment || !canon.epoch) throw new Error("The terms do not say which CANON deployment they are for");
+  if (!name || !version || canon?.scheme !== PAYMENT_SCHEME || !canon.api || !canon.deployment || !canon.epoch) throw new Error("The terms do not say which KYRO deployment they are for");
   if (limits.api !== undefined && canon.api !== limits.api) throw new Error(`The terms are for ${canon.api}, not ${limits.api}`);
   // Only money that reached CANON's own vault can ever buy a response or be refunded.
   if (!limits.payTo) throw new Error("Set limits.payTo to the vault that you mean to pay");

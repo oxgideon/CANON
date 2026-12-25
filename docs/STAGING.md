@@ -1,6 +1,6 @@
 # Staging: a demo for colleagues
 
-`pnpm stack:staging` runs the whole of CANON for people who are somewhere else. It is a demo. It is not secure enough for anything of value, and it says nothing about whether CANON is ready for production.
+`pnpm stack:staging` runs the whole of KYRO for people who are somewhere else. It is a demo. It is not secure enough for anything of value, and it says nothing about whether KYRO is ready for production.
 
 | | |
 | --- | --- |

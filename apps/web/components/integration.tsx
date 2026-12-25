@@ -3,8 +3,8 @@ import { API_URL } from "@/lib/api";
 import { NETWORK } from "@/lib/network";
 import { Code } from "./code";
 
-export const mcpConfig = JSON.stringify({ mcpServers: { canon: { type: "http", url: `${API_URL}/mcp` } } }, null, 2);
-export const cliConfig = `claude mcp add --transport http canon ${API_URL}/mcp`;
+export const mcpConfig = JSON.stringify({ mcpServers: { kyro: { type: "http", url: `${API_URL}/mcp` } } }, null, 2);
+export const cliConfig = `claude mcp add --transport http kyro ${API_URL}/mcp`;
 export const x402Example = `import { createCanonPayment } from "@canon/core/pay";
 import { followLists, verifyPaidResponse } from "@canon/core/register";
 import { createPublicClient, http } from "viem";

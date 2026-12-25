@@ -21,9 +21,9 @@ All fields are required, and no others are allowed. A response to a paid call ha
 | `sources[]` | Meaning |
 | --- | --- |
 | `name`, `locator` | What was read, and where. Credentials are removed |
-| `type` | `web` (fetched over HTTPS), `onchain` (read at one block), `inline` (supplied by the caller, so CANON did not retrieve it) |
+| `type` | `web` (fetched over HTTPS), `onchain` (read at one block), `inline` (supplied by the caller, so KYRO did not retrieve it) |
 | `role` | `data`, or `lookup` for a source used only to find the data, such as the SEC ticker directory |
-| `fetchedAt`, `latencyMs` | When CANON had it, and how long that took |
+| `fetchedAt`, `latencyMs` | When KYRO had it, and how long that took |
 | `observedAt` | When the source says it was true. Null if it does not say |
 | `maxAgeSeconds` | How old this source may be before it is stale |
 | `blockNumber`, `contentHash` | The block, or the keccak256 of the document |
@@ -84,7 +84,7 @@ It counts only if four parties signed the same thing, and the chain shows the pa
 ```ts
 import { followLists, keeperClient, verifyPaidResponse } from "@canon/core/register";
 
-// OPERATOR_LIST is {version, hash}, from CANON's documentation. The lists can come from anyone.
+// OPERATOR_LIST is {version, hash}, from KYRO's documentation. The lists can come from anyone.
 const rules = await followLists(OPERATOR_LIST, (await (await fetch(`${API}/v1/operators`)).json()).lists);
 const check = await verifyPaidResponse(response, { rules, client: myOwnRpcClient, payer: myWallet, endpoint: "/v1/quote" });
 if (check.status !== "valid") throw new Error(check.reason);
@@ -107,13 +107,13 @@ If you lost the response, repeat the request. If the API is gone, `recoverRespon
 | The holder of the signer key signed exactly this content, for this endpoint, payment and time window | The signature. Somebody who stole the key can do that too |
 | Nothing was changed, added or removed since | The signature and hash |
 | `sourceType`, freshness and validation status follow from the listed sources | Recomputed by the verifier |
-| The named transaction paid CANON, how much, and from whom | **Not proven by the signature.** `verifyPaidResponse` checks it with your own RPC |
+| The named transaction paid KYRO, how much, and from whom | **Not proven by the signature.** `verifyPaidResponse` checks it with your own RPC |
 | This is the one outcome of the payment, and no refund came first | `release`, with the public register |
 | The response is in a committed checkpoint | Not in the envelope. Check the receipt with `CanonRegistry.verifyReceipt` |
 
 A reorganization can move a payment to another transaction after signing. The one that the envelope names is then not on the chain, and `verifyEnvelopePayment` says so. `paymentAuthorizationNonce` still identifies the payment on the chain.
 
-Once the payment is final, CANON signs a **correction**: the same attestation, with only `paymentTransactionHash` and `signature` changed. It is in the receipt as `payment.correction`, and the checkpoint holds the corrected leaf. Keep the original envelope and check the two together, without asking CANON:
+Once the payment is final, KYRO signs a **correction**: the same attestation, with only `paymentTransactionHash` and `signature` changed. It is in the receipt as `payment.correction`, and the checkpoint holds the corrected leaf. Keep the original envelope and check the two together, without asking KYRO:
 
 ```ts
 import { verifyCorrection } from "@canon/core/verify";
@@ -122,7 +122,7 @@ const check = await verifyCorrection(envelope, correction, TRUSTED_SIGNER);
 
 `verifyPaidResponse` finds a payment that moved by its nonce, and does not need the correction. `verifyCorrection` accepts one only if the envelope is genuine, the same signer signed both, and nothing else differs. That the new transaction paid is still for the chain to show. The nonce is the same in both, so a `ReplayGuard` sees one response and not two.
 
-These remain CANON's assertions, which you either trust or check at the source:
+These remain KYRO's assertions, which you either trust or check at the source:
 
 - that the sources returned this data, at these times and with these latencies;
 - that a source's own `observedAt` is right;

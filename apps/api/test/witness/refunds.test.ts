@@ -243,9 +243,9 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
     await world.chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [message.from, to, value, 0n, message.validBefore, nonce, signature]);
   };
   it.each<[string, { payTo?: Hex; asset?: Hex; moved?: [Hex | "vault", bigint] }, RegExp]>([
-    ["went to somebody else's address", { payTo: secrets.vault, moved: [secrets.vault, PRICE] }, /not a vault of CANON/],
+    ["went to somebody else's address", { payTo: secrets.vault, moved: [secrets.vault, PRICE] }, /not a vault of KYRO/],
     ["was never made", {}, /No finalized block has this payment/],
-    ["was made to somebody else, although the record names the vault", { moved: [secrets.vault, PRICE] }, /not a vault of CANON/],
+    ["was made to somebody else, although the record names the vault", { moved: [secrets.vault, PRICE] }, /not a vault of KYRO/],
     ["was smaller than the record says", { moved: ["vault", 1n] }, /says something else than the witness and the chain|your own look gives something else/],
     ["was larger than the record says", { moved: ["vault", PRICE + 1n] }, /says something else than the witness and the chain|your own look gives something else/],
     ["was made in another token", { asset: accounts.oracle.address }, /not made in/],
@@ -308,7 +308,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
     expect(await run("bob", "witness", ["approve", elsewhere])).toMatchObject({ code: 1, output: expect.stringMatching(/your own look gives something else/) });
     // A vault is CANON's only while the list has it. Old ones stay in there.
     const knows = (vaults: string[]) => new Refunds(loadConfig({ ...world.env, NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2) }), api.service.chain, api.store, (text, values) => world.witness.sql(text, values, "alice") as never, { current: { ...world.list, terms: { ...world.list.terms, vaults: vaults.map((v) => v.toLowerCase() as Hex) } }, refund: () => null, refunds: [], vaults: [], wallets: [] }, code).original(genuine.authorizationKey);
-    await expect(knows([accounts.oracle.address])).rejects.toThrow(/not a vault of CANON/);
+    await expect(knows([accounts.oracle.address])).rejects.toThrow(/not a vault of KYRO/);
     await expect(knows([accounts.oracle.address, world.chain.vault])).resolves.toMatchObject({ amountUnits: genuine.amountUnits });
     expect(await run("bob", "witness", ["approve", asked])).toMatchObject({ code: 0 });
   }, 60_000);

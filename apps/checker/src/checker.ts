@@ -646,7 +646,7 @@ export class Checker {
   late = ({ key, validBefore, terms }: { key: string; validBefore: number; terms: string }): Promise<CheckerAnswer> => this.#guard(() => this.#alone(key, async () => {
     const claim = this.#claim({ key, terms, validBefore });
     if (!claim) return never("this payment is not of this chain, or not in a token that the operators approved");
-    if (!this.#operators.vaults.includes(claim.payTo as Address)) return never("it went to an address that is not a vault of CANON's");
+    if (!this.#operators.vaults.includes(claim.payTo as Address)) return never("it went to an address that is not a vault of KYRO's");
     const verdict = await this.#judge(claim);
     if (verdict.is === "waiting" || verdict.is === "unclear") return waits(verdict.why);
     if (verdict.is === "never") return never(`it was never made: ${verdict.reason}`);

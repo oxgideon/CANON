@@ -21,7 +21,7 @@ await world.start(/^active$/, {
   ...market.env, PORT: "4000", LOG_LEVEL: "warn", PUBLIC_API_URL: "http://localhost:4000", REGISTRY_ADDRESS: chain.registry, STAKING_ADDRESS: chain.staking, CHECKPOINT_INTERVAL_SECONDS: "15",
 });
 const { version, hash } = pinOf(world.list);
-console.log(`CANON local stack: TEST DATA on a local chain, not Robinhood Chain.
+console.log(`KYRO local stack: TEST DATA on a local chain, not Robinhood Chain.
 
   API       http://localhost:4000
   RPC       ${chain.rpcUrl}

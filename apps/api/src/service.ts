@@ -64,7 +64,7 @@ export const ENDPOINTS: readonly Endpoint[] = [
 ];
 
 export const verifyInput = z.strictObject({
-  envelope: z.record(z.string(), z.unknown()).describe("A complete CANON envelope, exactly as received"),
+  envelope: z.record(z.string(), z.unknown()).describe("A complete KYRO envelope, exactly as received"),
   expectedSigner: z.string().regex(/^0x[0-9a-fA-F]{40}$/).optional().describe("Signer to require (default: this oracle's signer)"),
 });
 
@@ -558,7 +558,7 @@ export class CanonService {
       read(env.STAKING_ADDRESS, () => client.readContract({ address: env.STAKING_ADDRESS as `0x${string}`, abi: stakingAbi, functionName: "tierThresholds" })),
     ]);
     return {
-      name: "CANON", schemaVersion: SCHEMA_VERSION,
+      name: "KYRO", schemaVersion: SCHEMA_VERSION,
       signer: { address: this.signer.address, authorizedOnchain: authorized, free: this.#freeSigner.address },
       signing: { canonicalization: "RFC 8785", hash: "keccak256", scheme: "EIP-712", domain: attestationDomain(chain.chainId), types: ATTESTATION_TYPES, primaryType: "CanonAttestation" },
       chain: { id: chain.chainId, name: "Robinhood Chain", explorerUrl: chain.explorerUrl },

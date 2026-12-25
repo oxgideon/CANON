@@ -1,6 +1,6 @@
-# CANON
+# KYRO
 
-CANON is a data oracle for Robinhood Chain agents. It turns web documents, stock quotes and onchain state into typed JSON, signs every response, and can charge for each call in USDG over x402. The same operations are available over REST and MCP.
+KYRO is a data oracle for Robinhood Chain agents. It turns web documents, stock quotes and onchain state into typed JSON, signs every response, and can charge for each call in USDG over x402. The same operations are available over REST and MCP.
 
 ## Quick start
 
@@ -35,7 +35,9 @@ To show it to people elsewhere, behind a password and on a chain with an ID of i
 | `packages/contracts` | `CanonRegistry`, `CanonFeeVault`, `CanonStaking`, tests and deployment script |
 | `packages/demo-agents` | Market sentinel (MCP) and treasury auditor (REST) |
 
-Brand files are in `apps/web/public/brand`.
+Brand files are in `apps/web/public/brand`: the white symbol for dark backgrounds, the lime one for light backgrounds, and the app icon.
+
+The technical names still say `canon`, from before the product was called KYRO: the packages `@canon/*`, the contracts, `X-Canon-*` headers, `CANON_*` settings, MCP tools, and the names inside signatures, such as `CANON` and `CANON payment/2`. Responses that were already signed, and clients that check them, depend on these.
 
 ## Verify a response
 

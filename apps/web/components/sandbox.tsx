@@ -161,7 +161,7 @@ export function Sandbox() {
           </form>
         )}
         <div className="result" aria-live="polite" aria-busy={busy}>
-          {phase.is === "idle" && <div className="empty"><Symbol size={36} /><span>Run a request to see the signed response.</span></div>}
+          {phase.is === "idle" && <div className="empty"><Symbol height={40} on="light" /><span>Run a request to see the signed response.</span></div>}
           {phase.is === "busy" && <div className="empty">{phase.label}</div>}
           {phase.is === "failed" && <Failed {...phase} onRetry={(s) => void run(s.call, s.payment)} />}
           {phase.is === "unpaid" && <Unpaid terms={phase.terms} error={phase.error} onPay={() => void pay(phase.call, phase.terms)} />}
@@ -215,7 +215,7 @@ function Unpaid({ terms, error, onPay }: { terms: PaymentRequired; error?: strin
       {error && <p className="notice bad">{error}</p>}
       <div className="notice">
         <strong>This call costs {price} {NETWORK.test ? "test USDG" : "USDG"}.</strong>
-        <p>{NETWORK.walletKey ? "The shared test wallet" : "Your wallet"} signs a one-time USDG authorization for exactly this amount. You pay no gas. CANON submits it once your response is ready. If the reply gets lost, this page keeps the payment, and you can ask again without paying twice.</p>
+        <p>{NETWORK.walletKey ? "The shared test wallet" : "Your wallet"} signs a one-time USDG authorization for exactly this amount. You pay no gas. KYRO submits it once your response is ready. If the reply gets lost, this page keeps the payment, and you can ask again without paying twice.</p>
         {hasWallet() ? <button type="button" className="button primary" onClick={onPay}>Pay {price} {NETWORK.walletKey ? "test USDG" : "USDG"}</button> : <p style={{ marginTop: 8 }}>{NETWORK.chainId !== MAINNET_ID ? "This test environment has no test wallet." : "Install a browser wallet to pay here, or use an x402 client."}</p>}
       </div>
       <dl className="facts">

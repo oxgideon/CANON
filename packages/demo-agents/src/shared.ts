@@ -33,7 +33,7 @@ export async function trustedSigner(): Promise<string> {
 /** The lists of operators, from the one that this agent was told to trust. They say whose signatures count, and what a call may cost. */
 async function trustedRules() {
   const pin = /^([1-9]\d{0,8}):(0x[0-9a-f]{64})$/.exec(env("CANON_OPERATOR_LIST") ?? "");
-  if (!pin) throw new Error("Set CANON_OPERATOR_LIST to the list of operators to trust. Take it from CANON's documentation, not from the API's answer");
+  if (!pin) throw new Error("Set CANON_OPERATOR_LIST to the list of operators to trust. Take it from KYRO's documentation, not from the API's answer");
   const response = await fetch(`${API_URL}/v1/operators`);
   if (!response.ok) throw new Error(`Could not read the lists of operators: HTTP ${response.status}`);
   return followLists({ version: Number(pin[1]), hash: pin[2] as Hex }, ((await response.json()) as { lists: Parameters<typeof followLists>[1] }).lists);
@@ -45,7 +45,7 @@ async function trustedRules() {
  */
 export async function pay(required: PaymentRequired): Promise<Payment> {
   if (!account) throw new Error("This API requires payment. Set AGENT_PRIVATE_KEY to a wallet that holds USDG.");
-  if (!vault || !isAddress(vault)) throw new Error("Set CANON_VAULT to the vault that CANON is paid at. Take it from CANON's documentation, not from the API's answer");
+  if (!vault || !isAddress(vault)) throw new Error("Set CANON_VAULT to the vault that KYRO is paid at. Take it from KYRO's documentation, not from the API's answer");
   const terms = required.accepts.find((t) => t.network === NETWORK && t.scheme === "exact" && isAddressEqual(t.asset as Hex, ROBINHOOD_DEFAULTS.usdg));
   if (!terms) throw new Error("The API did not offer USDG on Robinhood Chain");
   await trustedRules(); // Without them no response could be checked, so there is no point in paying for one.

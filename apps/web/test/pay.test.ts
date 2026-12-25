@@ -17,5 +17,5 @@ it("signs only for the vault, token, chain and amount that it was built with", a
     await expect(createCanonPayment(terms(change), signer, limits(VAULT, "0.005"))).rejects.toThrow(why);
 });
 it("signs nothing if it was built without the vault", () => {
-  for (const vault of ["", "0x1", undefined]) expect(() => limits(vault)).toThrow(/without CANON's vault/);
+  for (const vault of ["", "0x1", undefined]) expect(() => limits(vault)).toThrow(/without KYRO's vault/);
 });

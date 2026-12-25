@@ -37,7 +37,7 @@ describe("payments to CANON", () => {
     ["a higher price", terms({ amount: "5001" }), limits, /over the limit/],
     ["another token", terms({ asset: `0x${"33".repeat(20)}` }), limits, /expected token/],
     ["another chain", terms({ network: "eip155:1" }), limits, /expected chain/],
-    ["no deployment", terms({}, {}), limits, /which CANON deployment/],
+    ["no deployment", terms({}, {}), limits, /which KYRO deployment/],
     ["another payee", terms({ payTo: `0x${"44".repeat(20)}` }), limits, /not 0x2222/],
     ["a payee that the caller never named", terms(), { ...limits, payTo: undefined as never }, /Set limits.payTo/],
     ["an authorization that is good for too long", terms({ maxTimeoutSeconds: 901 }), limits, /901 seconds, and 900 is the most/],

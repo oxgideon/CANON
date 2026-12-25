@@ -45,7 +45,7 @@ async function send(path: string, init?: RequestInit): Promise<Response> {
   try {
     return await fetch(API_URL + path, init);
   } catch {
-    throw new ApiError("OFFLINE", `The CANON API at ${API_URL} could not be reached`);
+    throw new ApiError("OFFLINE", `The KYRO API at ${API_URL} could not be reached`);
   }
 }
 
@@ -53,7 +53,7 @@ async function unwrap<T>(response: Response): Promise<T> {
   const body = await response.json().catch(() => null);
   if (!response.ok) throw new ApiError(body?.error?.code ?? "HTTP_ERROR", body?.error?.message ?? `HTTP ${response.status}`, response.status, body?.payment ?? null);
   // A reply that was cut off is no reply. It must not pass for the response that somebody paid for.
-  if (typeof body !== "object" || body === null) throw new ApiError("BAD_REPLY", "The reply of the CANON API was cut off");
+  if (typeof body !== "object" || body === null) throw new ApiError("BAD_REPLY", "The reply of the KYRO API was cut off");
   return body as T;
 }
 
@@ -75,13 +75,13 @@ export async function callOracle(path: string, init: RequestInit = {}, payment?:
   const response = await send(path, { ...init, headers: { ...init.headers, ...(payment && { "PAYMENT-SIGNATURE": payment.header, "X-Canon-Retrieval-Nonce": payment.retrievalNonce }) } });
   if (response.status === 402) {
     const { payment: state = null, ...paymentRequired } = await response.json().catch(() => {
-      throw new ApiError("BAD_REPLY", "The reply of the CANON API was cut off");
+      throw new ApiError("BAD_REPLY", "The reply of the KYRO API was cut off");
     });
     return { paymentRequired, payment: state };
   }
   const envelope = await unwrap<CanonicalEnvelope>(response);
   // Whoever took over the API could answer a paid request with a response that says that nobody paid.
-  if (payment && envelope.attestation?.paymentAuthorizationNonce !== nonceOf(payment)) throw new ApiError("BAD_REPLY", "The CANON API answered with something else than the response to this payment");
+  if (payment && envelope.attestation?.paymentAuthorizationNonce !== nonceOf(payment)) throw new ApiError("BAD_REPLY", "The KYRO API answered with something else than the response to this payment");
   return { envelope, receiptId: response.headers.get("x-canon-receipt") };
 }
 

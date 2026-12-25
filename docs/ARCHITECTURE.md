@@ -31,7 +31,7 @@ A caller can send its own nonce in `X-Canon-Nonce`, which proves the response wa
 
 | Proof | Shows | Does not show |
 | --- | --- | --- |
-| Signature | The holder of CANON's key signed exactly this response | That the source was right, or that anyone paid |
+| Signature | The holder of KYRO's key signed exactly this response | That the source was right, or that anyone paid |
 | `release`, checked with your own RPC | The call was paid for, and this response is the payment's one outcome | That the source was right |
 | Payment receipt | A USDG transfer paid for the call | Anything about the data |
 | Checkpoint proof | The receipt is in a Merkle root committed onchain | That the data was right |
@@ -40,7 +40,7 @@ A checkpoint leaf is `keccak256(keccak256(abi.encode(payloadHash, nonce, signer,
 
 ## Payments
 
-CANON uses the official `@x402/core` and `@x402/evm` packages, x402 version 2, the `exact` scheme, and EIP-3009 on USDG. Before taking any payment, the API checks onchain that USDG's `DOMAIN_SEPARATOR` matches the configuration and that `authorizationState` exists, and that the facilitator reports support for the network.
+KYRO uses the official `@x402/core` and `@x402/evm` packages, x402 version 2, the `exact` scheme, and EIP-3009 on USDG. Before taking any payment, the API checks onchain that USDG's `DOMAIN_SEPARATOR` matches the configuration and that `authorizationState` exists, and that the facilitator reports support for the network.
 
 A facilitator's word is not enough in either direction. Only the chain decides whether a payment happened, at a depth of `X402_CONFIRMATIONS` blocks (10 by default, a little over a second). That is enough to serve a response, and not to decide for good: only a finalized block can say that a payment will never happen, or that one already served is beyond a reorganization.
 
@@ -69,7 +69,7 @@ Steps 2 to 5 are database constraints or conditional updates, so they hold acros
 
 ## The witness
 
-The witness is a second, small Postgres database at another provider account. It holds the one final decision about each payment: `response`, with the hash of the exact signed bytes, `refund`, or `void`. CANON sends a paid response only after the witness has recorded it, on its standby too. The rules are in `apps/api/witness`, as functions: the API's login cannot reach the tables. `schema.sql` is version 1 and never changes. Each later version is a file in `upgrades`, with its undoing in `downgrades`, so a new witness and an upgraded one are the same.
+The witness is a second, small Postgres database at another provider account. It holds the one final decision about each payment: `response`, with the hash of the exact signed bytes, `refund`, or `void`. KYRO sends a paid response only after the witness has recorded it, on its standby too. The rules are in `apps/api/witness`, as functions: the API's login cannot reach the tables. `schema.sql` is version 1 and never changes. Each later version is a file in `upgrades`, with its undoing in `downgrades`, so a new witness and an upgraded one are the same.
 
 `register` records the payment before anyone can charge it. Afterwards the API proposes an outcome, and [the payment checker](#the-payment-checker) confirms it before the response is sent. The first decision stands, whoever asks again.
 
@@ -117,7 +117,7 @@ For a response the checker also gets its text. It must have the hash that was pr
 | --- | --- |
 | Not used, and a finalized block is past its expiry | Block times never go back, so every later block is too late. As the API could have registered a false expiry, the checker waits until 960 seconds after the registration at least |
 | Cancelled, in a finalized block | |
-| Used for a transfer to somebody else, in a finalized block | If the money went to a vault of CANON's in another amount, that is a payment and not void |
+| Used for a transfer to somebody else, in a finalized block | If the money went to a vault of KYRO's in another amount, that is a payment and not void |
 
 Whatever is not certain waits: a provider that does not answer, two that contradict each other, or a payment that is not final. The checker looks again by itself, and the operators cannot overrule it. A cancellation that is found only long after the expiry stays open if its event is too far back to be found.
 
@@ -132,7 +132,7 @@ Whatever is not certain waits: a provider that does not answer, two that contrad
 
 ### The keepers
 
-`apps/keeper` is the last step before a paid response counts. Two of them run apart from each other and from everything else, each with its own database, key and RPC provider. They exist because everything above is CANON's: whoever holds the API and the checker, or puts both databases back, could otherwise sell what nobody paid for, or decide twice.
+`apps/keeper` is the last step before a paid response counts. Two of them run apart from each other and from everything else, each with its own database, key and RPC provider. They exist because everything above is KYRO's: whoever holds the API and the checker, or puts both databases back, could otherwise sell what nobody paid for, or decide twice.
 
 ```
 API signs a proposal → checker looks and confirms → keeper 1 looks, records and signs
@@ -145,7 +145,7 @@ Each keeper has a **journal**: a chain of entries in which one payment has one o
 | --- | --- |
 | A keeper checks the signatures of the API and the checker, **and** finds one exact transfer: this nonce, this payer, a vault and a price that two operators approved | An API and a checker that were both taken over, and sell what was not paid for |
 | A refund goes on record only with the signatures of two operators, and only if there is no response. The tools prepare no refund that is not on record at both keepers and in the register | A response and a refund for the same payment |
-| Every outcome goes into the **public register**, and the first entry counts. The keepers compare it with their own records at each start and before they sign. If one is missing, they stop | Both databases of CANON's and both keepers going back to an earlier state, unnoticed |
+| Every outcome goes into the **public register**, and the first entry counts. The keepers compare it with their own records at each start and before they sign. If one is missing, they stop | Both databases of KYRO's and both keepers going back to an earlier state, unnoticed |
 | The checker compares the keepers with the witness, and signs how far they were | Keepers and witness that drift apart |
 | Every message names the chain, the deployment, its purpose, a one-time number and its time | A signature that is used for something else |
 | The text is encrypted with the payer's retrieval nonce | A keeper that reads responses, or gives them to somebody else |
@@ -161,10 +161,10 @@ Each keeper has a **journal**: a chain of entries in which one payment has one o
 | One keeper goes back in time | It takes over from the other what it lost |
 | Both go back | They see in the register what they lost, and stop. The register shows **which** payment had an outcome, and not the text. If both lost it, that payment can get no second outcome. The payer's own copy stays valid |
 | A reorganization takes an entry out of the register | The first keeper reads the register again and puts it in again. The payer repeats the request, or asks the keepers, and gets the same response with its new place |
-| The API, the checker and CANON's databases are gone | The payer gets the text from the keepers with `recoverResponse` |
+| The API, the checker and KYRO's databases are gone | The payer gets the text from the keepers with `recoverResponse` |
 | The witness and the primary database lost a decision that the keepers have | The checker stops the keepers. After operators looked, the API gets the same response back from them, and the checker confirms no other |
 
-**What they cannot do.** They look at the payment, and not at the data. If both use providers that lie, they believe them; the client's own provider is then the last check. Two keepers under one administrator are one. And a register protects only if CANON cannot turn its chain back. **So far there has been only a local chain, and that shows the logic and not the protection.**
+**What they cannot do.** They look at the payment, and not at the data. If both use providers that lie, they believe them; the client's own provider is then the last check. Two keepers under one administrator are one. And a register protects only if KYRO cannot turn its chain back. **So far there has been only a local chain, and that shows the logic and not the protection.**
 
 ### Payment states
 
@@ -175,14 +175,14 @@ Each keeper has a **journal**: a chain of entries in which one payment has one o
 | `settling` | May have been submitted | Asks the chain first, and submits again only if the authorization is unspent |
 | `settled` | Paid and confirmed | Signs the saved payload |
 | `signed` | Response saved | Returns the saved response |
-| `paid_otherwise` | A finalized block shows that the authorization sent CANON another amount than was agreed. Money came in, so it is not void, and nothing is delivered or decided | 409, with `payment.status` `charged_final` |
+| `paid_otherwise` | A finalized block shows that the authorization sent KYRO another amount than was agreed. Money came in, so it is not void, and nothing is delivered or decided | 409, with `payment.status` `charged_final` |
 | `void` | A finalized block shows that it can never pay: expired, cancelled or spent on something else | 402, asking for a new payment, with `payment.status` `never_charged_final` |
 | `refund_due`, `refunded` | Paid, and the witness decided that no response will be delivered; see [Refunds](DEPLOYMENT.md#refunds) | 410 |
 | `reversed` | Response delivered, but a reorganization undid the payment | 410 |
 
 A payment is stored only if it could be taken: not expired, and covered by the payer's USDG. A payer can have more than 10 open only if it holds enough for all of them. One that was already taken is stored in any case.
 
-Sources are read in `claimed`, and once more if the saved data has grown too old to be signed by the time the payment is confirmed, so nobody pays for a response that has already expired. Once the witness has decided on a response, nothing is read or signed again. CANON never forgets an authorization that can still be spent, even if the request failed, because the facilitator has seen it and could submit it. Every 30 seconds the API checks these against the chain, without submitting anything:
+Sources are read in `claimed`, and once more if the saved data has grown too old to be signed by the time the payment is confirmed, so nobody pays for a response that has already expired. Once the witness has decided on a response, nothing is read or signed again. KYRO never forgets an authorization that can still be spent, even if the request failed, because the facilitator has seen it and could submit it. Every 30 seconds the API checks these against the chain, without submitting anything:
 
 - Interrupted payments become `settled`, or `void` once a finalized block allows it. A `claimed` payment is left to its payer until a finalized block is past its expiry. Then it is looked up once, and removed if it was not taken, or becomes `refund_due` if it was.
 - Payments that were counted are checked again when their block is finalized, which sets `finalized_at`. A receipt reports this as `payment.final`. If a payment is gone and has expired, its row becomes `void`, or `reversed` if the response was delivered.
@@ -194,7 +194,7 @@ Sources are read in `claimed`, and once more if the saved data has grown too old
 Every paid request needs a retrieval nonce: a random 32-byte secret made by the client, in `X-Canon-Retrieval-Nonce` or, over MCP, `_meta["canon/retrieval-nonce"]`. A payment's payer, nonce and signature are public once it settles, so they cannot show who is asking.
 
 - Without a valid one, a paid request gets a 400 before anything is claimed or submitted.
-- CANON stores only `keccak256` over the authorization, the request and the nonce. The nonce itself is never stored, logged, or put in a response or receipt.
+- KYRO stores only `keccak256` over the authorization, the request and the nonce. The nonce itself is never stored, logged, or put in a response or receipt.
 - A retry must repeat the payment, the request and the nonce. Otherwise it gets a 403, which does not say what differed or what state the payment is in. Its `payment.status` is always `may_be_charged`.
 - The same request over REST and MCP counts as the same, so either can fetch the response.
 
@@ -206,14 +206,14 @@ A failure says nothing about whether a payment was charged: the witness can be l
 
 | `payment.status` | When |
 | --- | --- |
-| `not_submitted` | The chain shows it unused, and CANON has not submitted it. Whoever holds it still can |
+| `not_submitted` | The chain shows it unused, and KYRO has not submitted it. Whoever holds it still can |
 | `may_be_charged` | It was submitted and has not arrived, its failure is not final, it could not be looked up within 3 seconds, or the request does not prove to come from the payer |
 | `charged_not_final`, `charged_final` | The transfer is on the chain, before or after its block was finalized |
 | `never_charged_final` | A finalized block shows that it can never pay |
 
 A request over the rate limit is not looked up, so that it stays cheap. It gets `may_be_charged`, and the text says that nothing was checked.
 
-A 402 to a request that holds a payment asks for a second one. It is sent only if the first can never be charged, or if CANON has not taken it on record or shown it to a facilitator. Otherwise the answer is a `PAYMENT_ERROR`.
+A 402 to a request that holds a payment asks for a second one. It is sent only if the first can never be charged, or if KYRO has not taken it on record or shown it to a facilitator. Otherwise the answer is a `PAYMENT_ERROR`.
 
 The website keeps every payment in the browser's storage, each in an entry of its own, from before it is sent until there is a response or its status is `never_charged_final`. Otherwise only the visitor can remove it.
 

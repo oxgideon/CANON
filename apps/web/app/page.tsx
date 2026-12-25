@@ -10,7 +10,7 @@ export default function Dashboard() {
       <div className="wrap hero">
         <div>
           <h1>Real data for AI agents.</h1>
-          <p>CANON turns web documents and Robinhood Chain state into clean, typed JSON, and signs every response so your agent can check it before acting.</p>
+          <p>KYRO turns web documents and Robinhood Chain state into clean, typed JSON, and signs every response so your agent can check it before acting.</p>
           <div className="actions"><Link className="button primary" href="/sandbox">Open the sandbox</Link><Link className="button" href="/mcp">Connect an agent</Link></div>
         </div>
         <dl className="proof">

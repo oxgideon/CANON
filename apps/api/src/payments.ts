@@ -86,7 +86,7 @@ export const registration = (row: PaymentRow): Registration => ({ key: row.autho
 export const heldError = (row: Pick<PaymentRow, "authorizationNonce">) =>
   new CanonError("PAYMENT_HELD", `This payment waits for the operator, who has to make sure that nothing was decided about it before a restart. The operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
 
-const otherAmount = ({ amountUnits }: PaymentRow, paidUnits: string) => `The authorization was used to send CANON ${paidUnits} units instead of the ${amountUnits} that were agreed, so there is no response for it, and the operator has to look at it`;
+const otherAmount = ({ amountUnits }: PaymentRow, paidUnits: string) => `The authorization was used to send KYRO ${paidUnits} units instead of the ${amountUnits} that were agreed, so there is no response for it, and the operator has to look at it`;
 
 type Outcome =
   | ({ status: "paid" } & Transfer)
@@ -340,7 +340,7 @@ export class PaymentGate {
       await session.release();
       // CANON stopped just after it first saw this payment. No facilitator was shown it, so it is very likely to expire,
       // but whoever holds it can still submit it. Once that is final, it is registered late.
-      throw new CanonError("PAYMENT_HELD", `CANON stopped before this payment was registered, so it cannot be processed now. If it is taken, the operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
+      throw new CanonError("PAYMENT_HELD", `KYRO stopped before this payment was registered, so it cannot be processed now. If it is taken, the operator can look it up by its authorization nonce, ${row.authorizationNonce}`);
     }
     if (session.standing.held) {
       await session.release();
@@ -452,7 +452,7 @@ export class PaymentGate {
   async stateOf(payment: unknown, isPayer: (row: PaymentRow) => boolean, look: boolean): Promise<PaymentState> {
     const parsed = authorizationSchema.safeParse((payment as PaymentPayload | null)?.payload);
     const unknown = { status: "may_be_charged", transactionHash: null, retry: true, mayPayAgain: false } as const;
-    if (!parsed.success) return { ...unknown, authorizationNonce: null, validBefore: null, because: "CANON cannot read this payment and tell which one it is" };
+    if (!parsed.success) return { ...unknown, authorizationNonce: null, validBefore: null, because: "KYRO cannot read this payment and tell which one it is" };
     const { nonce, validBefore } = parsed.data.authorization;
     const about = { authorizationNonce: nonce, validBefore: validBefore < 10n ** 11n ? new Date(Number(validBefore) * 1000).toISOString() : null };
     if (!look) return { ...unknown, ...about, because: "It was not checked what became of this payment" };
@@ -476,7 +476,7 @@ export class PaymentGate {
       await this.chain.assertChain();
       // In this order, so that a block finalized meanwhile cannot hide a transfer.
       const finalized = await this.#finalized();
-      if (await this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })) return { because: "This payment was already used or cancelled, and CANON has no record of what for" };
+      if (await this.#isSpent({ asset: this.config.chain.usdg, payer, authorizationNonce: nonce })) return { because: "This payment was already used or cancelled, and KYRO has no record of what for" };
       return finalized.timestamp >= validBefore ? never : { status: "not_submitted", mayPayAgain: true };
     }
     if (!same(row.signatureHash, signatureHash) || !isPayer(row)) return { because: "This request does not prove that it comes from the payer. That takes exactly the request, the payment and the retrieval nonce of the first time" };
@@ -513,7 +513,7 @@ export class PaymentGate {
   }
 
   #notCollecting({ validBefore }: PaymentRow): CanonError {
-    return new CanonError("PAYMENT_ERROR", `Payments are turned off, so CANON is not collecting this one. Repeat the request without a payment for a free answer. If this payment is still taken before ${new Date(validBefore * 1000).toISOString()}, a retry with it delivers the response`);
+    return new CanonError("PAYMENT_ERROR", `Payments are turned off, so KYRO is not collecting this one. Repeat the request without a payment for a free answer. If this payment is still taken before ${new Date(validBefore * 1000).toISOString()}, a retry with it delivers the response`);
   }
 
   /** The error for a payment that will never happen. This is the only case in which signing a new one is right. */
@@ -584,7 +584,7 @@ export class PaymentGate {
     }
     if (outcome.status === "otherwise") {
       const { status: _, reason, ...transfer } = outcome;
-      this.log.error({ payment: row.id, was: row.status, agreed: row.amountUnits, ...transfer }, "an authorization sent CANON another amount than was agreed. Nothing is delivered or decided, and people have to look at it");
+      this.log.error({ payment: row.id, was: row.status, agreed: row.amountUnits, ...transfer }, "an authorization sent KYRO another amount than was agreed. Nothing is delivered or decided, and people have to look at it");
       return this.store.markPaidOtherwise(row.id, transfer, reason);
     }
     if (outcome.status !== "paid") return null;

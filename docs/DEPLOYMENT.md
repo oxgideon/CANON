@@ -21,7 +21,7 @@ Use a separate key for each role.
 | Deployer | ETH | Needed once |
 | Oracle signer | A little ETH | `ORACLE_PRIVATE_KEY`. Signs paid responses and sends checkpoints |
 | Free signer | Nothing | `FREE_SIGNER_PRIVATE_KEY`. Signs only what nobody paid for |
-| Two keepers | Nothing | `KEEPER_SIGNER_URL`, one each, at two administrators who are not CANON's. See [The keepers](#the-keepers) |
+| Two keepers | Nothing | `KEEPER_SIGNER_URL`, one each, at two administrators who are not KYRO's. See [The keepers](#the-keepers) |
 | Publisher | A little ETH | `PUBLISHER_PRIVATE_KEY`, at the first keeper. Pays for the public register, and has no other power |
 | Facilitator | A little ETH | `X402_FACILITATOR_PRIVATE_KEY`, only if self-hosted. Payers can waste some of it, so keep little there and alert on the balance |
 
@@ -129,7 +129,7 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | `its history cannot be believed` | Someone changed the witness, or put something back that the API never signed. **Do not confirm.** Keep both databases, and compare your export with `witness compare` |
 | The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then a first list that names the key which signed the lost history, then `import` and `resume`, as [below](#stopping-payments-and-putting-records-back). This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
 | The log says that the payment checker cannot be reached | Nobody new is charged. See [The payment checker](#the-payment-checker) |
-| `witness held` shows a payment as `unregistered` | It was taken while CANON had no record of it at the witness. See [Late registration](#late-registration) |
+| `witness held` shows a payment as `unregistered` | It was taken while KYRO had no record of it at the witness. See [Late registration](#late-registration) |
 | One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves. If it was never made, and cannot be any more, `witness void <key>`, which takes two and the checker |
 
 `confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
@@ -156,9 +156,9 @@ If its key is lost or stolen, `witness freeze`, then two operators approve a lis
 
 ### The keepers
 
-[The keepers](ARCHITECTURE.md#the-keepers) are two copies of `apps/keeper`. Without both of them nobody is charged, and without what they sign no client takes a paid response. They are worth something only if CANON cannot change them. **You have to make sure** that each one runs under another administrator, best another organisation, with its own database, key service and RPC provider. Nothing can check that.
+[The keepers](ARCHITECTURE.md#the-keepers) are two copies of `apps/keeper`. Without both of them nobody is charged, and without what they sign no client takes a paid response. They are worth something only if KYRO cannot change them. **You have to make sure** that each one runs under another administrator, best another organisation, with its own database, key service and RPC provider. Nothing can check that.
 
-> **Nothing of this has ever run anywhere but on one machine, with a local chain as the public register.** CANON can turn a local chain back, so that shows how it works, and not that it protects. The register on mainnet needs a deployment of its own, which nobody has decided on yet.
+> **Nothing of this has ever run anywhere but on one machine, with a local chain as the public register.** KYRO can turn a local chain back, so that shows how it works, and not that it protects. The register on mainnet needs a deployment of its own, which nobody has decided on yet.
 
 1. **The register**: a second `CanonRegistry`, only for this. Never use the one in `REGISTRY_ADDRESS`: receipts in it would look like lost outcomes, and stop the keepers. The API refuses that. Its owner allows the publisher's address with `setSigner`.
 2. **Each keeper, at its own administrator:**
@@ -207,7 +207,7 @@ No old record is changed or signed again, and payers can collect old responses a
 
 What one operator asks for and another approves is a message that **both sign with keys of their own**. A login alone approves nothing. The message names the deployment, the chain, the action, its target and content, the history that they looked at, and the list of operators. It counts once, and for an hour at most. The witness checks who, when and where. It cannot check signatures, so the API does before it goes on, and so does every command, each for itself. If one is not valid, the API stops, and stays stopped after a restart.
 
-**The list** names at least three operators, any two of whom can act together. It also holds what they agreed on: CANON's vaults (keep the old ones in it), its tokens, the refund wallet, the price of each endpoint, the discounts, the keys that sign [the history](#the-signed-history), and what is known about the RPC providers. An API whose settings differ from it takes no payments. `OPERATOR_LIST` is the version and hash of a list that you trust. Get it **from the enrolment officer, on another way than the list itself**. Later lists are accepted if they follow from it, and an API needs a newer value only after someone was revoked.
+**The list** names at least three operators, any two of whom can act together. It also holds what they agreed on: KYRO's vaults (keep the old ones in it), its tokens, the refund wallet, the price of each endpoint, the discounts, the keys that sign [the history](#the-signed-history), and what is known about the RPC providers. An API whose settings differ from it takes no payments. `OPERATOR_LIST` is the version and hash of a list that you trust. Get it **from the enrolment officer, on another way than the list itself**. Later lists are accepted if they follow from it, and an API needs a newer value only after someone was revoked.
 
 > A signature shows that an enrolled **key** was used. It does not show that two **people** agreed. That three different people hold the keys is for the enrolment officer to make sure of, and nothing here can check it. **No hardware wallet and no managed key service has been tested**, only keys in software.
 
@@ -259,7 +259,7 @@ The key belongs in a service of its own. `HISTORY_SIGNER_URL` gets `{"typedData"
 | `witness verify <file>` | Whether a copy is genuine: the hashes, every approval, every signature of the API, and yours. It needs `OPERATOR_LIST` and no database |
 | `witness compare <file>` | What the copy has that the witness lost or changed, and what is new since |
 
-Everything that is left can be genuine and still not be all: if the end of the history is cut off, only a copy shows it. While the witness has less than your `OPERATOR_COPY`, the commands let you approve nothing but an import. This helps as long as someone has a newer copy. It does not replace a record that nobody at CANON can change (M11).
+Everything that is left can be genuine and still not be all: if the end of the history is cut off, only a copy shows it. While the witness has less than your `OPERATOR_COPY`, the commands let you approve nothing but an import. This helps as long as someone has a newer copy. It does not replace a record that nobody at KYRO can change (M11).
 
 ### Stopping payments and putting records back
 
@@ -277,15 +277,15 @@ If the primary database's copy differs from the witness after an import, the API
 
 ### Late registration
 
-CANON writes a payment down in its own database first, and then at the witness, before anyone is shown it. If it stops between the two, the witness does not know the payment. It normally expires unused. But whoever holds it can still submit it, and then CANON was paid for a call that nobody may decide about.
+KYRO writes a payment down in its own database first, and then at the witness, before anyone is shown it. If it stops between the two, the witness does not know the payment. It normally expires unused. But whoever holds it can still submit it, and then KYRO was paid for a call that nobody may decide about.
 
-CANON looks for such payments on every retry, and in the background. **The [payment checker](#the-payment-checker) registers one late only if its two RPC providers agree** that a finalized block has exactly this payment: the same payer, recipient, token, amount and authorization, in the same transaction and block. Then the payment is on `witness held` as `unregistered`, with its transaction, log index, block and block hash.
+KYRO looks for such payments on every retry, and in the background. **The [payment checker](#the-payment-checker) registers one late only if its two RPC providers agree** that a finalized block has exactly this payment: the same payer, recipient, token, amount and authorization, in the same transaction and block. Then the payment is on `witness held` as `unregistered`, with its transaction, log index, block and block hash.
 
 The API can only ask for this, and has no function for it at the witness. Nobody **can check that two providers are independent**: two companies can resell the same nodes. While the checker is gone nothing is registered late, and such payments are only reported.
 
 Late registration decides nothing. A late payment stays held, whatever `confirm` says and however often anything restarts, until two operators release it:
 
-1. Look at the transaction yourself, in a block explorer or with a third provider. Do not rely on the evidence that CANON saved.
+1. Look at the transaction yourself, in a block explorer or with a third provider. Do not rely on the evidence that KYRO saved.
 2. Find out whether this payment was **ever answered or refunded**. Look in the logs, in backups of both databases, and for transfers from the refund wallet to the payer. If either database was restored, a decision may have been lost, and nothing in the software can show it.
 3. Only if you are sure that it was not: one person runs `witness release <key>`, and another `witness approve <number>`. If you are not sure, leave it held.
 
@@ -294,10 +294,10 @@ Then the payer gets the response by sending the same request again. If nobody co
 | The log says | What to do |
 | --- | --- |
 | `a payment was taken that the witness did not know` | Follow the steps above |
-| `a payment is not registered, and cannot be now: …` | Nothing was recorded. The providers contradict each other, one did not answer, or the checker is gone. CANON tries again by itself. If it goes on, find out which provider is wrong |
+| `a payment is not registered, and cannot be now: …` | Nothing was recorded. The providers contradict each other, one did not answer, or the checker is gone. KYRO tries again by itself. If it goes on, find out which provider is wrong |
 | `contradicts its record at the witness` | Nothing was changed. Find out why before you release or close anything |
 
-A payment that CANON's own database does not have is never registered. `refunds reconcile` lists transfers that no payment on record explains.
+A payment that KYRO's own database does not have is never registered. `refunds reconcile` lists transfers that no payment on record explains.
 
 ### Upgrading the witness
 
@@ -414,7 +414,7 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 
 **Who owes it.** The operator of the API that took the payment, from the refund wallet. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it anywhere else, whoever asks: the payer's address is the only proven identity.
 
-**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of CANON, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. The amount is the one that came in, whatever was registered. They refuse if the vault or the token is not on the list of [operators](#operators), if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
+**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of KYRO, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. The amount is the one that came in, whatever was registered. They refuse if the vault or the token is not on the list of [operators](#operators), if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
 
 **What counts as paid.** Only a finalized block that holds exactly this transfer, made with exactly this refund's authorization. A transaction's success proves nothing, because USDG also reports success when it does nothing. Neither does an operator's word.
 
@@ -428,13 +428,13 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 | `refunded` | A finalized block shows it | Done |
 | `investigate` | The authorization was used up, without that transfer | Find out who made the multisig sign something else. Nothing further happens by itself |
 
-- **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send CANON another amount than was agreed. Money came in, so CANON never says that nothing was charged. It delivers nothing. Two operators can end it with `refunds close`, and then what came in is due for a refund.
+- **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send KYRO another amount than was agreed. Money came in, so KYRO never says that nothing was charged. It delivers nothing. Two operators can end it with `refunds close`, and then what came in is due for a refund.
 - `refunds check` compares every open refund with the chain. A refund that was only marked as `refunded` is reported and put back, and a real one is still possible. An authorization that expired unused, in a finalized block, can be prepared and signed again.
 - Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. So the wallet is part of the list of operators. A list with another one is refused while anything that the old one signed can still be paid. After the change, no refund is prepared for a day, and none that an old wallet has paid.
-- **Each owner of the multisig checks what they are to sign**, on a machine of their own: `operator check-refund <typed data file> <payment key> <transaction hash of the payment> <list file>`. It needs only the list, `OPERATOR_LIST` and an `RPC_URL`, and nothing from CANON's servers. It shows that this returns one finalized payment, whole, to whoever made it. With `KEEPER_URLS` and `RPC_URL_SECOND` it also shows that the refund is in the public register, and that no response came before it. **Nothing forces an owner to check**: the multisig does not know any of this.
+- **Each owner of the multisig checks what they are to sign**, on a machine of their own: `operator check-refund <typed data file> <payment key> <transaction hash of the payment> <list file>`. It needs only the list, `OPERATOR_LIST` and an `RPC_URL`, and nothing from KYRO's servers. It shows that this returns one finalized payment, whole, to whoever made it. With `KEEPER_URLS` and `RPC_URL_SECOND` it also shows that the refund is in the public register, and that no response came before it. **Nothing forces an owner to check**: the multisig does not know any of this.
 - **A payer who can prove that their response cannot be read** gets a refund on record at the keepers. Showing it gives away the retrieval nonce of that one payment. **The witness cannot approve the payout yet**, because its decision is a response, and that needs a change to the witness. Until then such a case stays open, and nothing is paid.
 - If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `packages/core/src/chain/evidence.ts`. The payment checker then confirms nothing either.
-- `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to CANON that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
+- `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to KYRO that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
 - All commands are run as `pnpm --filter @canon/api refunds <command>`. None holds a key or sends a transaction.
 
 Alert on the log message `refund due`, and run `refunds` weekly. A `settled` row more than a few minutes old means that the payer has not come back, that signing fails, or that it is held. Decide how quickly you pay refunds, and publish that with your terms.
@@ -453,7 +453,7 @@ The migration runs at startup and keeps old rows. Back up the database first, be
 
 The migration `0002_finality` adds one column at startup. Older paid receipts are then checked once against the chain, in batches of up to 1,000 every 30 seconds. The RPC must support the `finalized` block tag.
 
-The migration `0003_moved_payments` adds one more column, which stays empty unless a reorganization moves a payment. CANON now sets `statement_timeout` and `idle_in_transaction_session_timeout` when it connects to Postgres. A connection pooler has to accept these; none has been tested.
+The migration `0003_moved_payments` adds one more column, which stays empty unless a reorganization moves a payment. KYRO now sets `statement_timeout` and `idle_in_transaction_session_timeout` when it connects to Postgres. A connection pooler has to accept these; none has been tested.
 
 ## Upgrading to phase 2
 

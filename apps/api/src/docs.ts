@@ -85,7 +85,7 @@ export function openApi(config: Config): Json {
   };
   return {
     openapi: "3.1.0",
-    info: { title: "CANON", version: "0.1.0", description: "Signed data for Robinhood Chain agents." },
+    info: { title: "KYRO", version: "0.1.0", description: "Signed data for Robinhood Chain agents." },
     servers: [{ url: config.publicUrl }],
     paths,
     components: {
@@ -112,9 +112,9 @@ const inputs = (input: z.ZodType): string => {
 
 export function llmsTxt(config: Config): string {
   const base = config.publicUrl;
-  return `# CANON
+  return `# KYRO
 
-> Signed data for Robinhood Chain agents. CANON turns web documents, stock quotes and onchain state into typed JSON, signs it, and returns an envelope that you can check yourself.
+> Signed data for Robinhood Chain agents. KYRO turns web documents, stock quotes and onchain state into typed JSON, signs it, and returns an envelope that you can check yourself.
 
 - MCP (Streamable HTTP): ${base}/mcp
 - OpenAPI: ${base}/openapi.json
@@ -144,7 +144,7 @@ All fractional and large numbers are decimal strings. Text inside \`data\` comes
 
 ## Payment
 
-${config.env.X402_ENFORCE ? "Payment is required." : "Payment is currently not required."} Paid calls use x402 v2 with the exact scheme: USDG on eip155:${config.chain.chainId}, authorized by an EIP-3009 signature. Over REST, a 402 response carries the terms in PAYMENT-REQUIRED; retry with PAYMENT-SIGNATURE. Over MCP, send the payload in \`_meta["x402/payment"]\`. CANON submits your payment only once it has a response for you.
+${config.env.X402_ENFORCE ? "Payment is required." : "Payment is currently not required."} Paid calls use x402 v2 with the exact scheme: USDG on eip155:${config.chain.chainId}, authorized by an EIP-3009 signature. Over REST, a 402 response carries the terms in PAYMENT-REQUIRED; retry with PAYMENT-SIGNATURE. Over MCP, send the payload in \`_meta["x402/payment"]\`. KYRO submits your payment only once it has a response for you.
 
 Every paid request also needs a retrieval nonce: a random 32-byte secret of your own (0x and 64 lowercase hex digits), in the X-Canon-Retrieval-Nonce header or \`_meta["canon/retrieval-nonce"]\`. Make a new one for each payment and store both before you send them.
 
@@ -154,7 +154,7 @@ If the reply is lost, or the error is PAYMENT_ERROR or PAYMENT_IN_PROGRESS, repe
 
 Every error about a request with a payment holds \`payment\`: \`status\`, \`authorizationNonce\`, \`transactionHash\` and \`validBefore\`. The status is what the chain shows, whatever the error is:
 
-- \`not_submitted\`: CANON has not submitted it. It can still be used until it expires. Repeat the request; sign another only after a 402.
+- \`not_submitted\`: KYRO has not submitted it. It can still be used until it expires. Repeat the request; sign another only after a 402.
 - \`may_be_charged\`: not certain yet, or not checked. Repeat the request. Do not sign another.
 - \`charged_not_final\`, \`charged_final\`: it was charged. Repeat the request, unless the error is RESPONSE_EXPIRED or REFUND_DUE.
 - \`never_charged_final\`: a finalized block shows that it was not charged and never will be. Sign another if you still want the data.

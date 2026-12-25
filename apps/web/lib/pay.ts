@@ -20,7 +20,7 @@ const USDG = "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168";
 const RPC_URL = NETWORK.rpcUrl;
 /** What this page may sign, fixed when it was built. An API that somebody took over must not be able to widen it. */
 export function limits(vault = process.env.NEXT_PUBLIC_CANON_VAULT, most = process.env.NEXT_PUBLIC_MAX_USDG_PER_CALL || "0.05"): PaymentLimits {
-  if (!vault || !isAddress(vault)) throw new Error("This page was built without CANON's vault address, so it signs no payments");
+  if (!vault || !isAddress(vault)) throw new Error("This page was built without KYRO's vault address, so it signs no payments");
   return { chainId: CHAIN_ID, asset: USDG, maxAmount: parseUnits(most, 6), payTo: vault };
 }
 
@@ -79,7 +79,7 @@ export async function checkResponse(envelope: unknown, options: Partial<CheckOpt
   const { release: _, ...signed } = (envelope ?? {}) as CanonicalEnvelope & { release?: unknown };
   if ((schemaVersion as string) === LEGACY_VERSION) {
     const { valid, reason, expired, staleNow } = await checkLegacyAttestation(envelope, String(attestation?.signer));
-    return { tone: valid ? "warn" : "bad", label: valid ? "Old format, proves nothing" : "Invalid", expired, staleNow, reason: reason ?? "Its one signature could have been made by whoever has the old key. Only the archive that the operators approved shows whether CANON sent it, and nothing in it shows a payment." };
+    return { tone: valid ? "warn" : "bad", label: valid ? "Old format, proves nothing" : "Invalid", expired, staleNow, reason: reason ?? "Its one signature could have been made by whoever has the old key. Only the archive that the operators approved shows whether KYRO sent it, and nothing in it shows a payment." };
   }
   const intact = await checkAttestation(signed, String(attestation?.signer), { now });
   const { expired, staleNow } = intact;

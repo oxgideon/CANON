@@ -37,7 +37,7 @@ export function describe({ status, because, transactionHash, validBefore, retry,
   const isPast = validBefore !== null && Date.parse(validBefore) <= Date.now();
   switch (status) {
     case "not_submitted": {
-      const fact = `CANON has not submitted this payment. ${isPast ? `It expired at ${validBefore}, which is final once a finalized block is later than that` : `It can still be used until ${validBefore ?? "it expires"}`}.`;
+      const fact = `KYRO has not submitted this payment. ${isPast ? `It expired at ${validBefore}, which is final once a finalized block is later than that` : `It can still be used until ${validBefore ?? "it expires"}`}.`;
       return retry ? `${fact} ${mayPayAgain ? "To use it, keep it and its retrieval nonce" : RETRY}.` : fact;
     }
     case "may_be_charged":

@@ -2,7 +2,7 @@
 
 Findings from the security review of commit `a244437`, and what has been done about them. Nothing has been deployed.
 
-**Fixed** means that a permanent regression test repeats the original attack and it no longer works. These tests run on local chains, and API tests also run on a real Postgres server. They do not show that CANON is safe on mainnet: there has been no external audit, load test or mainnet payment.
+**Fixed** means that a permanent regression test repeats the original attack and it no longer works. These tests run on local chains, and API tests also run on a real Postgres server. They do not show that KYRO is safe on mainnet: there has been no external audit, load test or mainnet payment.
 
 **Open** findings have a test too, in `apps/api/test/attacks`. It states the secure behaviour, and passes only while the attack still succeeds in the recorded way. When a finding is fixed, that test breaks and has to be turned into a normal one.
 
@@ -15,7 +15,7 @@ Findings from the security review of commit `a244437`, and what has been done ab
 | H3. A lost database connection ended the process | Fixed | Connection errors are handled, idle or in use. Queries and connections give up after 10 seconds. The first version of this caused R1 |
 | H4. A payer's contract wallet could burn the facilitator's gas | Fixed for self-hosted settlement | Gas is estimated first, and no settlement can use more than `X402_MAX_SETTLEMENT_GAS`. After 3 failed transfers a payer is refused for an hour. See [what a settlement can cost](#what-a-settlement-can-cost) |
 | H5. Anyone could set the signed DEX reference price | Fixed | `reference` needs two pools of some size that agree within 3%. Otherwise it is null, with a signed warning |
-| M5. CANON forgot payments that could still be taken | Fixed | A genuine authorization stays on record until a finalized block shows that it cannot be spent. If it is taken without a response, a retry gets the response, or a refund falls due |
+| M5. KYRO forgot payments that could still be taken | Fixed | A genuine authorization stays on record until a finalized block shows that it cannot be spent. If it is taken without a response, a retry gets the response, or a refund falls due |
 | M8. Payments were decided before the chain was final | Fixed | A payment is written off only by a finalized block. Served payments are checked again once finalized, and only then enter a checkpoint |
 
 ## Phase 1.1: problems in the phase 1 fixes
@@ -25,8 +25,8 @@ A review of phase 1 at `e14abae` found these. Their tests are in `apps/api/test/
 | Finding | Status | What changed |
 | --- | --- | --- |
 | R1. After a query timed out in a Postgres transaction, later writes could be reported as done and then lost, or every connection used up until a restart | Fixed | A connection is used again only after the database confirmed the commit. Otherwise it is closed. The server stops slow queries before the client gives up |
-| R2. Wallets without USDG could leave rows that CANON checked every 30 seconds | Fixed | A payment that is expired or not covered by the payer's balance is refused before it is stored. A payer can have more than 10 open only if it holds enough for all of them. An abandoned one is looked up once, when a finalized block can decide it |
-| R3. After a reorganization, the envelope, receipt and checkpoint could name different transactions | Fixed | The receipt shows the real transaction and the one that was signed. Once the payment is final, CANON signs a corrected attestation, which anyone can check with `verifyCorrection`, and the checkpoint uses it. A receipt whose payment was undone is left out, as `excluded` |
+| R2. Wallets without USDG could leave rows that KYRO checked every 30 seconds | Fixed | A payment that is expired or not covered by the payer's balance is refused before it is stored. A payer can have more than 10 open only if it holds enough for all of them. An abandoned one is looked up once, when a finalized block can decide it |
+| R3. After a reorganization, the envelope, receipt and checkpoint could name different transactions | Fixed | The receipt shows the real transaction and the one that was signed. Once the payment is final, KYRO signs a corrected attestation, which anyone can check with `verifyCorrection`, and the checkpoint uses it. A receipt whose payment was undone is left out, as `excluded` |
 | R4. This page understated what a settlement can cost | Corrected | See [what a settlement can cost](#what-a-settlement-can-cost) |
 
 ## Phase 2: API and payments
@@ -60,7 +60,7 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | Whoever owned the witness could write entries that the API was said to have made, with hashes that added up. Two operators could import decisions that never were | The API and the payment checker sign each entry with keys of their own, and nothing after the first list with those keys counts without them. Entries from before stay unsigned. A history that is cut off at its end is not found this way. See [The signed history](DEPLOYMENT.md#the-signed-history) |
 | An API that was taken over could decide anything: a response without a payment, a void for a payment that was made, a refund for one that never was | It can only propose. The [payment checker](ARCHITECTURE.md#the-payment-checker) looks for the payment by itself, and completes only what the chain shows. **If both are taken over, they can still decide falsely.** But then no response counts, because the keepers and the client look for the payment themselves |
 | One signature was all that a client had to go by, so an API with its key could sell anything, and old responses looked like proof of payment | A paid response needs four signatures, an entry in a [public register](ARCHITECTURE.md#the-keepers), and the payment on the client's own view of the chain. `canon/2` is a record and proves no payment |
-| If the witness and the primary database went back together, nothing could tell | Two keepers and the public register show what was lost, and stop. **On a local chain only.** M11 stays open until a register that CANON cannot turn back is in use, and the recovery has been rehearsed |
+| If the witness and the primary database went back together, nothing could tell | Two keepers and the public register show what was lost, and stop. **On a local chain only.** M11 stays open until a register that KYRO cannot turn back is in use, and the recovery has been rehearsed |
 | One key signed paid and free responses | Fixed. Each has its own |
 | A decision that an API made up was never found, and a payment falsely called void could not be refunded | `operator audit` compares every decision with the chain. It finds a false one afterwards, and prevents none |
 | Vaults and the refund wallet came from each operator's own settings | Fixed. They are on the list that two operators signed |
@@ -76,7 +76,7 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | Finding | Status |
 | --- | --- |
 | The witness had no version and no way to upgrade it. An API of another release could have written to it, and reinstalling it would have lost every decision and the protection against a second refund | Fixed. Upgrades keep every record, or undo themselves, and an API of another version can change nothing. See [Upgrading the witness](DEPLOYMENT.md#upgrading-the-witness) |
-| M-2b. A payment that was taken although CANON stopped before the witness knew of it stayed settled for ever: no response, no refund, and on no list | Fixed. With proof from two RPC providers it is registered late, and held until two operators release it. See [Late registration](DEPLOYMENT.md#late-registration) and [its limits](#late-registration) |
+| M-2b. A payment that was taken although KYRO stopped before the witness knew of it stayed settled for ever: no response, no refund, and on no list | Fixed. With proof from two RPC providers it is registered late, and held until two operators release it. See [Late registration](DEPLOYMENT.md#late-registration) and [its limits](#late-registration) |
 | M-3. One operator's `quarantine` could put back a decision that was never made. And two logins need not be two people | The first part is fixed: `quarantine` is gone, one login can only stop things, and putting records back takes two. **The second part is open.** See [What still depends on trusting operators](#what-still-depends-on-trusting-operators) |
 | M11. Both databases go back to before the same decision | **Open, and blocks a launch on mainnet** |
 
@@ -103,14 +103,14 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 - Two documents are parsed at a time, and others wait up to 10 seconds. Two workers can use up to 1 GB of heap on top of the API's own, so allow for it.
 
 **H3**
-- Requests fail while the database is down. CANON does not queue them.
-- If the connection is lost while a write is being confirmed, CANON reports a failure although the write may have happened. Payment steps can be repeated safely, and a retry finds the result. A caller's own `nonce` may count as used after such a failure.
+- Requests fail while the database is down. KYRO does not queue them.
+- If the connection is lost while a write is being confirmed, KYRO reports a failure although the write may have happened. Payment steps can be repeated safely, and a retry finds the result. A caller's own `nonce` may count as used after such a failure.
 
 **H4**
 - A contract wallet whose transfers succeed can use gas up to the cap on every call, and is never refused, because it did pay. One whose transfers fail is refused after 3 failures, but those already under way when the third fails still cost gas. In one test, 20 calls at once cost 5 failed transfers.
 - An attacker with many contract wallets can repeat either. Keep little ETH in the wallet and alert on its balance.
 - The count of failures is kept in memory, per instance.
-- Hosted facilitators carry their own gas risk, which CANON cannot limit.
+- Hosted facilitators carry their own gas risk, which KYRO cannot limit.
 
 #### What a settlement can cost
 
@@ -135,17 +135,17 @@ The figures below the cap were measured with the real USDG contract on a private
 - A payment that expired unused, was cancelled or was spent elsewhere is reported as undecided until a finalized block confirms it. On Robinhood Chain that took 18 minutes when measured. Until then the payer gets `PAYMENT_ERROR`, not a request to pay again.
 - An authorization is tied to its first request, even if that request failed. For another request, sign another. If the first failure was that the payer held too little USDG, nothing was stored and it can be sent again.
 - A payer with more than 10 open payments and too little USDG for all of them is refused until some expire, by default after 2 minutes. Payments already on record are not affected.
-- CANON still stores one row for each payment by a funded wallet that it could not serve, until it is decided. An attacker with many funded wallets can add rows as fast as the rate limits allow (see M2), and each costs one later look at the chain.
+- KYRO still stores one row for each payment by a funded wallet that it could not serve, until it is decided. An attacker with many funded wallets can add rows as fast as the rate limits allow (see M2), and each costs one later look at the chain.
 - Responses are still served about a second after payment, at `X402_CONFIRMATIONS`. If a reorganization later undoes the payment, the response has been delivered for nothing. The receipt then says `reversed`.
 - Receipts of paid calls enter a checkpoint only once their payment is finalized.
-- CANON cannot recall a signed envelope. If a reorganization moves its payment, the envelope keeps naming a transaction that no longer exists. The correction is in the receipt, so a client that never looks there does not learn of it.
+- KYRO cannot recall a signed envelope. If a reorganization moves its payment, the envelope keeps naming a transaction that no longer exists. The correction is in the receipt, so a client that never looks there does not learn of it.
 - If the payment check fails and the payer signs a new payment, a facilitator could still submit the first. That becomes a refund that is due, which a person has to send.
 - The RPC must support the `finalized` block tag. If it does not, payments are unavailable.
 
 ### What the phase 2 fixes do not cover
 
 **The keepers and the public register (M11)**
-- **M11 is not solved.** The tests ran on one machine, with a local chain that CANON can turn back. They show that the logic finds a rollback of the primary database, the witness and both keepers in every combination. They do not show that a real chain, or keepers at other organisations, protect anyone. None of that exists.
+- **M11 is not solved.** The tests ran on one machine, with a local chain that KYRO can turn back. They show that the logic finds a rollback of the primary database, the witness and both keepers in every combination. They do not show that a real chain, or keepers at other organisations, protect anyone. None of that exists.
 - Two keepers under one administrator are one. Nothing can check that they are apart.
 - If both keepers and the client use providers that lie, an unpaid response can count. Whoever pays has to choose a provider of their own.
 - They look at the payment, and not at the data. False data in a response that was paid for is not found.
@@ -185,7 +185,7 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 - The witness cannot see the chain. It takes the checker's word for the evidence. A checker that was taken over could register payments that never were. They would only be held.
 - Two providers that are wrong in the same way, or are really one, can get a false payment registered. It would be held too. Nothing in the software can tell whether two providers are independent.
 - **If both databases go back to before a payment was registered, one that was already answered looks exactly like one that never was** (M11). It comes back held, with good evidence that it was paid. Releasing it gives a second outcome. Only the operators' investigation prevents that.
-- A late payment is not registered while a provider is down or behind. It is reported every time CANON looks, and nothing is lost by waiting.
+- A late payment is not registered while a provider is down or behind. It is reported every time KYRO looks, and nothing is lost by waiting.
 - The providers are asked for old events and receipts, not for old state, because the public provider does not keep state as far back as its finalized block.
 
 ### What still depends on trusting operators
@@ -213,8 +213,8 @@ The software knows keys, not people. **Two signatures are not proof of two peopl
 
 **What errors say (M-2a)**
 - `payment.status` is as good as the RPC. One that lies about the chain can make it wrong, as it can for a payment itself (see M9).
-- If CANON stopped before a payment was registered at the witness, that payment cannot be finished, and its error says so. Whoever holds it can still submit it. Then it is registered late, and waits for operators.
-- `not_submitted` speaks for CANON only. A facilitator that has seen a payment could submit it on its own.
+- If KYRO stopped before a payment was registered at the witness, that payment cannot be finished, and its error says so. Whoever holds it can still submit it. Then it is registered late, and waits for operators.
+- `not_submitted` speaks for KYRO only. A facilitator that has seen a payment could submit it on its own.
 - The website cannot keep a payment in a browser that stores nothing, or after the visitor clears its data. In the first case it says so and warns before the page is closed.
 - Anyone who can run scripts on the website's origin, or use the same browser profile, can read the saved payments and secrets, and so fetch those responses. They cannot redirect the money.
 

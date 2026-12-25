@@ -159,7 +159,7 @@ export async function findPayment(client: Reader, key: string, rules: readonly R
     if (!mine.length) return null;
     const transfer = mine[0]?.transfer;
     if (mine.length !== 1 || !transfer || !isAddressEqual(transfer.from, parts.payer)) return never("its authorization moved nothing, or not by itself");
-    if (!vaultsOf(rules).some((vault) => isAddressEqual(vault, transfer.to))) return never(`it went to ${transfer.to}, which is not a vault of CANON's`);
+    if (!vaultsOf(rules).some((vault) => isAddressEqual(vault, transfer.to))) return never(`it went to ${transfer.to}, which is not a vault of KYRO's`);
     const time = Number((await client.getBlock({ blockNumber: receipt.blockNumber })).timestamp);
     if (endpoint !== undefined && !inForce(rules, time).some((list) => allowedPrices(list, endpoint).includes(transfer.value))) return never(`${transfer.value} units are not a price of ${endpoint} that the operators approved`);
     if (final ? receipt.blockNumber > head : head - receipt.blockNumber + 1n < BigInt(confirmations)) return waits(final ? "no finalized block has it yet" : "it has too few confirmations");

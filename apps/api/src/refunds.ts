@@ -1,5 +1,5 @@
-import { type ChainContext, CanonError, type OperatorList, TRANSFER_WITH_AUTHORIZATION, authorizedTransfers, canonicalJson, contentHash, matchPayment, rpc } from "@canon/core";
-import { type Address, type Hex, concat, encodeAbiParameters, encodeFunctionData, getAddress, isAddressEqual, keccak256, parseAbiParameters, slice } from "viem";
+import { type ChainContext, CanonError, type OperatorList, REVIEWED_USDG_CODE, TRANSFER_WITH_AUTHORIZATION, authorizedTransfers, canonicalJson, claimOf, contentHash, judge, matchPayment, refundNonce, rpc, usdgCode } from "@canon/core";
+import { type Address, type Hex, encodeFunctionData, getAddress, isAddressEqual } from "viem";
 import { type Operators, chainTrust } from "./authority.js";
 import type { Config } from "./config.js";
 import { multisigAbi, usdgAbi } from "./contracts.js";
@@ -27,24 +27,7 @@ const PRODUCTION_REFUNDS_ENABLED: boolean = false;
 const VALID_SECONDS = 24 * 3600;
 const LOG_WINDOW = 9_000n;
 const [MIN_THRESHOLD, MIN_OWNERS] = [2n, 3];
-/** Where USDG keeps the address of its implementation, and that of a second contract, which holds the rules for authorizations. */
-const CODE_SLOTS = ["0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc", "0x2fd2aaa45bbe436fda05d4bfa9527cf171065653c03726b9b3188b6240718865"] as const;
-/** The code of both whose rules this file relies on, read on 2026-12-24. */
-export const REVIEWED_USDG_CODE: Hex = keccak256(concat(["0x3a551ac5c744af57e68a1d1431ac403c0f516ffd7d224a75746aee11fc4f3baf", "0x2512bf74f82939b5f4ac8f48057e4903fc53c894c7415228c3f4d5c8685a9f06"]));
-
-/** One hash over all the code that USDG runs for a payment. */
-export async function usdgCode(client: ChainContext["client"], usdg: Address): Promise<Hex> {
-  const hashes = await Promise.all(CODE_SLOTS.map(async (slot) => {
-    const value = await rpc(client.getStorageAt({ address: usdg, slot }));
-    const code = await rpc(client.getCode({ address: value && BigInt(value) !== 0n ? getAddress(slice(value, 12)) : usdg }));
-    return keccak256(code ?? "0x");
-  }));
-  return keccak256(concat(hashes));
-}
-
-/** One for each payment, for ever: whatever is forgotten or done twice, USDG makes at most one transfer with it. */
-export const refundNonce = (deployment: string, paymentKey: string): Hex =>
-  keccak256(encodeAbiParameters(parseAbiParameters("string, string, string"), ["CANON refund/1", deployment, paymentKey]));
+export { refundNonce };
 
 type Query = <T = Record<string, string>>(text: string, values?: unknown[]) => Promise<T[]>;
 const refuse = (message: string) => new CanonError("INVALID_REQUEST", message);
@@ -67,11 +50,14 @@ export async function refundFate({ client, assertChain }: ChainContext, payment:
     if (cancelled) return { is: "other", why: `the refund wallet cancelled the authorization in ${cancelled.transactionHash}` };
     if (!used) continue;
     const receipt = await rpc(client.getTransactionReceipt({ hash: used.transactionHash }));
-    const match = matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: payment.payer as Address, amount: BigInt(payment.amountUnits), authorizationNonce: nonce });
+    const match = matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: payment.payer as Address, amount: BigInt(unitsOf(payment)), authorizationNonce: nonce });
     return match ? { is: "paid", transactionHash: receipt.transactionHash, logIndex: match.logIndex } : { is: "other", why: `the authorization was used for something else in ${receipt.transactionHash}` };
   }
   return { is: "other", why: "the authorization was used, but no event of it was found" };
 }
+
+/** What came in for a payment. It can be another amount than was agreed. */
+const unitsOf = (payment: Pick<PaymentRow, "amountUnits" | "paidUnits">) => payment.paidUnits ?? payment.amountUnits;
 
 /** The payment that a refund would return, as the witness and the chain have it. */
 export interface Original {
@@ -100,7 +86,7 @@ export class Refunds {
     /** Runs as the operator's own login, which is how the witness tells people apart. */
     readonly witness: Query,
     /** Who may approve what, checked by whoever makes this. Vaults, tokens and the refund wallet come from their list. */
-    readonly operators: Pick<Operators, "current" | "refund" | "refunds" | "wallets">,
+    readonly operators: Pick<Operators, "current" | "refund" | "refunds" | "vaults" | "wallets">,
     /** Only tests on a local chain change this, because its USDG is a stand-in. */
     readonly reviewedCode: Hex = REVIEWED_USDG_CODE,
   ) {}
@@ -161,7 +147,6 @@ export class Refunds {
     if (Number(parts[1]) !== chain.chainId || parts[2] !== asset || parts[3] !== payer) throw refuse("The key of this payment does not fit its terms");
     if (!isAddressEqual(asset as Address, chain.usdg)) throw refuse(`This payment was not made in ${chain.usdg}`);
     if (!terms.assets.includes(asset as Address)) throw refuse(`This payment was made in ${asset}, which is not a token that the operators approved`);
-    if (!terms.vaults.some((vault) => isAddressEqual(vault, payTo as Address))) throw refuse(`This payment went to ${payTo}, which is not a vault of CANON. There is nothing to refund, and the record of it is false`);
 
     const { client } = this.chain;
     await this.chain.assertChain();
@@ -182,17 +167,17 @@ export class Refunds {
     if (!used) throw refuse(NOT_FOUND);
     const receipt = await rpc(client.getTransactionReceipt({ hash: used.transactionHash }));
     const match = receipt.status === "success" ? matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: getAddress(payTo), amount: BigInt(amountUnits as string), authorizationNonce: nonce }) : null;
-    if (!match) {
-      const moved = authorizedTransfers(receipt.logs, address).find((t) => t.authorizationNonce === nonce)?.transfer;
-      throw refuse(`The chain shows something else than the record of this payment: ${moved ? `${moved.value} units to ${moved.to}` : "nothing was moved"}, in ${receipt.transactionHash}`);
-    }
-    return { key, payer: authorizer, asset: address, vault: getAddress(payTo), amountUnits: amountUnits as string, transactionHash: receipt.transactionHash, logIndex: match.logIndex };
+    // What was registered can be false. What came in is what goes back, and only what came into a vault.
+    const moved = match ? { to: getAddress(payTo), value: BigInt(amountUnits as string), logIndex: match.logIndex } : receipt.status === "success" ? authorizedTransfers(receipt.logs, address).find((t) => t.authorizationNonce === nonce && isAddressEqual(t.authorizer, authorizer))?.transfer : undefined;
+    if (!moved || moved.value === 0n) throw refuse(`The chain shows something else than the record of this payment: nothing was moved, in ${receipt.transactionHash}`);
+    if (!terms.vaults.some((vault) => isAddressEqual(vault, moved.to))) throw refuse(`This payment went to ${moved.to}, which is not a vault of CANON. There is nothing to refund, and the record of it is false`);
+    return { key, payer: authorizer, asset: address, vault: getAddress(moved.to), amountUnits: moved.value.toString(), transactionHash: receipt.transactionHash, logIndex: moved.logIndex };
   }
 
   /** The payment on the chain, and our own record only as far as it says the same. */
   async #assertTaken(payment: PaymentRow): Promise<Original> {
     const original = await this.original(payment.authorizationKey);
-    const same = isAddressEqual(original.payer, payment.payer as Address) && isAddressEqual(original.asset, payment.asset as Address) && original.amountUnits === payment.amountUnits;
+    const same = isAddressEqual(original.payer, payment.payer as Address) && isAddressEqual(original.asset, payment.asset as Address) && original.amountUnits === unitsOf(payment);
     if (!same) throw refuse("Our own record of this payment says something else than the witness and the chain. Someone has changed it");
     return original;
   }
@@ -273,7 +258,7 @@ export class Refunds {
     return {
       domain: { name: env.X402_ASSET_NAME, version: env.X402_ASSET_VERSION, chainId: chain.chainId, verifyingContract: payment.asset as Address },
       types: TRANSFER_WITH_AUTHORIZATION, primaryType: "TransferWithAuthorization",
-      message: { from: refund.wallet as Address, to: payment.payer as Address, value: BigInt(payment.amountUnits), validAfter: 0n, validBefore: BigInt(refund.validBefore), nonce: refund.nonce as Hex },
+      message: { from: refund.wallet as Address, to: payment.payer as Address, value: BigInt(unitsOf(payment)), validAfter: 0n, validBefore: BigInt(refund.validBefore), nonce: refund.nonce as Hex },
     } as const;
   }
 
@@ -340,12 +325,16 @@ export class Refunds {
    */
   async audit(key: string, decision: string): Promise<{ is: "right" | "early" } | { is: "wrong"; why: string }> {
     const wrong = (why: string) => ({ is: "wrong", why }) as const;
-    const problem = await this.original(key).then(() => null, (error: unknown) => {
+    const [known] = await this.witness("SELECT valid_before, terms FROM canon_witness.payment($1)", [key]);
+    const problem = await this.original(key).then(({ vault, amountUnits }) => {
+      const [, , payTo, units] = (known?.terms ?? "").split(",");
+      // It came in, so calling it void is wrong. But a response is only for what was agreed.
+      return decision !== "response" || (payTo === vault.toLowerCase() && units === amountUnits) ? null : `The chain shows something else than the record of this payment: ${amountUnits} units to ${vault}`;
+    }, (error: unknown) => {
       if (error instanceof CanonError && error.code === "INVALID_REQUEST") return error.message;
       throw error;
     });
     if (problem === null) return decision === "void" ? wrong("It was called void, and the chain shows that it was made") : { is: "right" };
-    const [known] = await this.witness("SELECT valid_before FROM canon_witness.payment($1)", [key]);
     const [, asset, payer, nonce] = /^eip155:\d+:(0x[0-9a-f]{40}):(0x[0-9a-f]{40}):(0x[0-9a-f]{64})$/.exec(key) ?? [];
     if (!nonce || !known) return wrong("The witness's record of this payment cannot be read");
     const { client } = this.chain;
@@ -356,6 +345,21 @@ export class Refunds {
     // Used for something else is as good as expired: it cannot be made any more.
     const used = await rpc(client.readContract({ address: asset as Address, abi: usdgAbi, functionName: "authorizationState", args: [payer as Address, nonce as Hex], blockNumber: final.number }));
     return used || expired ? { is: "right" } : wrong("It was called void, and no finalized block says that it can no longer be made");
+  }
+
+  /**
+   * What two operators sign who say that a payment can never be made any more: why, as two providers of their own have it.
+   * The checker has to find the same before it is so.
+   */
+  async neverMade(chains: ChainContext[], key: string): Promise<{ content: Hex; reason: string }> {
+    this.#assertClaims();
+    const [known] = await this.witness("SELECT terms, valid_before FROM canon_witness.payment($1)", [key]);
+    const claim = known && claimOf(key, known.terms as string, Number(known.valid_before));
+    if (!claim || claim.chainId !== this.#list.chainId || !this.#list.terms.assets.includes(claim.asset as Address)) throw refuse("The witness's record of this payment cannot be read, or is about another chain or token");
+    const verdict = await judge(chains, claim, { code: this.config.env.NODE_ENV === "production" ? REVIEWED_USDG_CODE : this.reviewedCode, vaults: this.operators.vaults });
+    if (verdict.is === "waiting" || verdict.is === "unclear") throw refuse(`Nothing can be said about this payment yet: ${verdict.why}`);
+    if (verdict.is !== "never") throw refuse(`This payment was made, in ${verdict.place.transactionHash}`);
+    return { reason: verdict.reason, content: contentHash(canonicalJson({ key, void: verdict.reason, transactionHash: verdict.place.transactionHash ?? null })) };
   }
 
   /** Finalized transfers of USDG to `payTo` that no payment on record accounts for. Lists them, and does nothing else. */

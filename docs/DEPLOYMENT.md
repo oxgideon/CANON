@@ -20,6 +20,7 @@ Use a separate key for each role.
 | Contract owner | Nothing | Use a multisig. Can change signers, fee shares and tiers |
 | Deployer | ETH | Needed once |
 | Oracle signer | A little ETH | `ORACLE_PRIVATE_KEY`. Signs responses and sends checkpoints |
+| Free signer | Nothing | `FREE_SIGNER_PRIVATE_KEY`. Signs only what nobody paid for |
 | Facilitator | A little ETH | `X402_FACILITATOR_PRIVATE_KEY`, only if self-hosted. Payers can waste some of it, so keep little there and alert on the balance |
 
 ## 3. Deploy the contracts
@@ -64,9 +65,13 @@ CORS_ORIGINS=https://example.com
 TRUST_PROXY_HOPS=1
 DATABASE_URL=postgres://...
 WITNESS_DATABASE_URL=postgres://...
+OPERATOR_LIST=<version>:<hash>
+HISTORY_SIGNER_URL=https://...
+CHECKER_URL=https://...
+CHECKER_TOKEN=...
 ORACLE_PRIVATE_KEY=0x...
+FREE_SIGNER_PRIVATE_KEY=0x...
 RPC_URL=https://...
-RPC_URL_SECOND=https://...
 X402_ENFORCE=true
 X402_PAY_TO=<CanonFeeVault>
 X402_FACILITATOR_URL=https://...
@@ -91,7 +96,7 @@ Paid calls need [the witness](ARCHITECTURE.md#the-witness). In production the AP
 It needs a Postgres server with a synchronous standby (`synchronous_standby_names`). Only Postgres 16 on Linux has been tested, and no managed service has been tested. To set it up:
 
 1. Create an empty database, and run `witness install` with `WITNESS_ADMIN_URL` set to its owner's login, and `DATABASE_URL` to the primary database. It refuses if that database was used with a witness before. Commands are run as `pnpm --filter @canon/api witness <command>`. `--without-standby` is for tests only.
-2. Create one login for the API with the role `canon_witness_api`, and one for **each person** with `canon_witness_operator`. Nobody may hold two. Keep the owner's login offline: it can change anything.
+2. Create one login for the API with the role `canon_witness_api`, one for the [payment checker](#the-payment-checker) with `canon_witness_checker`, and one for **each person** with `canon_witness_operator`. Nobody may hold two. Keep the owner's login offline: it can change anything.
 3. Give each person a login of their own to the primary database, that can read everything and change only the record of refunds. The API's login could write payments. Run this as the login that the API uses, after the API has started once:
 
    ```sql
@@ -105,7 +110,7 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 
    Then, for each person: `CREATE ROLE <name> LOGIN PASSWORD '…' IN ROLE canon_operator`.
 4. Set `WITNESS_DATABASE_URL` for the API, and `HISTORY_SIGNER_URL` to the service that [signs its history](#the-signed-history). Operators set `WITNESS_OPERATOR_URL` and `DATABASE_URL` to their own logins, and `RPC_URL` to a provider that they chose themselves.
-5. Put the first list of [operators](#operators) in force, and set `OPERATOR_LIST` for the API and for each operator. Until then the witness lets no API begin.
+5. Put the first list of [operators](#operators) in force, and set `OPERATOR_LIST` for the API, the checker and each operator. Start the [payment checker](#the-payment-checker). Until then no API begins to take payments.
 6. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
 
 | What happened | What to do |
@@ -120,16 +125,37 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | The log says that the key for the history cannot be used, or is not the approved one | Nothing is recorded meanwhile. See [The signed history](#the-signed-history) |
 | `its history cannot be believed` | Someone changed the witness, or put something back that the API never signed. **Do not confirm.** Keep both databases, and compare your export with `witness compare` |
 | The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then a first list that names the key which signed the lost history, then `import` and `resume`, as [below](#stopping-payments-and-putting-records-back). This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
+| The log says that the payment checker cannot be reached | Nobody new is charged. See [The payment checker](#the-payment-checker) |
 | `witness held` shows a payment as `unregistered` | It was taken while CANON had no record of it at the witness. See [Late registration](#late-registration) |
-| One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
+| One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves. If it was never made, and cannot be any more, `witness void <key>`, which takes two and the checker |
 
 `confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
+
+### The payment checker
+
+[The payment checker](ARCHITECTURE.md#the-payment-checker) is `apps/checker`. Without it the API takes no payments. It is worth something only if whoever gets into the API's server does not get the checker as well. **You have to make sure** that it runs on another server, best at another provider, with credentials that nobody can reach from the API's. Nothing can check that.
+
+1. Create its login with `CREATE ROLE <name> LOGIN PASSWORD '…' IN ROLE canon_witness_checker`.
+2. Put its key into a service of its own, as for [the API's history](#the-signed-history), and set `CHECKER_SIGNER_URL`. Two operators approve the key's address as `terms.checker`. No managed key service has been tested.
+3. Set `WITNESS_CHECKER_URL`, `OPERATOR_LIST`, `CHECKER_TOKEN`, `RESPONSE_SIGNER` (the address of the key that signs paid responses), and `CHECKER_RPC_URL` and `CHECKER_RPC_URL_SECOND`. In production the two must be different companies on the list of operators, and best not the API's provider either. It does not start in production with any key or database of the API's in its settings.
+4. Run `pnpm --filter @canon/checker start`. It listens on `CHECKER_HOST` and `CHECKER_PORT` for the API only, so put TLS and a private network in front. `/health` returns 200 while it works. Run one of them: two do no harm, and get in each other's way.
+5. Set `CHECKER_URL` and `CHECKER_TOKEN` for the API.
+6. **Then each operator makes a new `witness export`.** Once the checker has begun, a copy of the history without its signature can no longer be put back.
+
+| The checker's log says | What to do |
+| --- | --- |
+| `the checker confirms nothing for now` | It gives the reason. Payments that were made wait, and it goes on by itself once the reason is gone |
+| `the checker refuses what was proposed` | The chain shows something else than the API or two operators said. Find out who is wrong. If money came in, two operators can release the payment, and end it with `refunds close` |
+| `the history of the witness cannot be believed` | It stopped for good. See [Stopping payments and putting records back](#stopping-payments-and-putting-records-back), and restart it only after that |
+| `it is not final yet`, or that the providers contradict each other, for long | Nothing is decided meanwhile, and operators cannot overrule it. Find out which provider is wrong. Two operators can approve another one |
+
+If its key is lost or stolen, `witness freeze`, then two operators approve a list with another `terms.checker`. What the old key signed before that entry stays valid, so run `operator audit` and look at what it stated since it may have been stolen. A fact that it stated falsely cannot be changed. Restart the checker with the new key.
 
 ### Operators
 
 What one operator asks for and another approves is a message that **both sign with keys of their own**. A login alone approves nothing. The message names the deployment, the chain, the action, its target and content, the history that they looked at, and the list of operators. It counts once, and for an hour at most. The witness checks who, when and where. It cannot check signatures, so the API does before it goes on, and so does every command, each for itself. If one is not valid, the API stops, and stays stopped after a restart.
 
-**The list** names at least three operators, any two of whom can act together. It also holds what they agreed on: CANON's vaults (keep the old ones in it), its tokens, the refund wallet, the price of each endpoint, the discounts, and what is known about the RPC providers. An API whose settings differ from it takes no payments. `OPERATOR_LIST` is the version and hash of a list that you trust. Get it **from the enrolment officer, on another way than the list itself**. Later lists are accepted if they follow from it, and an API needs a newer value only after someone was revoked.
+**The list** names at least three operators, any two of whom can act together. It also holds what they agreed on: CANON's vaults (keep the old ones in it), its tokens, the refund wallet, the price of each endpoint, the discounts, the keys that sign [the history](#the-signed-history), and what is known about the RPC providers. An API whose settings differ from it takes no payments. `OPERATOR_LIST` is the version and hash of a list that you trust. Get it **from the enrolment officer, on another way than the list itself**. Later lists are accepted if they follow from it, and an API needs a newer value only after someone was revoked.
 
 > A signature shows that an enrolled **key** was used. It does not show that two **people** agreed. That three different people hold the keys is for the enrolment officer to make sure of, and nothing here can check it. **No hardware wallet and no managed key service has been tested**, only keys in software.
 
@@ -165,7 +191,7 @@ The software takes the operators' word for this. **No two real providers have be
 
 ### The signed history
 
-The API signs each entry that it adds to the witness: the deployment, the chain, the entry's number, the hash of everything before it, its own hash, and the time. The witness only keeps the signature. The API at each start, and every operator's command, check all of them from the first entry on.
+The API and the [payment checker](#the-payment-checker) sign each entry that they add to the witness, each with a key of its own: who adds it, the deployment, the chain, the entry's number, the hash of everything before it, its own hash, and the time. The witness only keeps the signature. Both programs at each start, and every operator's command, check all of them from the first entry on.
 
 **A signature shows that the API proposed an entry. It is no proof that anyone paid**, and an API that was taken over can sign something false. `operator audit` compares with the chain.
 
@@ -188,12 +214,12 @@ Everything that is left can be genuine and still not be all: if the end of the h
 `witness freeze` ends the API's right to decide, holds everything undecided, and lets no API begin again. One person can do it, because it only stops things. Calls that nobody pays for go on. Everything after it takes two people:
 
 1. **Keep both databases as they are**, and find out what happened. Nothing below repairs a cause.
-2. **If the witness lost records**, one person runs `witness import`. It proposes every payment, decision and correction that the primary database has a copy of. The other runs `witness approve <number>`. That command makes the same list from the second person's own `DATABASE_URL`, and refuses unless the two are the same. So the second person should use **another copy**, for example a restored backup, or a file that `witness records` printed earlier, with `--from <file>`. An export works as well. With the same database, two people have looked at one source. What is put back has to be signed by the API's key. Two operators cannot add a record that the API never signed.
+2. **If the witness lost records**, one person runs `witness import`. It proposes every payment, decision and correction that the primary database has a copy of. The other runs `witness approve <number>`. That command makes the same list from the second person's own `DATABASE_URL`, and refuses unless the two are the same. So the second person should use **another copy**, for example a restored backup, or a file that `witness records` printed earlier, with `--from <file>`. An export works as well. With the same database, two people have looked at one source. What is put back has to be signed by the API's key, and by the checker's since there is one. Two operators cannot add a record that they never signed.
 3. **One person runs `witness resume`, and the other approves.** Then an API that was waiting starts by itself. One whose log says `halted` has to be restarted.
 
 An import is all or nothing. One record that contradicts what is there refuses all of them, and nothing is ever overwritten. Afterwards every undecided payment is held as `quarantine` and needs a `release` of its own, and new payments are refused for up to 16 minutes. An approval counts only for the exact history that was looked at, so if anything changed in between, ask again.
 
-An import does not put back that two operators had given up a response with `refunds close`. Such a payment comes back held, and has to be closed again. That is safe, because nothing was decided.
+An import does not put back that two operators had given up a response with `refunds close`, or what the checker had found. Such a payment comes back held, and has to be released and closed again. That is safe, because nothing was decided, and the checker looks again.
 
 If the primary database's copy differs from the witness after an import, the API starts a new copy by itself, but only if two operators approved an import since the two parted, and the witness now has every record of the old copy.
 
@@ -201,9 +227,9 @@ If the primary database's copy differs from the witness after an import, the API
 
 CANON writes a payment down in its own database first, and then at the witness, before anyone is shown it. If it stops between the two, the witness does not know the payment. It normally expires unused. But whoever holds it can still submit it, and then CANON was paid for a call that nobody may decide about.
 
-CANON looks for such payments on every retry, and in the background. **It registers one late only if two RPC providers agree** that a finalized block has exactly this payment: the same payer, recipient, token, amount and authorization, in the same transaction and block. Then the payment is on `witness held` as `unregistered`, with its transaction, log index, block and block hash.
+CANON looks for such payments on every retry, and in the background. **The [payment checker](#the-payment-checker) registers one late only if its two RPC providers agree** that a finalized block has exactly this payment: the same payer, recipient, token, amount and authorization, in the same transaction and block. Then the payment is on `witness held` as `unregistered`, with its transaction, log index, block and block hash.
 
-`RPC_URL_SECOND` is the second provider. Use another company, on other infrastructure. In production CANON refuses two addresses under one domain, but it **cannot check that two providers are independent**: two companies can resell the same nodes. Without the setting nothing is registered late, and such payments are only reported.
+The API can only ask for this, and has no function for it at the witness. Nobody **can check that two providers are independent**: two companies can resell the same nodes. While the checker is gone nothing is registered late, and such payments are only reported.
 
 Late registration decides nothing. A late payment stays held, whatever `confirm` says and however often anything restarts, until two operators release it:
 
@@ -216,7 +242,7 @@ Then the payer gets the response by sending the same request again. If nobody co
 | The log says | What to do |
 | --- | --- |
 | `a payment was taken that the witness did not know` | Follow the steps above |
-| `a payment is not registered, and cannot be now: …` | Nothing was recorded. The providers contradict each other, one did not answer, or `RPC_URL_SECOND` is not set. CANON tries again by itself. If it goes on, find out which provider is wrong |
+| `a payment is not registered, and cannot be now: …` | Nothing was recorded. The providers contradict each other, one did not answer, or the checker is gone. CANON tries again by itself. If it goes on, find out which provider is wrong |
 | `contradicts its record at the witness` | Nothing was changed. Find out why before you release or close anything |
 
 A payment that CANON's own database does not have is never registered. `refunds reconcile` lists transfers that no payment on record explains.
@@ -233,6 +259,7 @@ The witness has a version, and an API works only with the version that it was ma
 | 4 | `witness/upgrades/0004_freeze.sql` | [`freeze`, `import` and `resume`](#stopping-payments-and-putting-records-back) in place of `quarantine`. Giving up a response takes two operators. The API can call no held payment void, and decides no refund before the witness's own clock has counted 30 days |
 | 5 | `witness/upgrades/0005_operator_signatures.sql` | [Operators](#operators) sign what they approve, with keys on a list. Nothing works before the first list is in force. Once it is, there is no way back to version 4, which knows no signatures |
 | 6 | `witness/upgrades/0006_signed_history.sql` | [The API's signatures](#the-signed-history). The API waits until operators approve its key in a new list. Once it has started, there is no way back to version 5 |
+| 7 | `witness/upgrades/0007_checker.sql` | [The payment checker](#the-payment-checker). The API only proposes. It waits until operators approve the checker's key as `terms.checker` in a list, and until the checker runs. Once either of them recorded anything, there is no way back to version 6, in which the API decides alone |
 
 **Never reinstall a witness to upgrade it.** That loses every decision, and its identity.
 
@@ -245,8 +272,8 @@ The witness has a version, and an API works only with the version that it was ma
 3. **Rehearse on the copies.** Run `witness digest`. It checks every record against the history, and prints the `digest` of all of them. Then run `witness upgrade --rehearsal --digest <digest>`, and `witness downgrade --rehearsal`. `witness digest --until <seq>`, with the `seq` that the first digest showed, gives the same digest again. `--rehearsal` works without a standby, and is refused on the server that operators confirmed last.
 4. **On the real one, run `witness upgrade --check`.** It does everything and undoes it.
 5. **Run `witness upgrade --digest <digest>`**, with the digest from step 3. It is refused if the records are not exactly the ones that you rehearsed with.
-6. **Confirm.** If the witness had no list of operators, put the [first one](#operators) in force. If the list has no `terms.historyKey`, approve one that does. Then one operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
-7. **Start the new API.** What is undecided is held, as after every restart, and needs a second `confirm`.
+6. **Confirm.** If the witness had no list of operators, put the [first one](#operators) in force. If the list has no `terms.historyKey` or no `terms.checker`, approve one that has both. Then one operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
+7. **Start the payment checker, and then the new API.** What is undecided is held, as after every restart, and needs a second `confirm`.
 
 The upgrade is one transaction, with all tables locked. It checks the whole history and every record before and after, and undoes itself unless each earlier value is still the same. If the connection is lost, look at `version` in `witness status`: it is either the old version or the new one, never something between. Then run it again.
 
@@ -327,11 +354,11 @@ pnpm --filter @canon/core build && pnpm --filter @canon/web build && pnpm --filt
 
 Until then a refund that is due stays due. The software keeps the evidence, and never sends money.
 
-**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. That time stands still while operators have to look at the payment. Two operators can end it earlier: one runs `refunds close <id>`, and another `witness approve <number>`. Then the API decides within two minutes. No refund is due for a response that was signed but not collected in time.
+**When one is due.** Only if a call was paid for, no response was ever delivered, and the witness has decided on a refund. After that decision no response can be delivered. Retries can collect the response for 30 days, as soon as the fault is fixed, and then the API decides. That time stands still while operators have to look at the payment. Two operators can end it earlier: one runs `refunds close <id>`, and another `witness approve <number>`. Then the payment checker decides as soon as a finalized block shows that it was paid, whether or not the API runs. No refund is due for a response that was signed but not collected in time.
 
 **Who owes it.** The operator of the API that took the payment, from the refund wallet. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it anywhere else, whoever asks: the payer's address is the only proven identity.
 
-**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of CANON, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. They refuse if the vault or the token is not on the list of [operators](#operators), if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
+**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of CANON, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. The amount is the one that came in, whatever was registered. They refuse if the vault or the token is not on the list of [operators](#operators), if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
 
 **What counts as paid.** Only a finalized block that holds exactly this transfer, made with exactly this refund's authorization. A transaction's success proves nothing, because USDG also reports success when it does nothing. Neither does an operator's word.
 
@@ -344,11 +371,11 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 | `refunded` | A finalized block shows it | Done |
 | `investigate` | The authorization was used up, without that transfer | Find out who made the multisig sign something else. Nothing further happens by itself |
 
-- **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send CANON another amount than was agreed. Money came in, so CANON never says that nothing was charged. It delivers nothing, decides nothing, and has no command to pay it back. Look into it by hand.
+- **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send CANON another amount than was agreed. Money came in, so CANON never says that nothing was charged. It delivers nothing. Two operators can end it with `refunds close`, and then what came in is due for a refund.
 - `refunds check` compares every open refund with the chain. A refund that was only marked as `refunded` is reported and put back, and a real one is still possible. An authorization that expired unused, in a finalized block, can be prepared and signed again.
 - Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. So the wallet is part of the list of operators. A list with another one is refused while anything that the old one signed can still be paid. After the change, no refund is prepared for a day, and none that an old wallet has paid.
 - **Each owner of the multisig checks what they are to sign**, on a machine of their own: `operator check-refund <typed data file> <payment key> <transaction hash of the payment> <list file>`. It needs only the list, `OPERATOR_LIST` and an `RPC_URL`, and nothing from CANON's servers. It shows that this returns one finalized payment, whole, to whoever made it. It cannot show whether a response was delivered for it.
-- If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `apps/api/src/refunds.ts`.
+- If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `packages/core/src/chain/evidence.ts`. The payment checker then confirms nothing either.
 - `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to CANON that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
 - All commands are run as `pnpm --filter @canon/api refunds <command>`. None holds a key or sends a transaction.
 
@@ -381,6 +408,8 @@ The migrations `0009_witness_identity` and `0010_held_since` each add one column
 ## Upgrading to phase 2.3
 
 The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 6, and the API a [service that signs its history](#the-signed-history): follow [Upgrading the witness](#upgrading-the-witness). Operators need [keys and a list](#operators), and `OPERATOR_LIST` takes the place of `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS`. Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
+
+The payment checker came after that: the witness needs version 7, and the API needs a running [checker](#the-payment-checker), `CHECKER_URL`, `CHECKER_TOKEN` and a `FREE_SIGNER_PRIVATE_KEY`. The API no longer uses `RPC_URL_SECOND`. Free responses now have another signer than paid ones: `/v1/oracle/info` shows both.
 
 ## Moving from SQLite to Postgres
 

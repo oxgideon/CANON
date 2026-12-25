@@ -211,7 +211,7 @@ describe("api behaviour", () => {
   });
   it("serves info, health, docs and errors", async () => {
     const { body: info } = await get("/v1/oracle/info");
-    expect(info.signer).toEqual({ address: accounts.oracle.address, authorizedOnchain: null });
+    expect(info.signer).toEqual({ address: accounts.oracle.address, free: accounts.oracle.address, authorizedOnchain: null });
     expect((await get("/health")).body).toMatchObject({ status: "ok", payments: "disabled" });
     const spec = (await get("/openapi.json")).body;
     for (const path of ["/v1/normalize", "/v1/quote", "/v1/dex/liquidity", "/v1/wallet/state", "/v1/tx/decode", "/v1/oracle/info", "/v1/stats", "/v1/receipts", "/v1/verify", "/health"]) expect(spec.paths).toHaveProperty([path]);

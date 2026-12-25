@@ -10,6 +10,7 @@ import { Witness, localSigner } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { startProxy } from "./proxy.js";
+import { standIn, standInClient } from "./stand-in.js";
 import { putBack } from "./world.js";
 import { agree, approve as signed, historyKey, newest, pinOf, start } from "./operators.js";
 import { type Sql, confirm as confirmOld, everything, installV1, populate, rawApi, request, sqlOn } from "./v1.js";
@@ -40,7 +41,7 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     v1 = await as("v1", fingerprint);
   }, 60_000);
   afterEach(async () => void (await Promise.all(open.splice(0).map((o) => o.close()))));
-  afterAll(() => server?.destroy());
+  afterAll(() => server?.destroy(), 60_000);
 
   /** The same records in a database of their own. */
   const copy = async () => {
@@ -77,7 +78,7 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
   const witness = async (name: string, store?: Store) => {
     const own = store ?? (await openStore(":memory:"));
     const list = await newest(sqlOn(server, name)).catch(() => null);
-    const client = new Witness(server.url("api", server.port, name), own, log, false, { pin: list ? pinOf(list) : { version: 1, hash: `0x${"0".repeat(64)}` }, problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey) });
+    const client = new Witness(server.url("api", server.port, name), own, log, false, { pin: list ? pinOf(list) : { version: 1, hash: `0x${"0".repeat(64)}` }, problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey), checker: standInClient(sqlOn(server, name) as never) });
     open.push(client);
     client.start();
     return client;
@@ -347,6 +348,9 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     open.push(store);
     const first = await witness(name, store);
     await until(() => first.status === "active");
+    // Without anything that the checker signed, a copy could not show that nobody decided alone. So it signs when it begins.
+    await standIn(sql as never).adopt();
+    for (let kinds: string[] = []; !kinds.includes("check"); kinds = (await store.witnessEntries(0, 5_000)).map(({ kind }) => kind)) await first.ready().catch(() => {});
     await first.close();
     const primary = { DATABASE_URL: file };
     // A new one, although this database was used with another.

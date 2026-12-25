@@ -22,12 +22,14 @@
  *   witness compare <file>         what an export has that the witness has not, and the other way round
  *   witness resume                 ask to end a stop, once nothing is missing
  *   witness disprove <key>         state that a payment which was called void was made, so that it can be refunded
+ *   witness void <key>             state that a payment can never be made any more, as two providers of your own show
+ *                                  (RPC_URL and RPC_URL_SECOND). It is void once the payment checker finds the same
  *   witness approve <number>       approve what another person asked for. All of the above but freeze need this
  *     --list <version>:<hash>      for a list of operators: the one that you were given, by its hash
  *     --from <file>                for an import: your own copy, if it is not the one in DATABASE_URL
  *
  * With OPERATOR_LIST only, and no database:
- *   witness verify <file>          check an export: every approval, and every signature of the API
+ *   witness verify <file>          check an export: every approval, and every signature of the API and the payment checker
  *
  * With OPERATOR_COPY, the path of your own newest export, nothing but an import can be approved while the witness has less.
  * An API's signature shows that it proposed an entry. It is no proof that anyone paid.
@@ -137,11 +139,11 @@ async function run(): Promise<void> {
       const done = await signOrSave(session, { step: "request", message: session.message("import", digest, `0x${digest}`), payload: text }, account);
       return console.log(`${count} records, digest ${digest}. The other person needs a copy of their own. ${done}`);
     }
-    if (command === "disprove") {
+    if (command === "disprove" || command === "void") {
       const session = await opened(client);
       const target = args[0] ?? "";
-      const content = await evidence(client, session, target);
-      return console.log(await signOrSave(session, { step: "request", message: session.message("disprove", target, content), payload: null }, account));
+      const content = await (command === "void" ? neverMade : evidence)(client, session, target);
+      return console.log(await signOrSave(session, { step: "request", message: session.message(command, target, content), payload: null }, account));
     }
 
     const store = await primary();
@@ -159,7 +161,7 @@ async function run(): Promise<void> {
         if (!restored && (session.at.seq !== at.seq || session.at.head !== at.head)) throw new Error("Refused: the history changed meanwhile. Run this again");
         return console.log(await signOrSave(session, { step: "request", message: session.message(command, args[0] ?? ""), payload: null }, account));
       }
-      throw new Error("Usage: witness [install | digest | upgrade | downgrade | status | held | freeze | confirm | release <key> | records | import | export <file> | verify <file> | compare <file> | resume | disprove <key> | approve <number>]");
+      throw new Error("Usage: witness [install | digest | upgrade | downgrade | status | held | freeze | confirm | release <key> | records | import | export <file> | verify <file> | compare <file> | resume | disprove <key> | void <key> | approve <number>]");
     } finally {
       await store.close();
     }
@@ -196,11 +198,29 @@ async function evidence(client: pg.Client, session: OperatorSession, target: str
     await store.close();
   }
 }
+/** The same for a payment that can never be made any more. That takes two providers, because the chain has to be silent about it. */
+async function neverMade(client: pg.Client, session: OperatorSession, target: string): Promise<Hex> {
+  const config = settings();
+  if (!config.env.RPC_URL_SECOND) throw new Error("Refused: set RPC_URL and RPC_URL_SECOND to two providers of your own");
+  if (config.env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
+  const store = await primary();
+  try {
+    const chain = createChain(config.chain);
+    const code = config.env.NODE_ENV === "test" ? (process.env.TEST_USDG_CODE as Hex | undefined) : undefined;
+    const refunds = new Refunds(config, chain, store, async (text, values) => (await client.query(text, values)).rows as never, session.operators, code);
+    const { content, reason } = await refunds.neverMade([chain, createChain({ ...config.chain, rpcUrl: config.env.RPC_URL_SECOND })], target);
+    console.log(`Two providers show that this payment can never be made any more: ${reason}`);
+    return content;
+  } finally {
+    await store.close();
+  }
+}
 /** What the second person has to see for themselves before they approve. Returns the hash of what they arrived at. */
 async function examined(client: pg.Client, session: OperatorSession, { action, target, payload, message }: Pending): Promise<Hex> {
   if (action === "import") return `0x${(await signedRecords(session)).digest}`;
   if (action === "refund") return evidence(client, session, target, true);
   if (action === "close" || action === "disprove") return evidence(client, session, target);
+  if (action === "void") return neverMade(client, session, target);
   if (action !== "list") return ZERO_HASH;
   const next = parseList(payload as string);
   const config = settings();
@@ -239,7 +259,7 @@ async function administer(client: pg.Client): Promise<void> {
       if (lost && !replaces) throw new Error("Refused: this database does not know the identity of the lost witness. Add it after --replace-lost: `witness status` showed it as `deployment`");
       await install(client, { requireStandby: !flag("without-standby"), replaces });
       if (replaces) await store.witnessDeployment(replaces);
-      console.log("Installed. Now create one login for the API in canon_witness_api, and one for each operator in canon_witness_operator.");
+      console.log("Installed. Now create one login for the API in canon_witness_api, one for the payment checker in canon_witness_checker, and one for each operator in canon_witness_operator.");
       if (replaces) console.log("It is stopped, and takes no payment before operators have run: witness import, and then witness resume");
       return;
     }

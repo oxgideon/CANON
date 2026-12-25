@@ -50,7 +50,7 @@ const heldFor = async (key: string): Promise<string | null> => {
   }
 };
 // The stand-in for USDG on a local test chain has other code. Outside one, refunds are refused before this is looked at.
-const make = (session: OperatorSession | null) => new Refunds(config, createChain(config.chain), store, query, session?.operators ?? { current: null, refund: () => null, refunds: [], wallets: [] }, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
+const make = (session: OperatorSession | null) => new Refunds(config, createChain(config.chain), store, query, session?.operators ?? { current: null, refund: () => null, refunds: [], vaults: [], wallets: [] }, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
 /** Checks who the operators are, and all that they approved. */
 const opened = async () => {
   const pin = parsePin(env.OPERATOR_LIST ?? "");

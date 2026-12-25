@@ -1,9 +1,8 @@
 // M-2b: a payment that was taken, although CANON stopped before the witness knew of it. Real API, chain and Postgres.
-import { createChain } from "@canon/core";
+import { type Verdict, claimOf, createChain, judge } from "@canon/core";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import type { PaymentRow } from "../../src/db/store.js";
-import { type Evidence, proveTaken } from "../../src/late.js";
 import { type Api, USDG, accounts, key } from "../harness.js";
 import { lies } from "../attacks/claims.js";
 import { type Payment, submitDirectly } from "../attacks/client.js";
@@ -14,6 +13,7 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { WITNESS_VERSION, examine, migrate } from "../../src/witness-schema.js";
 import { agree, start } from "./operators.js";
+import { PARTIES, standIn } from "./stand-in.js";
 import { approve, confirm, everything, installV1, now, populate, rawApi, request, sqlOn } from "./v1.js";
 import { type World, createWorld, sleep, stopBeforeRegistering, until } from "./world.js";
 
@@ -27,11 +27,14 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
   beforeAll(async () => {
     world = await createWorld();
     [first, second] = [await rpcProxy(world.chain.rpcUrl), await rpcProxy(world.chain.rpcUrl)];
-    Object.assign(world.env, { RPC_URL: first.url, RPC_URL_SECOND: second.url });
+    Object.assign(world.env, { RPC_URL: first.url });
+    await world.restartChecker({ chains: chains() });
   }, 90_000);
+  /** Those of the checker. The API uses the first one as well. */
+  const chains = () => [first, second].map(({ url }) => createChain({ ...loadConfig({}).chain, rpcUrl: url }));
   const honest = () => {
     for (const rpc of [first, second]) Object.assign(rpc, { judge: () => "pass", alter: null });
-    world.proxy.fault = () => "pass";
+    world.proxy.fault = world.checkerProxy.fault = () => "pass";
   };
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -43,7 +46,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     await world?.close();
     first?.close();
     second?.close();
-  });
+  }, 60_000);
 
   const row = async (api: Api, p: Payment) => (await api.store.findPayment({ authorizationKey: p.key }))!;
   const record = async (p: Payment) => (await world.sql<Record<string, any>>("SELECT * FROM canon_witness.payments WHERE key = $1", [p.key]))[0];
@@ -128,8 +131,9 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     for (let i = 0; i < 2; i++) await api.service.maintain();
     expect([(await row(api, p)).status, (await record(p))!.decision]).toEqual(["settled", null]);
     await world.confirm("close", p.key);
-    for (let i = 0; i < 2; i++) await api.service.maintain();
-    expect([(await row(api, p)).status, (await record(p))!.decision]).toEqual(["refund_due", "refund"]);
+    // The checker looks in its own time.
+    await until(async () => (await api.service.maintain(), (await row(api, p)).status), (status) => status === "refund_due");
+    expect((await record(p))!.decision).toBe("refund");
     expect((await world.ask(api, p)).body.error.code).toBe("REFUND_DUE");
     });
   }, 60_000);
@@ -189,15 +193,17 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
         const { p, api } = await taken();
         await final();
         let seen = 0;
-        world.proxy.fault = (from, data) => {
-          if (from === "client" && data.includes("register_late(")) seen ||= 1;
+        // Between the checker and the witness: only the checker can record a late payment.
+        world.checkerProxy.fault = (from, data) => {
+          if (from === "client" && data.includes("record_late(")) seen ||= 1;
           return seen && from === side && seen++ <= width ? "cut" : "pass";
         };
         await world.ask(api, p);
         expect(seen).toBeGreaterThan(0);
-        world.proxy.fault = () => "pass";
-        // Another process, that knows only what was saved.
+        world.checkerProxy.fault = () => "pass";
+        // Other processes, that know only what was saved.
         await world.stop(api);
+        await world.restartChecker({ chains: chains() });
         const next = await world.start();
         await until(() => world.ask(next, p), (a) => a.body.error?.code === "PAYMENT_HELD");
         expect(await lateEntries(p), `${side} ${width}`).toHaveLength(1);
@@ -223,8 +229,15 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     let p: Payment;
     let good: PaymentRow;
     let api: Api;
-    const chains = () => [first, second].map(({ url }) => createChain({ ...loadConfig({}).chain, rpcUrl: url }));
-    const prove = (change: Partial<PaymentRow> = {}) => proveTaken(chains(), { ...good, ...change });
+    /** `key`: what the payment's key would be with the changed terms, unless it says otherwise. */
+    const prove = async (change: Partial<PaymentRow> = {}, all = chains()): Promise<Verdict> => {
+      const t = { ...good, ...change };
+      const claim = claimOf(change.authorizationKey ?? `${t.network}:${t.asset}:${t.payer}:${t.authorizationNonce}`.toLowerCase(), [t.payer, t.asset, t.payTo, t.amountUnits].join().toLowerCase(), t.validBefore);
+      if (!claim) return { is: "unclear", why: "the key does not fit the terms" };
+      // Asking for another chain than the providers serve is the caller's to refuse, as the checker does.
+      if (claim.chainId !== 4663) return { is: "unclear", why: "another chain" };
+      return judge(all, claim, { confirmations: 1, code: world.code, vaults: [world.chain.vault] });
+    };
     beforeAll(async () => {
       honest();
       const made = await taken();
@@ -238,9 +251,9 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
       const { authorization } = p.payload.payload;
       const [used] = await world.chain.test.getContractEvents({ address: USDG, abi: [{ type: "event", name: "AuthorizationUsed", inputs: [{ name: "authorizer", type: "address", indexed: true }, { name: "nonce", type: "bytes32", indexed: true }] }], args: { nonce: authorization.nonce }, fromBlock: 0n } as never);
       const seen = await prove();
-      expect(seen).toMatchObject({ status: "proven", evidence: { transactionHash: used!.transactionHash, blockNumber: used!.blockNumber!.toString(), blockHash: used!.blockHash } });
+      expect(seen).toMatchObject({ is: "paid", final: true, late: false, place: { transactionHash: used!.transactionHash, blockNumber: used!.blockNumber!.toString(), blockHash: used!.blockHash } });
       const receipt = await world.chain.test.getTransactionReceipt({ hash: used!.transactionHash! });
-      const log = receipt.logs.find((l) => l.logIndex === (seen as { evidence: Evidence }).evidence.logIndex)!;
+      const log = receipt.logs.find((l) => l.logIndex === (seen as Extract<Verdict, { is: "paid" }>).place.logIndex)!;
       expect([log.address.toLowerCase(), BigInt(log.data)]).toEqual([USDG.toLowerCase(), 2000n]);
     });
 
@@ -254,9 +267,11 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
       ["another nonce", () => ({ authorizationNonce: `0x${"9".repeat(64)}` })],
       ["another nonce, and the key that goes with it", () => ({ authorizationNonce: `0x${"9".repeat(64)}`, authorizationKey: good.authorizationKey.replace(/0x[0-9a-f]{64}$/, `0x${"9".repeat(64)}`) })],
       ["another network", () => ({ network: "eip155:1" })],
-      ["an earlier expiry than the block that took it", () => ({ validBefore: good.validBefore - 5_000 })],
     ])("does not hold for %s", async (_, change) => {
-      expect((await prove(change())).status).not.toBe("proven");
+      expect((await prove(change())).is).not.toBe("paid");
+    });
+    it("a false expiry changes nothing about what was paid, and is noticed", async () => {
+      expect(await prove({ validBefore: good.validBefore - 5_000 })).toMatchObject({ is: "paid", late: true });
     });
 
     type Lie = (call: RpcCall, result: any) => unknown;
@@ -284,11 +299,11 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
         honest();
         liar.alter = lie;
         const result = await prove();
-        expect(result.status, JSON.stringify(result)).toBe("unclear");
+        expect(result.is, JSON.stringify(result)).toBe("unclear");
       }
       // If both say so, that is no evidence either.
       first.alter = second.alter = lie;
-      expect((await prove()).status).not.toBe("proven");
+      expect((await prove()).is).not.toBe("paid");
     });
 
     it("waits while either provider has not finalized the block", async () => {
@@ -296,19 +311,19 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
         honest();
         const old = await world.chain.test.getBlock({ blockNumber: BigInt(good.claimedAtBlock) });
         slow.alter = (call, result) => (call.method === "eth_getBlockByNumber" && call.params[0] === "finalized" ? { ...(result as object), number: `0x${old.number.toString(16)}`, hash: old.hash, timestamp: `0x${old.timestamp.toString(16)}` } : result);
-        expect((await prove()).status).toBe("waiting");
+        expect(await prove()).toMatchObject({ is: "paid", final: false });
       }
     });
 
     it("takes two providers", async () => {
-      await expect(proveTaken(chains().slice(0, 1), good)).rejects.toThrow(/two/);
+      await expect(prove({}, chains().slice(0, 1))).rejects.toThrow(/two/);
     });
 
     it("without it the running API records nothing, says nothing wrong, and tells the operator", async () => {
       for (const [who, alter] of [[second, liesOf[1]![1]], [second, liesOf.find(([n]) => n === "no answer")![1]], [first, liesOf.find(([n]) => n === "another place in the block")![1]]] as const) {
         const lines: string[] = [];
         api = await world.start();
-        vi.spyOn(api.service.payments.log, "error").mockImplementation((...args: any[]) => void lines.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")));
+        for (const level of ["warn", "error"] as const) vi.spyOn(api.service.payments.log, level).mockImplementation((...args: any[]) => void lines.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" ")));
         who.alter = alter;
         const answer = await world.ask(api, p);
         expect([answer.status, answer.body.error.code]).toEqual([409, "PAYMENT_HELD"]);
@@ -321,14 +336,14 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
       }
     }, 60_000);
 
-    it("without a second provider there is none, and the operator is told", async () => {
-      const lines: string[] = [];
-      api = await world.start(/^active$/, { RPC_URL_SECOND: "" });
-      vi.spyOn(api.service.payments.log, "error").mockImplementation((...args: any[]) => void lines.push(args.map(String).join(" ")));
+    it("without a checker there is none, and it is found once there is one again", async () => {
+      api = await world.start();
+      await world.stopChecker();
       expect((await ask(api, p)).body.error.code).toBe("PAYMENT_HELD");
-      expect(lines.join("\n")).toMatch(/RPC_URL_SECOND/);
       expect(await lateEntries(p)).toEqual([]);
-    }, 30_000);
+      await world.restartChecker({ chains: chains() });
+      await until(async () => (await ask(api, p), await lateEntries(p)).length, (n) => n === 1);
+    }, 60_000);
   });
 
   it("the witness itself refuses conflicts, whatever the API asks", async () => {
@@ -339,23 +354,31 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
       const { from, to, value, validBefore } = payment.payload.payload.authorization;
       return { key: payment.key, validBefore: Number(validBefore), payer: from, asset: USDG, payTo: to, amountUnits: String(value), ...change };
     };
-    const evidence: Evidence = { transactionHash, logIndex: 1, blockNumber: "7", blockHash: `0x${"a".repeat(64)}` };
+    const block = `0x${"a".repeat(64)}`;
+    // As if the checker were taken over too: its login and its key, and the functions that it may call.
+    await world.stopChecker();
+    const checker = standIn((text, values, login) => world.witness.sql(text, values, login));
+    type Late = [string, number, number, string];
+    const evidence: Late = [transactionHash, 1, 7, block];
+    const late = ({ key: k, validBefore, payer, asset, payTo, amountUnits }: Awaited<ReturnType<typeof registration>>, proof: Late) => checker.late(k, validBefore, [payer, asset, payTo, amountUnits].join().toLowerCase(), proof);
     const known = await registration(p);
     const before = await world.sql("SELECT seq FROM canon_witness.state");
-    for (const bad of [{ transactionHash: "0x1" }, { blockHash: "" }, { logIndex: -1 }, { blockNumber: "-4" }]) await expect(decider.registerLate(known, { ...evidence, ...bad } as Evidence)).rejects.toThrow();
+    for (const bad of [["0x1", 1, 7, block], [transactionHash, 1, 7, ""], [transactionHash, -1, 7, block], [transactionHash, 1, -4, block]] as Late[]) await expect(late(known, bad)).rejects.toThrow();
     expect(await world.sql("SELECT seq FROM canon_witness.state")).toEqual(before);
-    expect(await decider.registerLate(known, evidence)).toMatchObject({ held: "unregistered", decision: null });
+    await late(known, evidence);
+    expect(await record(p)).toMatchObject({ held: "unregistered", decision: null });
     const after = await world.sql("SELECT * FROM canon_witness.history ORDER BY seq");
     // The same again is the same record.
-    expect(await decider.registerLate(known, evidence)).toMatchObject({ held: "unregistered", decision: null });
+    await late(known, evidence);
+    expect(await record(p)).toMatchObject({ held: "unregistered", decision: null });
     for (const [reg, proof] of [
-      [known, { ...evidence, logIndex: 2 }], [known, { ...evidence, transactionHash: `0x${"b".repeat(64)}` }], [known, { ...evidence, blockHash: `0x${"b".repeat(64)}` }], [known, { ...evidence, blockNumber: "8" }],
+      [known, [transactionHash, 2, 7, block]], [known, [`0x${"b".repeat(64)}`, 1, 7, block]], [known, [transactionHash, 1, 7, `0x${"b".repeat(64)}`]], [known, [transactionHash, 1, 8, block]],
       [{ ...known, amountUnits: "1" }, evidence], [{ ...known, payTo: accounts.stranger.address }, evidence], [{ ...known, validBefore: known.validBefore + 1 }, evidence],
       // One transfer cannot pay for two.
       [await registration(q), evidence],
-    ] as const) await expect(decider.registerLate(reg, proof as Evidence)).rejects.toMatchObject({ code: "PAYMENT_HELD", message: expect.stringMatching(/contradict/) });
+    ] as [typeof known, Late][]) await expect(late(reg, proof), JSON.stringify([reg, proof])).rejects.toMatchObject({ code: expect.stringMatching(/^(CW012|23505)$/) });
     // Held means held: not even void, because this one was paid.
-    for (const decision of ["response", "refund", "void"] as const) expect(await decider.decide(known, decision, decision === "response" ? "h" : null)).toMatchObject({ decision: null, held: "unregistered" });
+    for (const decision of ["response", "refund", "void"] as const) expect(await decider.decide(known, decision, decision === "response" ? "c".repeat(64) : null)).toMatchObject({ decision: null, held: "unregistered" });
     expect(await world.sql("SELECT * FROM canon_witness.history ORDER BY seq")).toEqual(after);
     // An ordinary registration has to agree with the record too.
     const plain = await registration(unpaid);
@@ -363,10 +386,12 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     for (const change of [{ amountUnits: "1" }, { payTo: accounts.stranger.address }, { validBefore: plain.validBefore - 1 }]) await expect(decider.register({ ...plain, ...change }, true)).rejects.toMatchObject({ code: "PAYMENT_HELD" });
     expect(await decider.register(plain, false)).toMatchObject({ held: null });
     // One that is registered already needs no evidence, and is not held for it.
-    expect(await decider.registerLate(plain, { ...evidence, transactionHash: `0x${"c".repeat(64)}` })).toMatchObject({ held: null, decision: null });
+    await late(plain, [`0x${"c".repeat(64)}`, 1, 7, block]).catch((error) => expect(error).toMatchObject({ code: "CW012" }));
     expect(await record(unpaid)).toMatchObject({ late_transaction: null });
-    for (const login of ["alice", "bob"]) await expect(world.sql("SELECT * FROM canon_witness.register_late('a','b',1,'c',now(),'k',1,'t','0x','1','1','0x')", [], login)).rejects.toThrow(/permission denied|does not exist/);
+    for (const login of ["alice", "bob", "api"]) await expect(world.sql("SELECT * FROM canon_witness.record_late(7,1,'c','k',1,'t','0x',1,1,'0x',1,'0x')", [], login), login).rejects.toThrow(/permission denied/);
+    await expect(world.sql("SELECT * FROM canon_witness.register_late('a','b',1,'c',now(),'k',1,'t','0x','1','1','0x')", [], "api")).rejects.toThrow(/does not exist/);
     await expect(world.sql("UPDATE canon_witness.payments SET held = NULL", [], "api")).rejects.toThrow(/permission denied/);
+    await world.restartChecker({ chains: chains() });
     expect(world.status(api)).toBe("active");
   }, 60_000);
 
@@ -393,7 +418,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     expect([(await row(api, kept)).status, (await row(api, closed)).status]).toEqual(["settled", "settled"]);
     await world.confirm();
     await world.confirm("close", closed.key);
-    for (let i = 0; i < 2; i++) await api.service.maintain();
+    await until(async () => (await api.service.maintain(), (await row(api, closed)).status), (status) => status === "refund_due");
     const after = await row(api, kept);
     expect([after.status, after.heldSince, (await row(api, closed)).status]).toEqual(["settled", null, "refund_due"]);
     expect(after.retainUntil! - Date.now()).toBeGreaterThan(2.99 * DAY);
@@ -406,9 +431,9 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     await final();
     // An earlier release settled it, and could then only leave it there.
     const [used] = [await row(api, p)];
-    const found = await proveTaken([first, second].map(({ url }) => createChain({ ...loadConfig({}).chain, rpcUrl: url })), used);
-    if (found.status !== "proven") throw new Error(JSON.stringify(found));
-    await api.store.markSettled(used.id, { transactionHash: found.evidence.transactionHash, transferLogIndex: found.evidence.logIndex, blockNumber: found.evidence.blockNumber });
+    const found = await judge(chains(), claimOf(used.authorizationKey, [used.payer, used.asset, used.payTo, used.amountUnits].join().toLowerCase(), used.validBefore)!, { code: world.code });
+    if (found.is !== "paid") throw new Error(JSON.stringify(found));
+    await api.store.markSettled(used.id, { transactionHash: found.place.transactionHash, transferLogIndex: found.place.logIndex, blockNumber: found.place.blockNumber });
     await world.primary.sql("UPDATE payments SET retain_until = $1, finalized_at = $1 WHERE id = $2", [Date.now() - 60 * DAY, used.id]);
     await api.service.maintain();
     expect(await record(p)).toMatchObject({ held: "unregistered" });
@@ -566,7 +591,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late records in the witness", () => {
     await expect(rawApi(sql as never).open(2)).rejects.toMatchObject({ code: "CW011" });
     const api = rawApi(sql as never);
     await api.open(WITNESS_VERSION);
-    await late(api, "late");
+    await api.checker.late("late", now() - 5000, [PARTIES.payer, PARTIES.asset, PARTIES.payTo, "5"].join(), [tx, 1, 77, block]);
     await api.leave();
     await expect(as((client) => migrate(client, "downgrade", {}))).rejects.toThrow(/only go forward/);
     // Not even by hand.

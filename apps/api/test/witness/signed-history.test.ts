@@ -13,6 +13,7 @@ import { type CopyFile, GENESIS, Proofs, Witness, compareCopy, entryTypedData, l
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { HISTORY_KEY, agree, change, establish, firstList, history, historyKey, keys, message, operatorEnv, pinOf, pinText, request, approve, sign, start } from "./operators.js";
+import { PARTIES, h, standInClient } from "./stand-in.js";
 import { installV1, now, rawApi, sqlOn } from "./v1.js";
 import { until } from "./world.js";
 
@@ -20,7 +21,7 @@ const lines: string[] = [];
 const say = (...args: unknown[]) => void lines.push(JSON.stringify(args, (_, value) => (value instanceof Error ? `${value.message} ${value.stack}` : typeof value === "bigint" ? String(value) : value)));
 const log = { info: say, warn: say, error: say, fatal: say } as never;
 const small = (name: string) => keys[name]!.address.toLowerCase() as `0x${string}`;
-const payment = (key: string = randomUUID()) => ({ key, validBefore: now() + 600, payer: "0xpayer", asset: "0xusdg", payTo: "0xvault", amountUnits: "5" });
+const payment = (key: string = randomUUID()) => ({ key, validBefore: now() + 600, ...PARTIES, amountUnits: "5" });
 
 describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
   let server: Server;
@@ -41,7 +42,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
   const blank = async () => {
     name = `t${++n}`;
     await server.sql(`CREATE DATABASE ${name} TEMPLATE v6`);
-    await sql("UPDATE canon_witness.state SET server = canon_witness._server()");
+    await sql("UPDATE canon_witness.state SET server = canon_witness._server(), checker_seen = now() + interval '1 day'");
   };
   beforeAll(async () => {
     server = await Server.create();
@@ -62,12 +63,12 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     await Promise.all(open.splice(0).map((o) => o.close()));
     delete process.env.OPERATOR_COPY;
   });
-  afterAll(() => server?.destroy());
+  afterAll(() => server?.destroy(), 60_000);
 
   const rules = { problem: () => null, trust: () => ({ charges: true, claims: true }) };
   const api = async (store?: Store, signer = localSigner(historyKey), pin = pinOf(list)) => {
     const own = store ?? (await openStore(":memory:"));
-    const witness = new Witness(server.url("api", server.port, name), own, log, false, { ...rules, pin, signer });
+    const witness = new Witness(server.url("api", server.port, name), own, log, false, { ...rules, pin, signer, checker: standInClient(sql) });
     open.push(witness);
     witness.start();
     return { witness, store: own };
@@ -94,7 +95,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     await status(a, /^active$/);
     const all = [payment("one"), payment("two"), payment("three")] as const;
     for (const p of all) await a.witness.register(p, true);
-    await a.witness.decide(all[0], "response", "text");
+    await a.witness.decide(all[0], "response", h("text"));
     await agree(sql, "close", "two");
     await a.witness.ready();
     await until(async () => (await a.witness.decide(all[1], "refund", null))?.decision, (d) => d === "refund");
@@ -104,8 +105,9 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
   it("has a valid signature for everything that the API added, and nothing else", async () => {
     const { witness, store } = await busy();
     const made = await entries();
-    expect(made.filter(({ actor }) => actor.startsWith("api")).map(({ kind }) => kind)).toEqual(["open", "register", "register", "register", "decide", "decide"]);
-    for (const { kind, actor } of made) expect(/^api \d+ 0x[0-9a-f]{130}$/.test(actor), kind).toBe(["open", "register", "decide"].includes(kind));
+    expect(made.filter(({ actor }) => actor.startsWith("api")).map(({ kind }) => kind)).toEqual(["open", "register", "register", "register", "propose", "propose"]);
+    expect(made.filter(({ actor }) => actor.startsWith("checker")).map(({ kind }) => kind)).toEqual(["fact", "decide", "fact", "decide"]);
+    for (const { kind, actor } of made) expect(/^(api|checker) \d+ 0x[0-9a-f]{130}$/.test(actor), kind).toBe(["open", "register", "propose", "fact", "decide"].includes(kind));
     expect(await believed()).toBeNull();
     expect(await problems()).toEqual([]);
     // Our own copy has the signatures as well, so that it can prove what it says after a loss.
@@ -116,7 +118,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
   it.each<[string, () => Promise<unknown>]>([
     ["another decision", () => rewrite("UPDATE canon_witness.history SET data = 'refund ' WHERE kind = 'decide' AND key = 'one'")],
     ["another text", () => rewrite("UPDATE canon_witness.history SET data = 'response other' WHERE kind = 'decide' AND key = 'one'")],
-    ["other terms", () => rewrite("UPDATE canon_witness.history SET data = replace(data, '0xpayer', '0xthief') WHERE kind = 'register' AND key = 'three'")],
+    ["other terms", () => rewrite("UPDATE canon_witness.history SET data = replace(data, '0xa1a1', '0xd4d4') WHERE kind = 'register' AND key = 'three'")],
     ["another payment", () => rewrite("UPDATE canon_witness.history SET key = 'other' WHERE key = 'three'")],
     ["another number of held payments", () => rewrite("UPDATE canon_witness.history SET data = '7' WHERE kind = 'open'")],
     ["an entry that is gone", () => rewrite(`ALTER TABLE canon_witness.signatures DROP CONSTRAINT signatures_seq_fkey; ${["history", "signatures", "approvals"].map((t) => `${t === "approvals" ? "" : `DELETE FROM canon_witness.${t} WHERE seq = 5; `}UPDATE canon_witness.${t} SET seq = -seq WHERE seq > 5; UPDATE canon_witness.${t} SET seq = -seq - 1 WHERE seq < 0`).join("; ")}`)],
@@ -137,7 +139,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     const decided = await decisions();
     const fresh = await api(); // It has no copy of its own to compare with.
     await status(fresh, /^halted: its history (cannot be believed|does not add up)/);
-    await expect(fresh.witness.decide(payment("three"), "response", "x")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(fresh.witness.decide(payment("three"), "response", h("x"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(await decisions()).toBe(decided);
   }, 20_000);
 
@@ -148,13 +150,13 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     await witness.close();
     expect(await run("alice", ["export", file])).toMatchObject({ code: 0 });
     // The witness goes back to before the last decision. Everything that is left is genuine.
-    await sql("DELETE FROM canon_witness.signatures WHERE seq = 9; DELETE FROM canon_witness.history WHERE seq = 9; UPDATE canon_witness.payments SET decision = NULL WHERE key = 'two'");
-    await sql("UPDATE canon_witness.state SET seq = 8, head = (SELECT head FROM canon_witness.history WHERE seq = 8), lease_until = '-infinity'");
+    await sql("DELETE FROM canon_witness.signatures WHERE seq = 13; DELETE FROM canon_witness.history WHERE seq = 13; UPDATE canon_witness.payments SET decision = NULL WHERE key = 'two'; INSERT INTO canon_witness.intents SELECT 'two', CASE kind WHEN 'close' THEN 'operators' ELSE 'api' END, 'refund ', seq FROM canon_witness.history WHERE key = 'two' AND kind IN ('close', 'propose')");
+    await sql("UPDATE canon_witness.state SET seq = 12, head = (SELECT head FROM canon_witness.history WHERE seq = 12), lease_until = '-infinity'");
     expect(await believed()).toBeNull();
     expect(await problems()).toEqual([]);
     process.env.OPERATOR_COPY = file;
     const session = await openSession(query, pinOf(list));
-    expect(session.lost).toMatch(/lost or changed, from entry 9 on/);
+    expect(session.lost).toMatch(/lost or changed, from entry 13 on/);
     for (const action of ["confirm", "release", "refund", "close", "resume", "disprove", "list"]) expect(() => session.message(action, "k"), action).toThrow(/has entries that the witness has lost/);
     delete process.env.OPERATOR_COPY;
     expect(await run("alice", ["compare", file])).toMatchObject({ code: 1, output: expect.stringMatching(/"missing": \[\s*"decide two"\s*\][\s\S]*Run `witness freeze` now/) });
@@ -267,7 +269,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     expect(await run(["export", path, "--signature", await keys.bob!.signTypedData(typedData as never)])).toMatchObject({ code: 0 });
     const shown = await run(["verify", path]);
     expect(shown.code, shown.output).toBe(0);
-    expect(JSON.parse(shown.output)).toMatchObject({ person: "bob", signedByApi: 6, unsigned: "entries 1 to 2, adopted at baseline" });
+    expect(JSON.parse(shown.output)).toMatchObject({ person: "bob", signedByApi: 6, signedByChecker: 4, unsigned: "entries 1 to 2, adopted at baseline" });
     expect((await run(["export", path], login)).output).toMatch(/EEXIST/); // Never over an older copy.
 
     const good = readCopy(path);
@@ -348,11 +350,11 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     await a.witness.register(p, true);
     const before = await entries();
     for (answer of ["fail", "wrong", "after", "silent"] as const) {
-      await expect(a.witness.decide(p, "response", "x"), answer).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+      await expect(a.witness.decide(p, "response", h("x")), answer).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
       expect(await entries(), answer).toEqual(before);
     }
     answer = "sign";
-    expect(await a.witness.decide(p, "response", "x")).toMatchObject({ decision: "response" });
+    expect(await a.witness.decide(p, "response", h("x"))).toMatchObject({ decision: "response" });
     expect(await a.witness.register(q, true)).toMatchObject({ decision: null });
     expect(new Set(asked)).toEqual(new Set(["Bearer token"]));
     expect(await believed()).toBeNull();
@@ -376,7 +378,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     const { seq } = (await entries()).at(-1)!;
     list = await change(sql, () => ({ terms }));
     // The API still has the old key, and finds out by itself.
-    await expect(until(async () => (await witness.decide(all[2], "response", "x").then(() => "decided", (e) => e.code)) as string, (s) => s === "decided", 5_000)).rejects.toThrow(/waited too long/);
+    await expect(until(async () => (await witness.decide(all[2], "response", h("x")).then(() => "decided", (e) => e.code)) as string, (s) => s === "decided", 5_000)).rejects.toThrow(/waited too long/);
     expect(witness.status).toMatch(/not the one that the operators approved/);
     expect(await decisions()).toBe(2);
     await witness.close();
@@ -395,14 +397,14 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     const next = await api(store, localSigner(keys.dave!));
     await status(next, /^active$/);
     await agree(sql, "confirm");
-    await until(() => next.witness.decide(all[2], "response", "x").then((s) => s?.decision, () => null), (d) => d === "response");
+    await until(() => next.witness.decide(all[2], "response", h("x")).then((s) => s?.decision, () => null), (d) => d === "response");
     expect(await believed()).toBeNull();
     expect(await believed(pinOf(old))).toBeNull();
     // A copy that the old key signed can be put back, up to where it was replaced.
     const { also, list: current } = await openSession(query, pinOf(list));
     const before = await signedCopy(readerOf((await entries()).slice(0, seq)));
     expect(await also.importProblem(before.text, current)).toBeNull();
-    const longer = [...(await entries()).slice(0, seq).map(({ kind, key, data }) => ({ kind, key, data })), ...Array.from({ length: 9 }, (_, i) => ({ kind: "register", key: `x${i}`, data: "1 e t" }))];
+    const longer = [...(await entries()).slice(0, seq).map(({ kind, key, data, actor }) => ({ kind, key, data, actor: actor.split(" ")[0] as string })), ...Array.from({ length: 9 }, (_, i) => ({ kind: "register", key: `x${i}`, data: "1 e t" }))];
     expect(await also.importProblem((await signedCopy(readerOf(await history(list.deployment, longer)))).text, current)).toMatch(/no key that operators approved/);
     // The API cannot go back to signing nothing.
     await expect((async () => {
@@ -418,7 +420,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     await own.open(WITNESS_VERSION);
     await own.register("k");
     const [at] = await sql("SELECT seq, head, holder, epoch FROM canon_witness.state");
-    const call = (values: unknown[]) => sql(`SELECT * FROM canon_witness.decide(${[at.holder, at.epoch, at.seq, at.head, new Date(Date.now() + 9_000).toISOString(), "k", "response", "x", ...values].map((_, i) => `$${i + 1}`)})`, [at.holder, at.epoch, at.seq, at.head, new Date(Date.now() + 9_000).toISOString(), "k", "response", "x", ...values], "api");
+    const call = (values: unknown[]) => sql(`SELECT * FROM canon_witness.propose(${[at.holder, at.epoch, at.seq, at.head, new Date(Date.now() + 9_000).toISOString(), "k", `response ${h("x")}`, ...values].map((_, i) => `$${i + 1}`)})`, [at.holder, at.epoch, at.seq, at.head, new Date(Date.now() + 9_000).toISOString(), "k", `response ${h("x")}`, ...values], "api");
     for (const bad of [[null, `0x${"1".repeat(130)}`], [1, null], [1, ""], [1, "0x11"], [1, `0x${"1".repeat(130)} `]]) await expect(call(bad), String(bad)).rejects.toMatchObject({ code: "CW018" });
     await free();
     const opening = (seq: unknown, head: unknown, held: unknown) => sql("SELECT * FROM canon_witness.open('h', $1, $2, $3, $4, $5, 1, $6)", [randomUUID(), WITNESS_VERSION, seq, head, held, `0x${"1".repeat(130)}`], "api");
@@ -442,7 +444,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     const old = rawApi(sql as never);
     await old.open(5);
     for (const key of ["answered", "open"]) await old.register(key);
-    await old.decide("answered", "response", "x");
+    await old.decide("answered", "response", h("x"));
     await old.leave();
     const records = async () => JSON.stringify([await sql("SELECT seq, head, kind, key, data, actor, at FROM canon_witness.history WHERE seq <= 5 ORDER BY seq"), await sql("SELECT key, decision, content_hash, terms, epoch FROM canon_witness.payments WHERE key IN ('answered', 'open') ORDER BY key")]);
     const before = await records();
@@ -468,7 +470,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     const proofs = new Proofs(async () => null);
     const { checkOperators } = await import("../../src/authority.js");
     await checkOperators(query, readEntries(async (text, values) => ({ rows: await query(text, values) })), 5_000, GENESIS, proofs);
-    expect(proofs).toMatchObject({ baseline: Number((await sql("SELECT max(seq) AS seq FROM canon_witness.history WHERE kind = 'list'"))[0].seq), signed: 2 });
+    expect(proofs).toMatchObject({ baseline: Number((await sql("SELECT max(seq) AS seq FROM canon_witness.history WHERE kind = 'list'"))[0].seq), signed: { api: 2, checker: 0 } });
     await expect(as((client) => migrate(client, "downgrade", {}))).rejects.toThrow(/only go forward/);
     await expect(sql(readFileSync(new URL("../../witness/downgrades/0006_signed_history.sql", import.meta.url), "utf8"))).rejects.toThrow(/does not know the signatures/);
     expect(await records()).toBe(before);
@@ -478,10 +480,11 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     const signer = { ...list, terms: { ...list.terms, historyKey: small("dave") } };
     const operators = (current: OperatorList) => ({ current }) as never;
     const entry = (seq: number, kind: string, key: string, data: string, actor = "api") => ({ seq, head: String(seq).repeat(64).slice(0, 64), kind, key, data, actor });
+    const check = { kind: "check", key: "", data: "", actor: "checker" };
     const signed = `api 7 0x${"1".repeat(130)}`;
     expect(await new Proofs(async () => null).before(entry(3, "open", "e", "0", signed), GENESIS, operators(list))).toMatch(/had not approved a key/);
-    const genuine = await signedCopy(readerOf(await history(list.deployment, [{ kind: "register", key: "k", data: "1 e t" }], keys.dave!)));
-    const longer = await signedCopy(readerOf(await history(list.deployment, [{ kind: "register", key: "k", data: "1 e t" }, { kind: "register", key: "l", data: "1 e t" }], keys.dave!)));
+    const genuine = await signedCopy(readerOf(await history(list.deployment, [{ kind: "register", key: "k", data: "1 e t" }, check], keys.dave!)));
+    const longer = await signedCopy(readerOf(await history(list.deployment, [{ kind: "register", key: "k", data: "1 e t" }, { kind: "register", key: "l", data: "1 e t" }, check], keys.dave!)));
     const digest = createHash("sha256").update(genuine.text).digest("hex");
     const after = async (text: string, between: WitnessEntry[] = [], first = entry(3, "register", "k", "1 e t")) => {
       const proofs = new Proofs(async () => text);
@@ -501,6 +504,43 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
     for (const kind of ["release", "confirm", "close", "resume"]) expect(await after(genuine.text, [], entry(3, kind, "k", "")), kind).toMatch(/only operators can do that/);
   });
 
+  it("each of the two signs only what is its own to do, and the checker decides only what somebody proposed", async () => {
+    const operators = (wanted?: string) => ({ current: list, wanted: () => wanted }) as never;
+    const by = (who: string) => `${who} 7 0x${"1".repeat(130)}`;
+    const entry = (seq: number, kind: string, data: string, actor: string) => ({ seq, head: String(seq).repeat(64).slice(0, 64), kind, key: "k", data, actor });
+    const follow = async (entries: WitnessEntry[], wanted?: string) => {
+      const proofs = new Proofs(async () => null);
+      proofs.after(entry(1, "list", "", ""), operators());
+      for (const one of entries) {
+        const problem = await proofs.before(one, GENESIS, operators(wanted));
+        if (problem) return problem;
+      }
+      return null;
+    };
+    for (const kind of ["open", "fence", "register", "propose"]) expect(await follow([entry(2, kind, "", by("checker"))]), kind).toMatch(/not for the checker to do/);
+    for (const kind of ["check", "fact"]) expect(await follow([entry(2, kind, "", by("api"))]), kind).toMatch(/not for the API to do/);
+    const [proposed, decided] = [entry(2, "propose", "refund ", by("api")), (data: string, kind = "decide") => entry(3, kind, data, by("checker"))];
+    expect(await follow([proposed, decided("refund ")])).toBeNull();
+    expect(await follow([decided("refund ")], "refund ")).toBeNull();
+    for (const [entries, wanted] of [[[decided("refund ")]], [[proposed, decided("void ")]], [[proposed, decided("x y", "correct")]], [[proposed, decided("refund "), decided("refund ")]], [[decided("refund ")], "void "]] as [WitnessEntry[], string?][])
+      expect(await follow(entries, wanted), JSON.stringify(entries.map(({ data }) => data))).toMatch(/nobody had proposed it/);
+
+    // The same in a copy that is put back, after the last entry that the API signed.
+    const proofs = new Proofs(async () => null);
+    proofs.after(entry(1, "list", "", ""), operators());
+    const copy = async (...entries: { kind: string; key: string; data: string; actor?: string }[]) => proofs.importProblem((await signedCopy(readerOf(await history(list.deployment, entries)))).text, list);
+    const [register, propose, decide] = [{ kind: "register", key: "k", data: "1 e t" }, { kind: "propose", key: "k", data: "refund " }, { kind: "decide", key: "k", data: "refund ", actor: "checker" }];
+    expect(await copy(register, propose, decide)).toBeNull();
+    expect(await copy(register, decide)).toMatch(/nobody had proposed/);
+    expect(await copy(register, propose, { ...decide, data: "void " })).toMatch(/nobody had proposed/);
+    // What nobody signed can stand between two entries that somebody else did.
+    const [check, open] = [{ kind: "check", key: "", data: "", actor: "checker" }, { kind: "open", key: "e", data: "1" }];
+    expect(await copy(register, check)).toBeNull();
+    expect(await copy(register)).toMatch(/records were put back that the checker never signed/);
+    expect(await copy(register, { ...register, key: "l", actor: "alice" }, check)).toMatch(/records were put back that the API never signed/);
+    expect(await copy(register, propose, check, { ...decide, actor: "alice" }, open)).toMatch(/records were put back that the checker never signed/);
+  });
+
   it("a signature is for one entry, at one place, of one deployment, by one key", async () => {
     const base = { deployment: "d", chainId: 4663, seq: 5, previous: "1".repeat(64), head: "2".repeat(64), at: 7, key: small("alice") };
     const digests = [{}, { deployment: "e" }, { chainId: 1 }, { seq: 6 }, { previous: "3".repeat(64) }, { head: "3".repeat(64) }, { at: 8 }, { key: small("bob") }].map((change) => hashTypedData(entryTypedData({ ...base, ...change })));
@@ -518,6 +558,7 @@ describe.skipIf(!HAS_CLUSTERS)("the signed history", () => {
 });
 
 const production = {
+  CHECKER_URL: "https://checker.example.net", CHECKER_TOKEN: "t".repeat(32), FREE_SIGNER_PRIVATE_KEY: `0x${"4".repeat(64)}`,
   NODE_ENV: "production", ORACLE_PRIVATE_KEY: `0x${"2".repeat(64)}`, PUBLIC_API_URL: "https://api.example.com", X402_ENFORCE: "true", X402_PAY_TO: `0x${"5".repeat(40)}`, X402_FACILITATOR_URL: "https://facilitator.example.com",
   DATABASE_URL: "postgres://api@db.example.com/canon", WITNESS_DATABASE_URL: "postgres://api@witness.example.org/canon", OPERATOR_LIST: `1:0x${"1".repeat(64)}`,
 };

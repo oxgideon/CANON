@@ -5,6 +5,7 @@ import pg from "pg";
 import { entryTypedData, nextHead } from "../../src/witness.js";
 import type { Server } from "./cluster.js";
 import { historyKey } from "./operators.js";
+import { PARTIES, h, standIn, tx } from "./stand-in.js";
 
 export const now = () => Math.floor(Date.now() / 1000);
 export const sqlOn = (server: Server, database: string) => async <T = Record<string, any>>(text: string, values: unknown[] = [], login = "postgres"): Promise<T[]> => {
@@ -33,6 +34,9 @@ const marks = (n: number) => Array.from({ length: n }, (_, i) => "$" + (i + 1)).
 export function rawApi(sql: Sql, holder: string = randomUUID()) {
   let epoch = "";
   let signs = false;
+  /** Since version 7 the API only proposes, and this has a checker that agrees with everything. */
+  let proposes = false;
+  const checker = standIn(sql as never);
   /** Signs an entry as the API does since version 6. */
   const proof = async (kind: string, key: string, data: string) => {
     const [at] = await sql("SELECT deployment, seq, head FROM canon_witness.state");
@@ -46,15 +50,24 @@ export function rawApi(sql: Sql, holder: string = randomUUID()) {
     const values = [holder, epoch, at!.seq, at!.head, new Date(Date.now() + 60_000).toISOString(), ...args];
     if (signs) {
       const [key = "", ...rest] = args as string[];
-      const data = name === "fence" ? "" : name === "register" ? `${rest[0]} ${epoch} ${rest[1]}` : name === "register_late" ? [rest[0], epoch, ...rest.slice(1)].join(" ") : `${rest[0]} ${rest[1] ?? ""}`;
+      const data = name === "fence" ? "" : name === "propose" ? rest[0] as string : name === "register" ? `${rest[0]} ${epoch} ${rest[1]}` : name === "register_late" ? [rest[0], epoch, ...rest.slice(1)].join(" ") : `${rest[0]} ${rest[1] ?? ""}`;
       values.push(...(await proof(name === "register_late" ? "late" : name, key, data)));
     }
     return (await sql(`SELECT * FROM canon_witness.${name}(${marks(values.length)})`, values, "api"))[0]!;
   };
+  const propose = async (key: string, data: string) => {
+    const row = await change("propose", key, data);
+    if ((data.startsWith("correct ") ? row.correction_hash : row.decision) || (row.held && row.held !== "closed")) return row;
+    await checker.confirm(key);
+    return change("propose", key, data);
+  };
   return {
+    checker, propose: (key: string, data: string) => change("propose", key, data),
     open: async (...more: unknown[]) => {
       const values = [holder, (epoch = randomUUID()), ...more];
       signs = Number(more[0] ?? 1) >= 6;
+      proposes = Number(more[0] ?? 1) >= 7;
+      if (proposes) await checker.seen();
       if (signs) {
         const [at] = await sql("SELECT seq, head, (SELECT count(*) FROM canon_witness.payments WHERE decision IS NULL AND held IS NULL) AS held FROM canon_witness.state");
         values.push(at!.seq, at!.head, at!.held, ...(await proof("open", epoch, String(at!.held))));
@@ -62,9 +75,9 @@ export function rawApi(sql: Sql, holder: string = randomUUID()) {
       return (await sql(`SELECT * FROM canon_witness.open(${marks(values.length)})`, values, "api"))[0]!;
     },
     change,
-    register: (key: string) => change("register", key, now() + 800, `0xpayer,0xusdg,0xvault,${key.length}`, true),
-    decide: (key: string, decision: string, hash: string | null = null) => change("decide", key, decision, hash),
-    correct: (key: string) => change("correct", key, "0xmoved", `hash-of-${key}`),
+    register: (key: string) => change("register", key, now() + 800, proposes ? `${PARTIES.payer},${PARTIES.asset},${PARTIES.payTo},${key.length}` : `0xpayer,0xusdg,0xvault,${key.length}`, true),
+    decide: (key: string, decision: string, hash: string | null = null) => (proposes ? propose(key, `${decision} ${hash === null ? "" : h(hash)}`) : change("decide", key, decision, hash)),
+    correct: (key: string) => (proposes ? propose(key, `correct ${tx(key)} ${h(`hash-of-${key}`)}`) : change("correct", key, "0xmoved", `hash-of-${key}`)),
     beat: async () => {
       const [at] = await sql("SELECT seq, head FROM canon_witness.state");
       return sql("SELECT * FROM canon_witness.beat($1, $2, $3, $4)", [holder, epoch, at!.seq, at!.head], "api");

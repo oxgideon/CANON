@@ -43,7 +43,7 @@ export async function startChain(forkUrl?: string) {
   const anvil = spawn(process.execPath, [bin, "--chain-id", "4663", "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const chain = { id: 4663, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
-  const test = createTestClient({ mode: "anvil", chain, transport: http(rpcUrl, { retryCount: 0 }) }).extend(publicActions);
+  const test = createTestClient({ mode: "anvil", chain, transport: http(rpcUrl, { retryCount: 0, timeout: 60_000 }) }).extend(publicActions);
   for (let i = 0; ; i++) {
     try {
       await test.getChainId();
@@ -58,14 +58,14 @@ export async function startChain(forkUrl?: string) {
     // On the real chain these well-known keys have EIP-7702 code attached, which changes how signatures are checked.
     if (forkUrl) await test.setCode({ address, bytecode: "0x" });
   }
-  const wallet = createWalletClient({ account: accounts.deployer, chain, transport: http(rpcUrl) });
+  const wallet = createWalletClient({ account: accounts.deployer, chain, transport: http(rpcUrl, { timeout: 60_000 }) });
   const deploy = async (file: string, name: string, args: unknown[]): Promise<Address> => {
     const { abi, bytecode } = artifact(file, name);
     const hash = await wallet.deployContract({ abi, bytecode: bytecode.object, args });
     return getAddress((await test.waitForTransactionReceipt({ hash })).contractAddress as Address);
   };
   const send = async (file: string, name: string, address: Address, functionName: string, args: unknown[], from = accounts.deployer) => {
-    const hash = await createWalletClient({ account: from, chain, transport: http(rpcUrl) }).writeContract({ address, abi: artifact(file, name).abi, functionName, args });
+    const hash = await createWalletClient({ account: from, chain, transport: http(rpcUrl, { timeout: 60_000 }) }).writeContract({ address, abi: artifact(file, name).abi, functionName, args });
     return test.waitForTransactionReceipt({ hash });
   };
   const read = (file: string, name: string, address: Address, functionName: string, args: unknown[] = []) =>

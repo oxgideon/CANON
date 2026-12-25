@@ -13,6 +13,7 @@ export * from "./http.js";
 export * from "./normalize/index.js";
 export * from "./chain/config.js";
 export * from "./chain/payment.js";
+export * from "./chain/evidence.js";
 export * from "./chain/x402.js";
 export * from "./chain/wallet.js";
 export * from "./chain/dex.js";

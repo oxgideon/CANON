@@ -69,7 +69,7 @@ Steps 2 to 5 are database constraints or conditional updates, so they hold acros
 
 The witness is a second, small Postgres database at another provider account. It holds the one final decision about each payment: `response`, with the hash of the exact signed bytes, `refund`, or `void`. CANON sends a paid response only after the witness has recorded it, on its standby too. The rules are in `apps/api/witness`, as functions: the API's login cannot reach the tables. `schema.sql` is version 1 and never changes. Each later version is a file in `upgrades`, with its undoing in `downgrades`, so a new witness and an upgraded one are the same.
 
-A paid call uses it twice. `register` records the payment before anyone can charge it, and `decide` records the outcome before the response is sent. The first decision stands, whoever asks again.
+`register` records the payment before anyone can charge it. Afterwards the API proposes an outcome, and [the payment checker](#the-payment-checker) confirms it before the response is sent. The first decision stands, whoever asks again.
 
 | Rule | What it prevents |
 | --- | --- |
@@ -77,20 +77,56 @@ A paid call uses it twice. `register` records the payment before anyone can char
 | The API keeps a copy of the history in its own database, and compares all of it at each start | One of the two databases going back unnoticed |
 | Each start of the API begins a new random epoch, and only a payment that names the current one may be new | An old payment passing for a new one after both databases lost it |
 | Whatever was undecided at a start is held, until two operators confirm that nothing was lost. Nothing is decided about a held payment, `void` included | A second outcome for a payment whose decision was lost, and a hold that the API ends by itself |
+| Every decision needs a proposal by the API or two operators, **and** the payment checker's confirmation, which needs a fact on record that the checker found on the chain | An API or a checker that was taken over, and decides alone |
+| A fact is never changed, and one that contradicts another is refused | A second look that says what somebody would rather have seen |
 | A refund is decided only after two operators gave up the response, or 30 days after the payment was registered, by the witness's clock | An API or a primary database that calls a refund due while the payer can still collect the response |
 | One operator can stop everything, and can do nothing else alone. Going on, and putting records back, takes two, for exactly the history that both looked at | One login that brings in decisions which were never made |
 | What two operators approve is one message that both signed, about this deployment, history and list, once, within the hour. The API checks each signature itself, and stops for good at the first that is not valid | A stolen login, or a changed witness, that approves something |
-| The API signs every entry that it adds, with a key that operators approved, over the entry's place, the hash of all before it, and the time. Every start and every command checks all of it, and an import needs the API's signature too | A changed witness, or two operators with their keys, that make up what the API is said to have proposed |
+| The API and the checker each sign every entry that they add, with a key that operators approved, over the entry's place, the hash of all before it, and the time. Every start and every command checks all of it, and an import needs their signatures too | A changed witness, or two operators with their keys, that make up what the API or the checker is said to have done |
 | Vaults, tokens, prices, the refund wallet and the operators themselves are on a list that two operators change together, and the API trusts only what follows from the one in its settings | One person, or whoever owns the witness, moving money or letting in an operator |
 | One instance has the right to decide, for 10 seconds at a time. Any longer pause, or a jump of its clock, makes it start again | Two instances, or one woken from a saved copy, deciding apart from each other |
 | An epoch is started only for an API that names the witness's version. An upgrade ends the current epoch, and counts as a restart | Software of another version recording something that this one does not understand |
 | The primary database remembers which witness it was used with | Another witness, which would give refunds other nonces |
-| A payment that was taken before it was registered gets a record only with evidence from a finalized block, on which two RPC providers agree. It is held, and only `release` frees it | A payment that nobody may decide about, or one that is decided on the word of a single provider |
+| A payment that was taken before it was registered gets a record only from the checker, with evidence from a finalized block on which its two RPC providers agree. It is held, and only `release` frees it | A payment that nobody may decide about, or one that is decided on the word of a single provider |
 | No change without a synchronous standby. A restart or promotion of the witness stops it until operators confirm | A decision lost in a failover |
 
 If the network to the witness fails, paid calls stop, and go on when it returns. If the histories disagree, paid calls stop until operators act. A held payment is answered with `PAYMENT_HELD` (409), and gets neither a response nor a refund by itself.
 
-**What it cannot do.** It knows keys, and not people: see [Operators](DEPLOYMENT.md#operators). If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `freeze` and `import` hold everything undecided, and refuse every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Decisions are made one at a time, so the distance to the witness limits paid calls: at 20 ms for each of the two round trips, to about 25 a second.
+**What it cannot do.** It knows keys, and not people: see [Operators](DEPLOYMENT.md#operators). If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `freeze` and `import` hold everything undecided, and refuse every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Entries are added one at a time, and a paid call takes about five of them, by two programs. So the distance to the witness limits paid calls, and how far has not been measured.
+
+### The payment checker
+
+`apps/checker` is a program of its own, with its own login to the witness, its own key and two RPC providers of its own. The API cannot decide anything without it, and it cannot decide anything without a proposal by the API or by two operators. It believes nothing that it did not check: it reads the whole history, checks each signature in it, and looks for the payment on the chain by itself.
+
+It records **facts**, and completes what is proposed if the facts allow it:
+
+| Fact | When | What it allows |
+| --- | --- | --- |
+| `paid_seen` | Both providers have the transfer, with `X402_CONFIRMATIONS` | A response, if recipient and amount are what was agreed |
+| `paid_final` | A finalized block has it. The recipient and the amount are those of the chain, whatever the API registered | A response, or a refund |
+| `never_paid_final` | See below | Only `void` |
+| `refund_paid_final` | A refund that two operators approved is in a finalized block | Nothing. It ends the case |
+
+For a response the checker also gets its text. It must have the hash that was proposed, be signed with the key for paid responses, name this payment and its transaction, and the amount must be a price of that endpoint that two operators approved. So a stolen API key cannot turn an unpaid or underpaid call into a decided response.
+
+**A payment is void** only if both providers name the same finalized block and the same later one by their hashes, USDG has the code that was reviewed, and one of these is so:
+
+| What the chain has | |
+| --- | --- |
+| Not used, and a finalized block is past its expiry | Block times never go back, so every later block is too late. As the API could have registered a false expiry, the checker waits until 960 seconds after the registration at least |
+| Cancelled, in a finalized block | |
+| Used for a transfer to somebody else, in a finalized block | If the money went to a vault of CANON's in another amount, that is a payment and not void |
+
+Whatever is not certain waits: a provider that does not answer, two that contradict each other, or a payment that is not final. The checker looks again by itself, and the operators cannot overrule it. A cancellation that is found only long after the expiry stays open if its event is too far back to be found.
+
+| What fails | What happens |
+| --- | --- |
+| The checker is gone | Nobody new is charged. Payments that were made wait, and are answered when it is back |
+| The API is gone or stolen | Operators `freeze`. Two of them release a payment and give up its response, the checker confirms that it was paid, and a refund is due |
+| The API registered something false | The facts are those of the chain. No response is confirmed for other terms, and what came in can be refunded |
+| The checker is stolen, with its key | It can confirm only what is proposed. It can state a false fact about a payment, which nobody can change afterwards. `operator audit` compares every decision with the chain, and finds a false one **afterwards** |
+| **The API and the checker are both stolen**, with their keys | They can decide falsely. They can release no held payment and approve no refund, because that takes two operators. A client cannot tell yet that such a response was never paid for |
+| The witness goes back in time | The checker stops for good, like the API |
 
 ### Payment states
 

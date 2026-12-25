@@ -14,7 +14,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: a restore must not let one payment buy two 
     await world.stopAll();
     await world.judge();
   });
-  afterAll(() => world?.close());
+  afterAll(() => world?.close(), 60_000);
   const served = async (api: Api) => {
     const p = await world.pay(api);
     const answer = await world.ask(api, p);

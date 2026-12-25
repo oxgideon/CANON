@@ -35,9 +35,10 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | --- | --- |
 | Contracts (Foundry) | 38 |
 | Core | 127 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 266 |
-| The same on SQLite, without 7 that need a Postgres server | 259 |
-| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 217 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 268 |
+| The same on SQLite, without 7 that need a Postgres server | 261 |
+| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 271 |
+| Payment checker: its settings and its server | 24 |
 | Model of the witness's rules, which checks the design and not the code | 8 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
@@ -59,6 +60,7 @@ What the payment tests cover:
 - The audit, a payment that was falsely called void, what owners of the refund wallet check, and a change of that wallet
 - Refunds that nobody is owed: made-up payments in both databases, another payee, amount or token, changed records, and a refund that was only marked as made
 - Late registration: wrong payments and evidence, a provider that lies or is behind, reorganizations, lost messages, attempts at the same time, and restores of either database or both
+- The payment checker: what a stolen API, a stolen checker and both together can do, each row of the table of what can be void, a provider that lies or is silent, false expiries, recipients and amounts, a response with another key, payment, transaction or price, each case in which something could be stuck, a lost key, a witness that goes back under it, and responses, refunds and voids that race
 - Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
 - One payment at two deployments
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
@@ -72,7 +74,8 @@ What the payment tests cover:
 - **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections, a server that stops answering, and locks and stalls inside transactions. Failover and connection poolers of the primary database are not tested.
 - **Two real RPC providers.** Late registration was tested with one local chain behind two addresses, which could each fail or lie, and once with a real payment on mainnet, read twice from the public provider.
 - **The witness at a real provider.** Its tests use Postgres 16 servers on one machine. No managed service, no real network distance and no load has been tested.
-- **A managed key service for the API's history.** Only a stand-in on the same machine has signed.
+- **The payment checker on a server of its own.** In the tests it ran on the same machine as the API, with two addresses of one local chain.
+- **A managed key service for the API's or the checker's part of the history.** Only a stand-in on the same machine has signed.
 - **Operators' devices.** Only keys in software have signed. No hardware wallet, and no managed key service.
 - **That the operators are different people (M-3)**, and that two RPC providers are independent. Software cannot show either.
 - **A real multisig.** Refunds have only been signed by a mock. This must be done before launch.
@@ -90,10 +93,12 @@ What the payment tests cover:
 | The witness: a second Postgres with a synchronous standby, at another provider account, and a login for each of at least two operators | `WITNESS_DATABASE_URL`, `WITNESS_OPERATOR_URL` | Production refuses to start with payments on |
 | Three operators with a key each on a device of their own, an enrolment officer, and three recovery keys | `OPERATOR_LIST` | Production refuses to start with payments on |
 | A service that holds the key for the API's history, and signs with it | `HISTORY_SIGNER_URL`, `terms.historyKey` | Production refuses to start with payments on |
+| The payment checker on another server than the API, with a login, two RPC providers and a key of its own | `CHECKER_URL`, `CHECKER_TOKEN`, `WITNESS_CHECKER_URL`, `CHECKER_RPC_URL`, `CHECKER_RPC_URL_SECOND`, `CHECKER_SIGNER_URL`, `terms.checker` | Production refuses to start with payments on, and nobody is charged while it is gone |
+| A key for responses that nobody paid for | `FREE_SIGNER_PRIVATE_KEY` | Production refuses to start with payments on |
 | Proof that the two RPC providers are independent | `rpc` on the list of operators | No new charges in production |
 | Refund wallet: a multisig with at least 3 owners, 2 of whom sign | `terms.refundWallet` on the list of operators | No refunds |
 | Production RPC | `RPC_URL` | Uses the rate-limited public one |
-| A second RPC provider, independent of the first | `RPC_URL_SECOND` | Payments that were taken before they were registered are only reported |
+| For each operator, a second RPC provider | `RPC_URL_SECOND` | They cannot use `witness void` |
 | SEC contact | `SEC_USER_AGENT` | EDGAR requests return an explicit error |
 | Quote provider keys | `FINNHUB_API_KEY`, `TWELVE_DATA_API_KEY` | Quotes only for AAPL, NVDA and TSLA |
 

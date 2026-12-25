@@ -19,6 +19,7 @@ const VERSIONS: Record<number, { file: string; schema: string }> = {
   4: { file: "0004_freeze.sql", schema: "26e6d53ae215b8ed5be9555842d24a03d195387c315400c82da227149af87d1c" },
   5: { file: "0005_operator_signatures.sql", schema: "78fbb34748819f644054f22b531c4ad97d02bb4a05e5c0535b50925b1994b037" },
   6: { file: "0006_signed_history.sql", schema: "1c2bfc6db395ee5ca15bae8c709027f4a7947cb78a1c7bc74ccff499efac21b0" },
+  7: { file: "0007_checker.sql", schema: "a8604a13bdbde5da55726265b74513d28b0aec7f84fa5864fe9478c8132d9fb4" },
 };
 const read = (path: string) => readFileSync(new URL(`../witness/${path}`, import.meta.url), "utf8");
 const upgradeTo = (version: number) => read(`upgrades/${VERSIONS[version]!.file}`);
@@ -35,6 +36,9 @@ export async function fingerprint(client: ClientBase): Promise<string> {
         has_function_privilege('canon_witness_api', p.oid, 'EXECUTE'), has_function_privilege('canon_witness_operator', p.oid, 'EXECUTE'),
         EXISTS (SELECT 1 FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a WHERE a.grantee = 0), p.proowner = n.nspowner) AS line
         FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang WHERE n.nspname = 'canon_witness'
+      -- What the checker may do. Before version 7 that is nothing, whether or not this server has such a role.
+      UNION ALL SELECT concat_ws(' ', 'checker', p.proname, pg_get_function_identity_arguments(p.oid)) FROM pg_proc p, pg_roles r WHERE p.pronamespace = 'canon_witness'::regnamespace AND r.rolname = 'canon_witness_checker' AND has_function_privilege(r.oid, p.oid, 'EXECUTE')
+      UNION ALL SELECT concat_ws(' ', 'checker', c.relname) FROM pg_class c, pg_roles r WHERE c.relnamespace = 'canon_witness'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p', 'f') AND r.rolname = 'canon_witness_checker' AND has_table_privilege(r.oid, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE')
       UNION ALL SELECT concat_ws(' ', 'table', c.relname, c.relkind, r.name, has_table_privilege(r.name, c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE'))
         FROM pg_class c, (VALUES ('canon_witness_api'), ('canon_witness_operator')) r (name) WHERE c.relnamespace = 'canon_witness'::regnamespace AND c.relkind IN ('r', 'v', 'm', 'p', 'f')
       UNION ALL SELECT concat_ws(' ', 'column', c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, a.attidentity)
@@ -133,6 +137,12 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     for (const p of undecided.values()) if (p.held && reasons.includes(p.held)) (p.held = null), n++;
     return n;
   };
+  /** What waits for the checker, by the side that proposed it, and what the checker found. Both as the history has them. */
+  const intents = new Map<string, Map<string, { data: string; seq: number }>>();
+  const facts = new Map<string, Map<string, { data: string; seq: number }>>();
+  const intend = (key: string, origin: string, data: string, seq: number) => intents.set(key, (intents.get(key) ?? new Map()).set(origin, { data, seq }));
+  /** The last entry after which the API could still decide alone. */
+  const alone = version < 7 ? Number.MAX_SAFE_INTEGER : Number((await one(client, "SELECT max(seq)::text AS seq FROM canon_witness.history WHERE kind = 'upgrade' AND split_part(data, ' ', 2) = '7'")).seq ?? 0);
   let frozen = false;
   /** Records that an operator's login wrote. Only an import, or a quarantine of an earlier version, explains them. */
   let putBack = 0;
@@ -153,9 +163,13 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     const [first = "", second = ""] = data!.split(" ");
     const isApi = actor === "api";
     // Whether a signature is genuine, `witness export` and `witness verify` check.
-    const mustSign = isApi && Boolean(lists.get(String(current))?.terms.historyKey);
-    if (mustSign !== (signature !== null)) problem(`${where}: ${signature ? "it has a signature, and should have none" : "the API did not sign it"}`);
-    if (["register", "late", "decide", "correct"].includes(kind!)) isApi ? putBack && problem(`${where}: records were put back without an import`) : putBack++;
+    const isChecker = actor === "checker";
+    const mustSign = isChecker || (isApi && Boolean(lists.get(String(current))?.terms.historyKey));
+    if (mustSign !== (signature !== null)) problem(`${where}: ${signature ? "it has a signature, and should have none" : `the ${isChecker ? "checker" : "API"} did not sign it`}`);
+    if (["register", "late", "decide", "correct"].includes(kind!)) isApi || isChecker ? putBack && problem(`${where}: records were put back without an import`) : putBack++;
+    if (seq > alone && isApi && ["late", "decide", "correct"].includes(kind!)) problem(`${where}: the API did this alone, and it takes the checker`);
+    if (kind === "propose" && !isApi) problem(`${where}: ${actor} made a proposal for the API`);
+    if (["fact", "check"].includes(kind!) !== isChecker && !(isChecker && ["late", "decide", "correct"].includes(kind!))) problem(`${where}: ${actor} did what only the checker does, or the other way round`);
     if (["open", "fence"].includes(kind!) && !isApi) problem(`${where}: ${kind === "open" ? "an epoch was opened by" : `${kind} by`} ${actor}, and only the API can do that`);
     if (kind === "open") {
       if (frozen) problem(`${where}: an epoch was opened while everything was stopped`);
@@ -165,7 +179,7 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       epoch = key!;
     } else if (kind === "register" || kind === "late") {
       if (p) problem(`${where}: payment ${key} was registered before`);
-      if (isApi && second !== epoch) problem(`${where}: payment ${key} names another epoch`);
+      if ((isApi && second !== epoch) || (isChecker && second !== "checker")) problem(`${where}: payment ${key} names another epoch`);
       const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null, late_transaction: null, late_log_index: null, late_block: null, late_block_hash: null, closed: "false", disproved: "false" };
       if (kind === "late") {
         const [terms, ...proof] = made.terms!.split(" ");
@@ -178,6 +192,16 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       if (!p || p.decision) problem(`${where}: payment ${key} was ${p ? "decided before" : "never registered"}`);
       else {
         if (isApi && p.held && first !== "void") problem(`${where}: payment ${key} was decided while it was held`);
+        if (isChecker) {
+          const proposed = [...(intents.get(key!) ?? [])].filter(([origin, i]) => i.data === data && (!p.held || (origin === "operators" && first === "void")) && !(frozen && origin === "api"));
+          if (!proposed.length) problem(`${where}: the checker decided something about payment ${key} that nobody had proposed, or while it was held`);
+          const found = facts.get(key!);
+          const [, , payTo, units] = p.terms!.split(",");
+          const paid = (found?.get("paid_final") ?? (first === "response" ? found?.get("paid_seen") : undefined))?.data;
+          const never = found?.has("never_paid_final");
+          if (!(first === "void" ? never : paid && !never && (first !== "response" || paid.startsWith(`${payTo} ${units} `)))) problem(`${where}: the facts about payment ${key} do not support this decision`);
+        }
+        intents.delete(key!);
         if (first === "response" && p.closed === "true") problem(`${where}: a response was decided on for payment ${key}, and it was given up`);
         if (first === "void" && p.late_transaction) problem(`${where}: payment ${key} was called void, and there is evidence that it was made`);
         Object.assign(p, { decision: first, content_hash: second || null, held: null });
@@ -185,8 +209,21 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       }
     } else if (kind === "correct") {
       if (p?.decision !== "response" || p.correction_hash) problem(`${where}: payment ${key} could not be corrected`);
-      else Object.assign(p, { corrected_transaction: first, correction_hash: second });
-    } else if (["confirm", "release", "refund", "resume", "close", "import", "disprove", "list", "start", "recover"].includes(kind!)) {
+      else {
+        if (isChecker && (intents.get(key!)?.get("api")?.data !== `correct ${data}` || facts.get(key!)?.get("paid_final")?.data.split(" ")[2] !== first)) problem(`${where}: nobody had proposed this correction, or the facts do not support it`);
+        intents.delete(key!);
+        Object.assign(p, { corrected_transaction: first, correction_hash: second });
+      }
+    } else if (kind === "propose") {
+      if (!p || (first === "correct" ? p.decision !== "response" || p.correction_hash : p.decision || p.held)) problem(`${where}: nothing could be proposed for payment ${key}`);
+      intend(key!, "api", data!, seq);
+    } else if (kind === "fact") {
+      const known = facts.get(key!) ?? new Map<string, { data: string; seq: number }>();
+      if (!p || known.has(first) || known.has("never_paid_final") && first.startsWith("paid_") || known.has("paid_final") && first === "never_paid_final") problem(`${where}: this fact contradicts what was on record about payment ${key}`);
+      facts.set(key!, known.set(first, { data: data!.slice(first.length + 1), seq }));
+    } else if (kind === "check") {
+      // Nothing changes: the checker had read everything before this.
+    } else if (["confirm", "release", "refund", "resume", "close", "void", "import", "disprove", "list", "start", "recover"].includes(kind!)) {
       const queue = unused.get(`${kind} ${key}`) ?? [];
       const i = queue.findIndex((a) => a.approved_by === actor && data!.startsWith(`${a.requested_by} `) && a.requested_by !== actor);
       if (i < 0) problem(`${where}: there is no approval for this ${kind}`);
@@ -197,8 +234,12 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       if (["resume", "import"].includes(kind!) && !frozen) problem(`${where}: ${kind} needs everything to be stopped, and it was not`);
       if (kind === "resume") (freed = free("frozen", "cold start")), (frozen = false);
       if (kind === "close") {
-        if (!p || p.decision || p.held || p.closed === "true") problem(`${where}: payment ${key} could not be closed`);
-        else (p.closed = "true"), (freed = 1);
+        if (!p || p.decision || p.held || (p.closed === "true" && intents.get(key!)?.get("operators")?.data !== "void ")) problem(`${where}: payment ${key} could not be closed`);
+        else (p.closed = "true"), (freed = 1), intend(key!, "operators", "refund ", seq);
+      }
+      if (kind === "void") {
+        if (!p || p.decision || p.late_transaction) problem(`${where}: payment ${key} could not be called void`);
+        else (freed = 1), intend(key!, "operators", "void ", seq);
       }
       if (kind === "import") {
         freed = putBack;
@@ -223,6 +264,7 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
             if (!s?.seq || voided.has(a.id!) || Number(s.seq) <= r.seq || Number(s.seq) >= seq || !Object.hasOwn(JSON.parse(s.signatures!), r.person)) continue;
             voided.add(a.id!);
             const about = expected.get(a.target!);
+            if (intents.get(a.target!)?.get("operators")?.seq === Number(s.seq)) intents.get(a.target!)?.delete("operators");
             if (a.action === "close" && about && !about.decision) about.closed = "false";
             if (a.action === "disprove" && about) about.disproved = "false";
           }
@@ -261,6 +303,15 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
   }
   if (lists.size !== current) problem(`the history has ${current} lists of operators, and there are ${lists.size}`);
   for (const [id, s] of signed) if ((s.void === "true") !== voided.has(id)) problem(`approval ${id} ${s.void === "true" ? "does not count" : "counts"}, and the history says otherwise`);
+  if (version >= 7)
+    for (const [table, column, known] of [["intents", "origin", intents], ["facts", "kind", facts]] as const) {
+      const left = new Map<string, string>([...known].flatMap(([key, about]) => [...about].map(([kind, { data, seq }]) => [`${key} ${kind}`, `${data}|${seq}`] as const)));
+      for await (const r of rowsOf(client, `SELECT key || ' ' || ${column} AS name, data || '|' || seq AS value FROM canon_witness.${table} t ORDER BY t.seq`)) {
+        if (left.get(r.name!) !== r.value) problem(`${table}, ${r.name}: it is ${r.value}, and the history says ${left.get(r.name!) ?? "nothing about it"}`);
+        left.delete(r.name!);
+      }
+      for (const name of left.keys()) problem(`${table}, ${name}: the history has it, and its record is gone`);
+    }
   if (state.epoch !== epoch) problem("the current epoch is not the one that the history opened last");
   for (const left of unused.values()) for (const a of left) problem(`approval ${a.id} (${a.action} ${a.target}) is not in the history`);
 

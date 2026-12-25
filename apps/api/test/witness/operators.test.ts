@@ -12,6 +12,7 @@ import { key } from "../harness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { agree, approve, change, enrol, establish, firstList, historyKey, keys, message, newest, operatorEnv, pinOf, pinText, request, seconds, sign, start } from "./operators.js";
+import { PARTIES, h, standInClient } from "./stand-in.js";
 import { installV1, now, rawApi, sqlOn } from "./v1.js";
 import { until } from "./world.js";
 
@@ -49,10 +50,10 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
   const blank = async () => {
     name = `t${++n}`;
     await server.sql(`CREATE DATABASE ${name} TEMPLATE v5`);
-    await sql("UPDATE canon_witness.state SET server = canon_witness._server()");
+    await sql("UPDATE canon_witness.state SET server = canon_witness._server(), checker_seen = now() + interval '1 day'");
   };
   afterEach(async () => void (await Promise.all(open.splice(0).map((o) => o.close()))));
-  afterAll(() => server?.destroy());
+  afterAll(() => server?.destroy(), 60_000);
 
   const freeze = (who = "alice") => sql("SELECT canon_witness.freeze($1, 'test')", [WITNESS_VERSION], who);
   const raw = async () => {
@@ -63,13 +64,13 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
   /** An API's own client of the witness. */
   const api = async (store?: Store, pin = pinOf(list), more = {}) => {
     const own = store ?? (await openStore(":memory:"));
-    const witness = new Witness(server.url("api", server.port, name), own, log, false, { pin, problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey), ...more });
+    const witness = new Witness(server.url("api", server.port, name), own, log, false, { pin, problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey), checker: standInClient(sql), ...more });
     open.push(witness);
     witness.start();
     return { witness, store: own };
   };
   const status = ({ witness }: Awaited<ReturnType<typeof api>>, expected: RegExp) => until(() => witness.status, (s) => expected.test(s));
-  const payment = (id = randomUUID()) => ({ key: id, validBefore: now() + 600, payer: "0xpayer", asset: "0xusdg", payTo: "0xvault", amountUnits: "5" });
+  const payment = (id = randomUUID()) => ({ key: id, validBefore: now() + 600, ...PARTIES, amountUnits: "5" });
   /** What an operator's command, or a new API, says about everything that was ever approved. */
   const believed = (pin = pinOf(list)) => openSession((text, values) => sql(text, values), pin).then(() => null, (error: Error) => error.message);
   const decisions = async () => Number((await sql("SELECT count(*) AS n FROM canon_witness.payments WHERE decision IS NOT NULL"))[0].n);
@@ -142,7 +143,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
     await status(a, /^active$/);
     const [before, p] = [payment(), payment()];
     await a.witness.register(before, true);
-    await a.witness.decide(before, "response", "x");
+    await a.witness.decide(before, "response", h("x"));
     await a.witness.register(p, true);
     await a.witness.close();
     const b = await api(a.store);
@@ -152,7 +153,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
     const forged = await sign(m, "mallory");
     const [{ id }] = await sql("SELECT canon_witness.request($1, $2, $3) AS id", [WITNESS_VERSION, JSON.stringify(m), await sign(m, "alice")], "alice");
     await sql("SELECT canon_witness.approve($1, $2, $3)", [id, m.content, forged], "bob");
-    await expect(b.witness.decide(p, "response", "y")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(b.witness.decide(p, "response", h("y"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     await status(b, /halted: its history cannot be believed.*signature of bob/);
     await b.witness.close();
     await sql("UPDATE canon_witness.state SET lease_until = '-infinity'");
@@ -161,7 +162,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
       const c = await api(store);
       await status(c, /halted/);
       await expect(c.witness.register(payment(), true)).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
-      await expect(c.witness.decide(p, "response", "y")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+      await expect(c.witness.decide(p, "response", h("y"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
       await c.witness.close();
     }
     expect(await sql("SELECT count(*) AS n FROM canon_witness.history WHERE kind = 'open'")).toEqual(epochs);
@@ -347,7 +348,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
     expect(await sql("SELECT key, held, closed FROM canon_witness.payments WHERE decision IS NULL ORDER BY key")).toEqual([
       { key: "given up early", held: "revoked", closed: true }, { key: "given up late", held: "revoked", closed: false }, { key: "waiting", held: "revoked", closed: false },
     ]);
-    expect(await sql("SELECT content_hash FROM canon_witness.payments WHERE key = 'answered'")).toEqual([{ content_hash: "h" }]); // What was decided stays.
+    expect(await sql("SELECT content_hash FROM canon_witness.payments WHERE key = 'answered'")).toEqual([{ content_hash: h("h") }]); // What was decided stays.
     expect((await as((client) => examine(client))).problems).toEqual([]);
     // A setting that still names a list with Bob on it is not enough any more.
     expect(await believed()).toMatch(/revoked an operator, so OPERATOR_LIST has to name/);
@@ -429,7 +430,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
       throw error;
     });
     expect(await works()).toBe(false);
-    await sql("TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures");
+    await sql("TRUNCATE canon_witness.payments, canon_witness.intents, canon_witness.facts, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures");
     await sql("UPDATE canon_witness.state SET seq = 0, head = $1, epoch = NULL, holder = NULL, lease_until = '-infinity'", [GENESIS]);
     list = await start(sql);
     const [{ source }] = await sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace ORDER BY pronargs DESC", [fn]);
@@ -449,7 +450,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
     await agree(sql, "confirm");
     await expect(b.witness.identity()).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" }); // So nobody is asked to pay.
     await expect(b.witness.decide(open_, "void", null)).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
-    expect(await b.witness.decide(paid, "response", "x")).toMatchObject({ decision: "response" }); // Who paid before is still answered.
+    expect(await b.witness.decide(paid, "response", h("x"))).toMatchObject({ decision: "response" }); // Who paid before is still answered.
     expect(await decisions()).toBe(1);
   }, 20_000);
 

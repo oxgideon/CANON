@@ -12,7 +12,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: without one of its protections, a restore s
     vi.restoreAllMocks();
     await world.stopAll();
   });
-  afterAll(() => world?.close());
+  afterAll(() => world?.close(), 60_000);
 
   /** Changes one of the witness's functions for a while. */
   const weaken = async (name: string, from: string, to: string) => {

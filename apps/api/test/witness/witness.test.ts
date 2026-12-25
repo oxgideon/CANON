@@ -8,11 +8,12 @@ import { HAS_CLUSTERS, Server, installWitness } from "./cluster.js";
 import { startProxy } from "./proxy.js";
 import type { OperatorList } from "@canon/core";
 import { agree as together, approve as signed, historyKey, operatorEnv, pinOf, request, start } from "./operators.js";
+import { h, standInClient, PARTIES, tx } from "./stand-in.js";
 import { rawApi } from "./v1.js";
 import { putBack } from "./world.js";
 
 const now = () => Math.floor(Date.now() / 1000);
-const payment = (validBefore = now() + 120): Registration => ({ key: `k:${randomUUID()}`, validBefore, payer: "0xP", asset: "0xA", payTo: "0xT", amountUnits: "5000" });
+const payment = (validBefore = now() + 120): Registration => ({ key: `k:${randomUUID()}`, validBefore, ...PARTIES, amountUnits: "5000" });
 const until = async (condition: () => boolean | Promise<boolean>, ms = 15_000) => {
   for (const end = Date.now() + ms; !(await condition()); ) {
     if (Date.now() > end) throw new Error("waited too long");
@@ -24,19 +25,21 @@ let list: OperatorList;
 const open: { close(): Promise<void> }[] = [];
 async function client(url: string, store?: Store, requireStandby = false) {
   const own = store ?? (await openStore(":memory:"));
-  const witness = new Witness(url, own, log, requireStandby, { pin: pinOf(list), problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey) });
+  const witness = new Witness(url, own, log, requireStandby, { pin: pinOf(list), problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey), checker: standInClient((text, values, login) => server.sql(text, values, login)) });
   open.push(witness);
   witness.start();
   return { witness, store: own };
 }
-const active = ({ witness }: { witness: Witness }) => until(() => witness.status === "active");
+const active = ({ witness }: { witness: Witness }) => until(async () =>
+  // It hears of the checker a moment later.
+  witness.status === "active" && !/checker/.test(await witness.identity().then(() => "", (error: Error) => error.message)));
 
+let server: Server;
 describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
-  let server: Server;
   /** Brings the witness back to how it was installed, with no time to wait for old leases. */
   const reset = async () => {
-    await server.sql(`TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures;
-    UPDATE canon_witness.state SET seq = 0, head = '${GENESIS}', epoch = NULL, holder = NULL, lease_until = '-infinity', server = NULL, min_valid_before = 0, require_standby = false, frozen = false`);
+    await server.sql(`TRUNCATE canon_witness.payments, canon_witness.intents, canon_witness.facts, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures;
+    UPDATE canon_witness.state SET seq = 0, head = '${GENESIS}', epoch = NULL, holder = NULL, lease_until = '-infinity', server = NULL, min_valid_before = 0, checker_seen = now() + interval '1 day', require_standby = false, frozen = false`);
     list = await start((text, values, login) => server.sql(text, values, login));
   };
   beforeAll(async () => {
@@ -49,10 +52,10 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await Promise.all(open.splice(0).map((c) => c.close()));
     await reset();
   });
-  afterAll(() => server?.destroy());
+  afterAll(() => server?.destroy(), 60_000);
 
   it("lets a login do only what its functions allow", async () => {
-    for (const login of ["api", "alice"])
+    for (const login of ["api", "alice", "checker"])
       for (const attempt of ["SELECT * FROM canon_witness.payments", "UPDATE canon_witness.state SET seq = 0", "DELETE FROM canon_witness.history", "SELECT canon_witness._append('decide', 'k', 'refund', 'api')", "CREATE TABLE canon_witness.x (a int)"])
         await expect(server.sql(attempt, [], login), `${login}: ${attempt}`).rejects.toThrow(/permission denied/);
     await expect(server.sql("SELECT canon_witness.approve(1, '', '')", [], "api")).rejects.toThrow(/permission denied/);
@@ -69,21 +72,29 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const p = payment();
     const free = { decision: null, contentHash: null, held: null };
     expect(await api.witness.register(p, false)).toBeNull();
-    expect(await api.witness.decide(p, "response", "a")).toBeNull();
+    expect(await api.witness.decide(p, "response", h("a"))).toBeNull();
     expect(await api.witness.register(p, true)).toEqual(free);
     expect(await api.witness.register(p, false)).toEqual(free);
-    const answers = await Promise.all([api.witness.decide(p, "response", "a"), api.witness.decide(p, "response", "b"), api.witness.decide(p, "void", null)]);
-    expect(answers).toEqual(Array(3).fill({ decision: "response", contentHash: "a", held: null }));
+    const answers = await Promise.all([api.witness.decide(p, "response", h("a")), api.witness.decide(p, "response", h("b")), api.witness.decide(p, "response", h("c"))]);
+    // Which proposal the checker found first is a matter of chance. There is one decision, and everyone hears the same.
+    expect(["a", "b", "c"].map(h)).toContain(answers[0]!.contentHash);
+    expect(answers).toEqual(Array(3).fill(answers[0]));
     expect(await api.witness.register(p, false)).toEqual(answers[0]);
     await expect(api.witness.register(payment(now() + 1000), true)).rejects.toMatchObject({ code: "PAYMENT_MISMATCH" });
-    expect(await api.witness.correct(p.key, "0xnew", "h1")).toEqual({ transactionHash: "0xnew", hash: "h1" });
-    expect(await api.witness.correct(p.key, "0xother", "h2")).toEqual({ transactionHash: "0xnew", hash: "h1" });
+    const q = payment();
+    await api.witness.register(q, true);
+    expect(await api.witness.decide(q, "response", h("a"))).toMatchObject({ decision: "response" });
+    const text = { endpoint: "", attestation: "" };
+    // The stand-in saw the payment in the transaction that it makes up from the key.
+    const corrected = { transactionHash: tx(q.key), hash: h("h1") };
+    expect(await api.witness.correct(q.key, corrected.transactionHash, corrected.hash, text)).toEqual(corrected);
+    expect(await api.witness.correct(q.key, tx("other"), h("h2"), text)).toEqual(corrected);
     // Both sides compute the same chain of hashes.
     const history = await server.sql<{ seq: string; head: string; kind: string; key: string; data: string }>("SELECT * FROM canon_witness.history ORDER BY seq");
     let head = GENESIS;
     for (const entry of history) expect((head = nextHead(head, { ...entry, seq: Number(entry.seq) }))).toBe(entry.head);
     expect((await api.store.witnessEntries(0, 100)).map((e) => e.head)).toEqual(history.map((e) => e.head));
-    expect(history.map((e) => e.kind)).toEqual(["start", "open", "register", "decide", "correct"]);
+    expect(history.map((e) => e.kind)).toEqual(["start", "open", "register", ...Array(new Set(history.filter((e) => e.kind === "propose" && e.key === p.key).map((e) => e.data)).size).fill("propose"), "fact", "decide", "register", "propose", "fact", "decide", "propose", "correct"]);
   });
 
   it("gives one instance at a time the right to decide, and holds what is open when that changes", async () => {
@@ -91,18 +102,18 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await active(a);
     const [open_, decided] = [payment(), payment()];
     for (const p of [open_, decided]) await a.witness.register(p, true);
-    await a.witness.decide(decided, "response", "x");
+    await a.witness.decide(decided, "response", h("x"));
     const b = await client(server.url("api"), a.store);
     await until(() => /another instance/.test(b.witness.status));
     await expect(b.witness.identity()).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
-    await expect(b.witness.decide(open_, "response", "y")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(b.witness.decide(open_, "response", h("y"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     const { epoch } = await a.witness.identity();
     await a.witness.close();
     await active(b);
     expect((await b.witness.identity()).epoch).not.toBe(epoch);
-    expect(await b.witness.decide(open_, "response", "y")).toMatchObject({ decision: null, held: "cold start" });
+    expect(await b.witness.decide(open_, "response", h("y"))).toMatchObject({ decision: null, held: "cold start" });
     expect(await b.witness.decide(open_, "refund", null)).toMatchObject({ decision: null, held: "cold start" });
-    expect(await b.witness.register(decided, false)).toMatchObject({ decision: "response", contentHash: "x" });
+    expect(await b.witness.register(decided, false)).toMatchObject({ decision: "response", contentHash: h("x") });
     // The witness cannot check that the chain never took it, so saying so ends no hold.
     expect(await b.witness.decide(open_, "void", null)).toMatchObject({ decision: null, held: "cold start" });
   });
@@ -116,7 +127,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     // Another instance took over meanwhile, and this one has not noticed.
     await server.sql("UPDATE canon_witness.state SET lease_until = now() - interval '1 second'");
     await rawApi(server.sql.bind(server) as never, "other").open(WITNESS_VERSION);
-    await expect(a.witness.decide(p, "response", "late")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(a.witness.decide(p, "response", h("late"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(await server.sql("SELECT decision, held FROM canon_witness.payments")).toEqual([{ decision: null, held: "cold start" }]);
     expect((await server.sql("SELECT epoch, holder FROM canon_witness.state"))[0]).toMatchObject({ holder: "other", epoch: expect.not.stringMatching(epoch) });
   });
@@ -139,7 +150,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await approve(id, "bob");
     await expect(approve(id, "bob")).rejects.toThrow(/nothing with this number/);
     // The running instance reads on, and its epoch continues.
-    expect(await b.witness.decide(p, "response", "z")).toMatchObject({ decision: "response", contentHash: "z" });
+    expect(await b.witness.decide(p, "response", h("z"))).toMatchObject({ decision: "response", contentHash: h("z") });
     // One that was asked for before another cold start does not free what that start held.
     const q = payment();
     await b.witness.register(q, true);
@@ -153,7 +164,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const [r1, r2] = [await request(sql, "release", q.key), await ask("release", "unknown").catch((e: Error) => e.message)] as [string, string];
     expect(r2).toMatch(/not held/);
     await approve(r1, "bob");
-    expect(await c.witness.decide(q, "response", "q")).toMatchObject({ decision: "response" });
+    expect(await c.witness.decide(q, "response", h("q"))).toMatchObject({ decision: "response" });
   });
 
   it("a lost message, at any point, neither loses a decision nor makes two, nor ends the epoch", async () => {
@@ -179,7 +190,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
           }
         }
       };
-      const [x, y] = await Promise.all([attempt("x"), attempt("y")]);
+      const [x, y] = await Promise.all([attempt(h("x")), attempt(h("y"))]);
       expect(x).toEqual(y);
       outcomes.push([p.key, x!.contentHash as string]);
     }
@@ -201,11 +212,11 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await a.witness.register(p, true);
     const [{ epoch, holder, seq, head }] = (await server.sql("SELECT epoch, holder, seq, head FROM canon_witness.state")) as [Record<string, string>];
     let lost = 0;
-    proxy.fault = (from, data) => (from === "client" && data.includes("decide(") && !lost ? (lost++, "cut") : "pass");
+    proxy.fault = (from, data) => (from === "client" && data.includes("propose(") && !lost ? (lost++, "cut") : "pass");
     expect(await a.witness.decide(p, "void", null)).toMatchObject({ decision: "void" });
     expect(lost).toBe(1);
     // The lost request now turns up.
-    await expect(server.sql("SELECT * FROM canon_witness.decide($1, $2, $3, $4, now() + interval '5 seconds', $5, 'response', 'late', 1, $6)", [holder, epoch, seq, head, p.key, `0x${"1".repeat(130)}`], "api")).rejects.toThrow(/history changed/);
+    await expect(server.sql("SELECT * FROM canon_witness.propose($1, $2, $3, $4, now() + interval '5 seconds', $5, $7, 1, $6)", [holder, epoch, seq, head, p.key, `0x${"1".repeat(130)}`, `response ${h("late")}`], "api")).rejects.toThrow(/history changed/);
     proxy.close();
   }, 30_000);
 
@@ -215,10 +226,10 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const p = payment();
     await a.witness.register(p, true);
     await server.dump("early.dump");
-    await a.witness.decide(p, "response", "x");
+    await a.witness.decide(p, "response", h("x"));
     await server.restoreDump("early.dump");
     // The server never stopped, so only the history shows it.
-    await expect(a.witness.decide(p, "response", "second")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(a.witness.decide(p, "response", h("second"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(a.witness.status).toMatch(/halted/);
     expect(await server.sql("SELECT decision FROM canon_witness.payments")).toEqual([{ decision: null }]);
     // A new instance sees it by our copy.
@@ -232,7 +243,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await active(a);
     const [p, q, r] = [payment(), payment(), payment()];
     for (const x of [p, q, r]) await a.witness.register(x, true);
-    for (const x of [q, r]) await a.witness.decide(x, "response", "x");
+    for (const x of [q, r]) await a.witness.decide(x, "response", h("x"));
     await server.sql("DELETE FROM canon_witness.payments WHERE key = $1", [p.key]);
     await expect(a.witness.register(p, true)).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(a.witness.status).toMatch(/halted/);
@@ -240,7 +251,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const b = await client(server.url("api"), a.store);
     await active(b);
     await server.sql("UPDATE canon_witness.payments SET decision = NULL, content_hash = NULL WHERE key = $1", [q.key]);
-    await expect(b.witness.decide(q, "response", "again")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(b.witness.decide(q, "response", h("again"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     await b.witness.close();
     // Without the history entry the witness cannot tell, but our copy can.
     const c = await client(server.url("api"), a.store);
@@ -257,12 +268,14 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const p = payment();
     await a.witness.register(p, true);
     const copy = vi.spyOn(a.store, "copyWitness").mockRejectedValue(new Error("disk full"));
-    await expect(a.witness.decide(p, "response", "x")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
+    await expect(a.witness.decide(p, "response", h("x"))).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     copy.mockRestore();
     await active(a);
-    expect(await a.witness.decide(p, "response", "y")).toMatchObject({ contentHash: "x" });
+    // The first text was only proposed. The second is the one that was decided, and there is no other.
+    expect(await a.witness.decide(p, "response", h("y"))).toMatchObject({ contentHash: h("y") });
+    expect(await a.witness.decide(p, "response", h("x"))).toMatchObject({ contentHash: h("y") });
     expect((await a.witness.identity()).epoch).toBe(epoch);
-    expect((await a.store.witnessedAbout(p.key)).map((e) => e.kind)).toEqual(["register", "decide"]);
+    expect((await a.store.witnessedAbout(p.key)).map((e) => e.kind)).toEqual(["register", "propose", "propose", "fact", "decide"]);
   }, 30_000);
 
   it("a clock that jumps, as in a restored machine, forces a cold start", async () => {
@@ -274,7 +287,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const real = performance.now.bind(performance);
     vi.spyOn(performance, "now").mockImplementation(() => real() - 20_000);
     await until(async () => (await a.witness.identity().catch(() => ({ epoch }))).epoch !== epoch);
-    expect(await a.witness.decide(p, "response", "x")).toMatchObject({ decision: null, held: "cold start" });
+    expect(await a.witness.decide(p, "response", h("x"))).toMatchObject({ decision: null, held: "cold start" });
   }, 30_000);
 
   it("refuses to work while its clock and ours differ by more than 30 seconds", async () => {
@@ -295,7 +308,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await a.witness.register(undecided, true);
     await server.dump("before.dump");
     for (const p of [decided, lost]) await a.witness.register(p, true);
-    await a.witness.decide(decided, "response", "x");
+    await a.witness.decide(decided, "response", h("x"));
     await a.witness.close();
     await server.restoreDump("before.dump");
     const known = await signedCopy((after) => a.store.witnessEntries(after, 5_000));
@@ -317,7 +330,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const b = await client(server.url("api"), a.store);
     await active(b);
     await expect(b.witness.identity()).rejects.toMatchObject({ message: expect.stringMatching(/unavailable until/) });
-    expect(await b.witness.register(decided, false)).toMatchObject({ decision: "response", contentHash: "x" });
+    expect(await b.witness.register(decided, false)).toMatchObject({ decision: "response", contentHash: h("x") });
     for (const p of [lost, undecided]) for (const d of ["refund", "void"] as const) expect(await b.witness.decide(p, d, null)).toMatchObject({ decision: null, held: "quarantine" });
     // One second either side of the boundary. A longer validity than 900 seconds never works.
     await server.sql("UPDATE canon_witness.state SET min_valid_before = $1", [now() + 800]);
@@ -338,10 +351,10 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const p = payment();
     await a.witness.register(p, true);
     await server.dump("cli.dump");
-    await a.witness.decide(p, "response", "x");
+    await a.witness.decide(p, "response", h("x"));
     await a.witness.close();
     const as = (who: string, ...args: string[]) => spawnCli("witness", args, { WITNESS_OPERATOR_URL: server.url(who), DATABASE_URL: file, ...operatorEnv(who, list) });
-    expect(JSON.parse((await as("alice", "status")).output)).toMatchObject({ ourCopy: "agrees", seq: "4", undecided: "0", pending: [] });
+    expect(JSON.parse((await as("alice", "status")).output)).toMatchObject({ ourCopy: "agrees", seq: "6", undecided: "0", pending: [] });
     const asked = await as("alice", "confirm");
     const id = /approve (\d+)/.exec(asked.output)?.[1] as string;
     expect(await as("alice", "approve", id)).toMatchObject({ code: 1, output: expect.stringMatching(/another person/) });
@@ -355,6 +368,6 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     expect(await as("bob", "approve", go)).toMatchObject({ code: 0 });
     const b = await client(server.url("api"), store);
     await active(b);
-    expect(await b.witness.register(p, false)).toMatchObject({ decision: "response", contentHash: "x" });
+    expect(await b.witness.register(p, false)).toMatchObject({ decision: "response", contentHash: h("x") });
   }, 60_000);
 });

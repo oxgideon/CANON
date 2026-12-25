@@ -2,12 +2,11 @@
  * Pays for a call with the real USDG contract, on a private local copy of Robinhood Chain, then checkpoints the
  * receipt. Reads mainnet but sends nothing to it: every transaction stays in the local copy.
  */
-import { DEFAULT_EQUITIES, type OperatorList, createChain, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
+import { DEFAULT_EQUITIES, type OperatorList, REVIEWED_USDG_CODE, claimOf, createChain, judge, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { type Address, type Hex, concat, createWalletClient, erc20Abi, http, toEventSelector } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { loadConfig } from "../src/config.js";
-import { proveTaken } from "../src/late.js";
 import { Refunds } from "../src/refunds.js";
 import { USDG, accounts, key, signPayment, startApi, startChain } from "./harness.js";
 
@@ -32,13 +31,19 @@ try {
   await chain.test.waitForTransactionReceipt({ hash: await wallet.writeContract({ address: USDG, abi: erc20Abi, functionName: "transfer", args: [accounts.payer.address, 1_000_000n] }) });
 
   api = await startApi({
-    RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4),
+    RPC_URL: chain.rpcUrl, HTTP_TIMEOUT_MS: "30000", X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4),
     REGISTRY_ADDRESS: chain.registry,
   });
   const url = `${api.url}/v1/quote?symbol=AAPL`;
   const unpaid = await fetch(url);
   ensure(unpaid.status === 402, `expected 402, got ${unpaid.status}: ${await unpaid.clone().text()}`);
   const required = decodePaymentRequiredHeader(unpaid.headers.get("payment-required") ?? "");
+  // A copy fetches what it needs from the public node, once, and that can take longer than a payment is waited for. So
+  // everything that a transfer needs is fetched first, with a transfer that is then undone.
+  const before = await chain.test.snapshot();
+  const { authorization, signature } = (await signPayment(required)).payload.payload;
+  await chain.send("MockUSDG", "MockUSDG", USDG, "transferWithAuthorization", [authorization.from, authorization.to, BigInt(authorization.value), BigInt(authorization.validAfter), BigInt(authorization.validBefore), authorization.nonce, signature]);
+  await chain.test.revert({ id: before });
   const { payload: payment, retrievalNonce } = await signPayment(required);
   const headers = { "payment-signature": encodePaymentSignatureHeader(payment), "x-canon-retrieval-nonce": retrievalNonce as string };
 
@@ -61,10 +66,12 @@ try {
   const claimed = (await api.store.findPayment({ authorizationKey: `eip155:4663:${USDG}:${accounts.payer.address}:${payment.payload.authorization.nonce}`.toLowerCase() }))!;
   // The same node twice: this checks the real contract's events, and not that two providers agree.
   const both = [0, 1].map(() => createChain({ ...settings, rpcUrl: chain.rpcUrl }));
-  const late = await proveTaken(both, claimed);
-  ensure(late.status === "proven" && late.evidence.transactionHash === body.attestation.paymentTransactionHash && late.evidence.logIndex === claimed.transferLogIndex, `the payment cannot be proven afterwards: ${JSON.stringify(late)}`);
-  ensure((await proveTaken(both, { ...claimed, amountUnits: "1" })).status === "elsewhere", "another amount was proven as well");
-  console.log("ok    Late registration: the real contract's events are the evidence that it needs");
+  const looked = (amountUnits: string) => judge(both, claimOf(claimed.authorizationKey, [claimed.payer, claimed.asset, claimed.payTo, amountUnits].join().toLowerCase(), claimed.validBefore)!, { code: REVIEWED_USDG_CODE });
+  const seen = await looked(claimed.amountUnits);
+  ensure(seen.is === "paid" && seen.final && !seen.late && seen.place.transactionHash === body.attestation.paymentTransactionHash && seen.place.logIndex === claimed.transferLogIndex, `the payment cannot be proven afterwards: ${JSON.stringify(seen)}`);
+  const lied = await looked("1");
+  ensure(lied.is === "other" && lied.units === claimed.amountUnits, `another amount was registered, and the chain is read as ${JSON.stringify(lied)}`);
+  console.log("ok    Payment checker: the real contract has the code that was reviewed, its events prove the payment, and a false amount is noticed");
 
   const { feeVault, usdgFees } = (await (await fetch(`${api.url}/v1/stats`)).json()) as { feeVault: { status: string; collected: { units: string }; unrouted: { units: string } }; usdgFees: { units: string } };
   ensure(feeVault.status === "ok" && feeVault.collected.units === usdgFees.units && feeVault.unrouted.units === usdgFees.units, `fee accounting does not match: ${JSON.stringify({ feeVault, usdgFees })}`);
@@ -186,7 +193,7 @@ try {
   const config = loadConfig({ NODE_ENV: "test", RPC_URL: chain.rpcUrl, X402_PAY_TO: due.payTo });
   const small = (address: string) => address.toLowerCase() as Hex;
   const current = { deployment: answers.deployment, chainId: config.chain.chainId, terms: { vaults: [small(due.payTo)], assets: [small(due.asset)], refundWallet: small(multisig) }, rpc: { providers: [], level: 0, until: 0, record: null } } as unknown as OperatorList;
-  const agreed = { current, refund: () => ["a", "b"], refunds: [], wallets: [{ address: small(multisig), since: 0 }] };
+  const agreed = { current, refund: () => ["a", "b"], refunds: [], vaults: [small(due.payTo)], wallets: [{ address: small(multisig), since: 0 }] };
   const refunds = new Refunds(config, createChain(config.chain), api.store, async () => [answers] as never, agreed);
   const { typed } = await refunds.prepare(due.id);
   const refundCall = await refunds.sign(due.id, concat(await Promise.all(owners.slice(0, 2).map((o) => o.signTypedData(typed)))));

@@ -41,7 +41,7 @@ export const readSigned = async (query: Query, after: number): Promise<SignedEnt
 export const readLists = async (query: Query): Promise<Map<number, string>> =>
   new Map(((await query("SELECT * FROM canon_witness.operator_lists()")) as { version: string; document: string }[]).map(({ version, document }) => [Number(version), document]));
 
-const SIGNED = ["confirm", "release", "refund", "close", "resume", "import", "disprove", "list", "start", "recover"];
+const SIGNED = ["confirm", "release", "refund", "close", "void", "resume", "import", "disprove", "list", "start", "recover"];
 export const isSigned = ({ kind }: Pick<WitnessEntry, "kind">) => SIGNED.includes(kind);
 const LISTS = ["list", "start", "recover"];
 
@@ -73,8 +73,12 @@ export class Operators {
   #opened = 0;
   /** Refunds that two operators approved, and what they arrived at. Those of a key that was revoked since are gone. */
   #refunds: { key: string; content: string; persons: string[]; seq: number }[] = [];
+  /** What two operators proposed about a payment, which the checker can confirm. */
+  readonly #wanted = new Map<string, { data: string; persons: string[]; seq: number }>();
   /** Every wallet that refunds could be paid from, and when it came to be the one. */
   readonly wallets: { address: Address; since: number }[] = [];
+  /** Every list, and when it came into force, in seconds. */
+  readonly lists: { list: OperatorList; since: number }[] = [];
 
   get suspended(): string[] {
     return [...this.#suspended];
@@ -89,6 +93,9 @@ export class Operators {
     const last = past.last.get(key) ?? 0;
     past.note(entry);
     if (kind === "open") this.#opened = seq;
+    if (kind === "decide") this.#wanted.delete(key);
+    // Before there were lists, a login was enough.
+    if (kind === "close" && !this.current) this.#wanted.set(key, { data: "refund ", persons: [], seq });
     if (kind === "suspend") {
       if (data !== String(this.current?.version) || !this.current?.operators.some(({ person }) => person === key)) return `${key} was suspended, and is not on the list of operators`;
       this.#suspended.add(key);
@@ -103,7 +110,7 @@ export class Operators {
     const made = kind === "import" ? Number(data.split(" ")[1]) : 0;
     if (EXACT_ACTIONS.includes(kind) && message.seq !== seq - 1 - made) return "the history had changed since it was signed";
     if (kind === "confirm" && this.#opened > message.seq) return "the API had started again since it was signed";
-    if (["release", "close", "disprove"].includes(kind) && last > message.seq) return "something had happened to the payment since it was signed";
+    if (["release", "close", "void", "disprove"].includes(kind) && last > message.seq) return "something had happened to the payment since it was signed";
     if (kind === "import" && message.content !== `0x${key}`) return "other records were signed";
 
     let next: OperatorList | undefined;
@@ -128,12 +135,15 @@ export class Operators {
     if (problem) return problem;
     this.#used.add(message.requestId);
     if (kind === "refund") this.#refunds.push({ key, content: message.content, persons: Object.keys(signatures).sort(), seq });
+    if (kind === "close" || kind === "void") this.#wanted.set(key, { data: kind === "close" ? "refund " : "void ", persons: Object.keys(signatures), seq });
     if (next) {
       this.current = next;
+      this.lists.push({ list: next, since: at });
       this.#hashes.set(next.version, contentHash(listText(next)));
       this.#suspended = new Set();
       for (const r of next.revoked.filter(({ version }) => version === next?.version)) {
         this.revokedBy = next.version;
+        for (const [key, { persons, seq: made }] of this.#wanted) if (made > r.seq && persons.includes(r.person)) this.#wanted.delete(key);
         this.#refunds = this.#refunds.filter(({ persons, seq: made }) => made <= r.seq || !persons.includes(r.person));
       }
       const wallet = next.terms.refundWallet;
@@ -142,10 +152,21 @@ export class Operators {
     return null;
   }
 
+  /** Where payments to CANON could have gone, ever. */
+  get vaults(): Address[] {
+    return [...new Set(this.lists.flatMap(({ list }) => list.terms.vaults))];
+  }
+  /** What a payer could have been asked for, from that time on. */
+  pricesSince(time: number, endpoint: string): bigint[] {
+    const before = this.lists.findLastIndex(({ since }) => since <= time);
+    return this.lists.slice(Math.max(before, 0)).flatMap(({ list }) => allowedPrices(list, endpoint));
+  }
+
   /** Who approved the refund of a payment, with exactly this content. */
   refund(key: string, content: Hex): string[] | null {
     return this.#refunds.findLast((r) => r.key === key && r.content === content)?.persons ?? null;
   }
+  wanted = (key: string): string | undefined => this.#wanted.get(key)?.data;
   get refunds(): readonly { key: string }[] {
     return this.#refunds;
   }
@@ -297,14 +318,14 @@ export function chainTrust({ env, chain }: Config, list: OperatorList, now = Dat
 /** Why this API's settings are not what two operators agreed to, or null. */
 export function settingsProblem({ env, chain, prices }: Config, list: OperatorList): string | null {
   const { terms } = list;
+  if (!terms.checker) return "the operators have approved no key for the payment checker";
   if (list.chainId !== chain.chainId) return `the list of operators is for chain ${list.chainId}`;
   if (!env.X402_PAY_TO || !terms.vaults.includes(env.X402_PAY_TO.toLowerCase() as Hex)) return "X402_PAY_TO is not a vault that the operators approved";
   if (!terms.assets.includes(chain.usdg.toLowerCase() as Hex)) return "USDG_ADDRESS is not a token that the operators approved";
   for (const [endpoint, price] of Object.entries(prices)) if (allowedPrices(list, endpoint)[0] !== price) return `the price of ${endpoint} is not the one that the operators approved`;
   if (env.TIER_DISCOUNT_BPS.join() !== terms.discountsBps.join()) return "TIER_DISCOUNT_BPS is not what the operators approved";
   if (env.NODE_ENV === "production") {
-    const companies = [env.RPC_URL, env.RPC_URL_SECOND].map((url) => url && companyOf(list, url));
-    if (!companies[0] || !companies[1] || companies[0] === companies[1]) return "RPC_URL and RPC_URL_SECOND have to be served by two companies on the list of operators";
+    if (!companyOf(list, env.RPC_URL)) return "RPC_URL has to be served by a company on the list of operators";
   }
   return null;
 }

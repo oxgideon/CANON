@@ -23,7 +23,7 @@ const SKEW = 60;
 export const ZERO_HASH: Hex = `0x${"0".repeat(64)}`;
 
 /** What two operators can approve, and what is signed only to start or recover their list. */
-export const ACTIONS = ["confirm", "release", "refund", "close", "resume", "import", "disprove", "list", "start", "recover"] as const;
+export const ACTIONS = ["confirm", "release", "refund", "close", "void", "resume", "import", "disprove", "list", "start", "recover"] as const;
 export type Action = (typeof ACTIONS)[number];
 /** These need the history to be exactly the one that was signed. */
 export const EXACT_ACTIONS: readonly string[] = ["resume", "import", "list", "start", "recover"];

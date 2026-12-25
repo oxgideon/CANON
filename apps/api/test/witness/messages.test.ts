@@ -7,7 +7,7 @@ import { type World, createWorld, stopBeforeRegistering, until } from "./world.j
 // M-2a, for what only the witness can cause: it cannot be reached, or CANON restarted in the middle of a payment.
 let world: World;
 beforeAll(async () => void (world = await createWorld()), 90_000);
-afterAll(() => world?.close());
+afterAll(() => world?.close(), 60_000);
 afterEach(async () => {
   vi.restoreAllMocks();
   await world.stopAll();

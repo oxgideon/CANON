@@ -21,7 +21,7 @@ import { type PaymentView, view, withPayment } from "./payment-state.js";
 import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, isPayer, registration } from "./payments.js";
 import { type Fate, refundFate, refundNonce } from "./refunds.js";
 import { PriorityScheduler } from "./scheduler.js";
-import { type Decider, PrimaryDecider, type Standing, Witness, localSigner, remoteSigner } from "./witness.js";
+import { type Decider, PrimaryDecider, type Standing, Witness, localSigner, remoteChecker, remoteSigner } from "./witness.js";
 
 export interface Endpoint {
   method: "GET" | "POST";
@@ -117,19 +117,24 @@ export class CanonService {
   readonly #quotes: ReturnType<typeof createQuoteReader>;
   readonly #http: HttpOptions;
   readonly #parser = createParser();
+  /** Signs what nobody paid for. Whoever steals it can make no response that passes for a paid one. */
+  readonly #freeSigner: LocalAccount;
 
   constructor(
     readonly config: Config,
     readonly store: Store,
+    /** Signs paid responses. */
     readonly signer: LocalAccount,
     readonly log: FastifyBaseLogger,
   ) {
     const { env } = config;
     this.chain = createChain(config.chain);
+    this.#freeSigner = env.FREE_SIGNER_PRIVATE_KEY ? privateKeyToAccount(env.FREE_SIGNER_PRIVATE_KEY) : signer;
     this.access = new AccessControl(config, this.chain);
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
     const decider: Decider = env.WITNESS_DATABASE_URL ? new Witness(env.WITNESS_DATABASE_URL, store, log, env.NODE_ENV === "production", { pin: parsePin(env.OPERATOR_LIST as string) as Pin, problem: (list) => settingsProblem(config, list), trust: (list) => chainTrust(config, list),
-      signer: env.HISTORY_PRIVATE_KEY ? localSigner(privateKeyToAccount(env.HISTORY_PRIVATE_KEY)) : remoteSigner(env.HISTORY_SIGNER_URL as string, env.HISTORY_SIGNER_TOKEN) }) : new PrimaryDecider(store);
+      signer: env.HISTORY_PRIVATE_KEY ? localSigner(privateKeyToAccount(env.HISTORY_PRIVATE_KEY)) : remoteSigner(env.HISTORY_SIGNER_URL as string, env.HISTORY_SIGNER_TOKEN),
+      checker: remoteChecker(env.CHECKER_URL as string, env.CHECKER_TOKEN as string) }) : new PrimaryDecider(store);
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) log.warn("WITNESS_DATABASE_URL is not set: restoring the database could undo decisions about payments");
     this.payments = new PaymentGate(config, this.chain, store, decider, log);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
@@ -213,8 +218,9 @@ export class CanonService {
 
   /** Never deliver, count as verified or charge for anything a client's own check would reject. */
   async #signed(payload: CanonicalPayload, nonce: string, payment: AttestationInput["payment"], issuedAt = Date.now()): Promise<CanonicalEnvelope> {
-    const envelope = await signEnvelope(payload, { chainId: this.config.chain.chainId, ttlSeconds: this.config.env.ENVELOPE_TTL_SECONDS, nonce, payment, now: new Date(issuedAt) }, this.signer);
-    const check = await verifyCanonicalEnvelope(JSON.parse(JSON.stringify(envelope)), this.signer.address);
+    const signer = payment ? this.signer : this.#freeSigner;
+    const envelope = await signEnvelope(payload, { chainId: this.config.chain.chainId, ttlSeconds: this.config.env.ENVELOPE_TTL_SECONDS, nonce, payment, now: new Date(issuedAt) }, signer);
+    const check = await verifyCanonicalEnvelope(JSON.parse(JSON.stringify(envelope)), signer.address);
     if (!check.valid) throw new Error(`self-verification failed: ${check.reason}`);
     return envelope;
   }
@@ -314,7 +320,7 @@ export class CanonService {
     const now = await this.store.findPayment({ id: row.id });
     if (now?.status !== "settled" || (now.transactionHash !== row.transactionHash && !tries)) throw new Error("the payment changed while its response was being signed");
     if (now.transactionHash !== row.transactionHash) return this.#signPaid(now, record, tries - 1);
-    return this.#follow(row, await this.payments.decider.decide(registration(row), "response", hash), record);
+    return this.#follow(row, await this.payments.decider.decide(registration(row), "response", hash, envelope), record);
   }
 
   /** Brings our own records in line with the decision. */
@@ -397,14 +403,17 @@ export class CanonService {
     };
     const correction = JSON.stringify(await signAttestation(call.endpoint, unsigned, this.signer));
     const hash = createHash("sha256").update(correction).digest("hex");
-    const decided = await this.payments.decider.correct(payment.authorizationKey, payment.transactionHash as string, hash);
+    const decided = await this.payments.decider.correct(payment.authorizationKey, payment.transactionHash as string, hash, { endpoint: call.endpoint, attestation: correction });
     if (decided.hash !== hash) return this.log.error({ payment: payment.id, decided }, "another correction is already on record for this payment");
     await this.store.recordCorrection(payment.id, correction);
   }
 
   /** Answers three separate questions: is the envelope authentic, was it paid for, and is it anchored onchain. */
   async verify(input: unknown) {
-    const { envelope, expectedSigner = this.signer.address } = verifyInput.parse(input);
+    const { envelope, expectedSigner: wanted } = verifyInput.parse(input);
+    // Which of the two it has to be follows from whether it names a payment.
+    const isPaid = (envelope as { attestation?: { paymentTransactionHash?: unknown } }).attestation?.paymentTransactionHash;
+    const expectedSigner = wanted ?? (isPaid ? this.signer : this.#freeSigner).address;
     const signature: VerificationResult = await verifyCanonicalEnvelope(envelope, expectedSigner);
     // The signature covers the hash, nonce and payment, so it identifies one receipt. Two receipts can share a payload.
     const known = signature.checks.signature ? await this.store.findReceipt({ signature: (envelope as unknown as CanonicalEnvelope).attestation.signature }) : null;
@@ -502,7 +511,7 @@ export class CanonService {
     ]);
     return {
       name: "CANON", schemaVersion: SCHEMA_VERSION,
-      signer: { address: this.signer.address, authorizedOnchain: authorized },
+      signer: { address: this.signer.address, authorizedOnchain: authorized, free: this.#freeSigner.address },
       signing: { canonicalization: "RFC 8785", hash: "keccak256", scheme: "EIP-712", domain: attestationDomain(chain.chainId), types: ATTESTATION_TYPES, primaryType: "CanonAttestation" },
       chain: { id: chain.chainId, name: "Robinhood Chain", explorerUrl: chain.explorerUrl },
       payments: {

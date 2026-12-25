@@ -145,6 +145,20 @@ describe("what the API makes of an approval", () => {
     expect(await pin(3, pinOf(third).hash)).toBeNull();
   });
 
+  it("knows every vault there ever was, and each price from the time that a payer could have been asked for it", async () => {
+    const b = await book();
+    const vault = accounts.stranger.address.toLowerCase() as Hex;
+    const second = next({ terms: { ...first.terms, vaults: [vault], prices: { ...first.terms.prices, "/v1/quote": "7000" } } });
+    const later = seconds() + 1_800;
+    await b.list(second, "list", undefined, b.message("list", "2", { content: pinOf(second).hash }), { at: later });
+    const { problem, operators } = await b.check();
+    expect(problem).toBeNull();
+    expect(operators.vaults).toEqual([...first.terms.vaults, vault]);
+    expect(operators.pricesSince(later - 60, "/v1/quote")).toEqual(expect.arrayContaining([5000n, 7000n]));
+    expect(operators.pricesSince(later, "/v1/quote")).toContain(7000n);
+    expect(operators.pricesSince(later, "/v1/quote")).not.toContain(5000n);
+  });
+
   it("forgets a refund that a revoked key approved after it was last trusted, and no other", async () => {
     const b = await book();
     const refund = (target: string, who: string[]) => b.approve(b.message("refund", target, { content: h(5) }), who);
@@ -162,6 +176,22 @@ describe("what the API makes of an approval", () => {
     const second = next({ operators: first.operators.slice(0, 2), revoked: [gone("carol", seq, head)] });
     await b.list(second, "list", undefined, b.message("list", "2", { content: pinOf(second).hash }));
     expect(await agreed()).toEqual([["alice", "carol"], null, ["alice", "bob"]]);
+  });
+
+  it("forgets what a revoked key proposed to the checker after it was last trusted, and no other proposal", async () => {
+    const b = await book();
+    await b.approve(b.message("close", "k"), ["alice", "carol"]);
+    const { seq, head } = b.at;
+    await b.approve(b.message("close", "k2"), ["alice", "carol"]);
+    const wanted = async () => {
+      const { operators, problem } = await b.check();
+      expect(problem).toBeNull();
+      return ["k", "k2"].map((k) => operators.wanted(k));
+    };
+    expect(await wanted()).toEqual(["refund ", "refund "]);
+    const second = next({ operators: first.operators.slice(0, 2), revoked: [gone("carol", seq, head)] });
+    await b.list(second, "list", undefined, b.message("list", "2", { content: pinOf(second).hash }));
+    expect(await wanted()).toEqual(["refund ", undefined]);
   });
 
   it("an operator's command goes on only if all of it is in order", async () => {
@@ -236,8 +266,8 @@ describe("what the approved list says about an API", () => {
     expect(await problem({ PRICE_QUOTE: "0.01" })).toMatch(/the price of/);
     expect(await problem({ TIER_DISCOUNT_BPS: "0,0,0,9999" })).toMatch(/TIER_DISCOUNT_BPS/);
     expect(await problem(production)).toBeNull();
-    expect(await problem({ ...production, RPC_URL_SECOND: "https://three.test" })).toMatch(/two companies/);
-    expect(await problem(production, { providers: [{ company: "one", hosts: ["one.test", "two.test"] }] })).toMatch(/two companies/);
+    expect(await problem({ ...production, RPC_URL: "https://three.test" })).toMatch(/a company on the list/);
+    expect(await problem({}, {}, { checker: null })).toMatch(/no key for the payment checker/);
     expect(settingsProblem(loadConfig(base), { ...(await list()), chainId: 1 })).toMatch(/for chain 1/);
     expect(USDG.toLowerCase()).toBe((await list()).terms.assets[0]);
     expect([parsePin("1:0x12"), parsePin(`0:0x${"1".repeat(64)}`), parsePin(`x1:0x${"1".repeat(64)}`)]).toEqual([null, null, null]);

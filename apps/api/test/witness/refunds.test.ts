@@ -1,19 +1,20 @@
 // Refunds, through the real commands, with a mock multisig and USDG stand-in on a local chain. No real multisig has been tested.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { TRANSFER_WITH_AUTHORIZATION, randomNonce } from "@canon/core";
+import { REVIEWED_USDG_CODE, TRANSFER_WITH_AUTHORIZATION, randomNonce, usdgCode } from "@canon/core";
 import { eq } from "drizzle-orm";
 import { type Hex, concat, createWalletClient, encodeFunctionData, http, pad } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config.js";
 import { usdgAbi } from "../../src/contracts.js";
-import { REVIEWED_USDG_CODE, Refunds, refundNonce, usdgCode } from "../../src/refunds.js";
+import { Refunds, refundNonce } from "../../src/refunds.js";
 import { type Api, USDG, accounts, key } from "../harness.js";
 import { type Payment } from "../attacks/client.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS } from "./cluster.js";
 import { approve, operatorEnv, request } from "./operators.js";
-import { type World, createWorld } from "./world.js";
+import { type World, createWorld, until } from "./world.js";
+import { standIn } from "./stand-in.js";
 
 const PRICE = 2000n;
 describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
@@ -30,7 +31,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     code = await usdgCode(api.service.chain.client, USDG);
   }, 90_000);
   afterEach(() => void vi.restoreAllMocks());
-  afterAll(() => world?.close());
+  afterAll(() => world?.close(), 60_000);
 
   const envFor = (who: string): Record<string, string> => ({
     NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL as string, DATABASE_URL: world.primary.url(), WITNESS_OPERATOR_URL: world.witness.url(who), TEST_USDG_CODE: code, ...operatorEnv(who, world.list),
@@ -53,8 +54,8 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     const { id } = await row(p);
     const number = /approve (\d+)/.exec(await ok("alice", "refunds", ["close", id]))![1] as string;
     await ok("bob", "witness", ["approve", number]);
-    for (let i = 0; i < 2; i++) await api.service.maintain();
-    expect((await row(p)).status).toBe("refund_due");
+    // The checker looks in its own time.
+    await until(async () => (await api.service.maintain(), (await row(p)).status), (status) => status === "refund_due");
     return { p, id };
   };
   const agree = async (id: string) => {
@@ -160,7 +161,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds", () => {
     const attempt = (change: Record<string, string>, code_: Hex = code, client = "anvil/v1", from: string = wallet) => {
       const context = Object.assign(Object.create(api.service.chain), { client: Object.assign(Object.create(api.service.chain.client), { request: async (r: { method: string }) => (r.method === "web3_clientVersion" ? client : api.service.chain.client.request(r as never)) }) });
       const config = loadConfig({ NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL, ...change });
-      return new Refunds(config, context, api.store, (text, values) => world.witness.sql(text, values, "alice") as never, { current: { ...world.list, terms: { ...world.list.terms, refundWallet: from.toLowerCase() as Hex } }, refund: () => null, refunds: [], wallets: [] }, code_).prepare("none").then(() => "allowed", (e: Error) => e.message);
+      return new Refunds(config, context, api.store, (text, values) => world.witness.sql(text, values, "alice") as never, { current: { ...world.list, terms: { ...world.list.terms, refundWallet: from.toLowerCase() as Hex } }, refund: () => null, refunds: [], vaults: [], wallets: [] }, code_).prepare("none").then(() => "allowed", (e: Error) => e.message);
     };
     expect(await attempt({})).toMatch(/No payment/); // Everything before that was in order.
     expect(await attempt({}, code, "nitro/v3.14.0")).toMatch(/disabled outside a local test chain/);
@@ -198,7 +199,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
     await world.primary.sql("CREATE ROLE alice LOGIN IN ROLE canon_operator; CREATE ROLE bob LOGIN IN ROLE canon_operator");
   }, 90_000);
   afterEach(() => void vi.restoreAllMocks());
-  afterAll(() => world?.close());
+  afterAll(() => world?.close(), 60_000);
 
   const run = (who: string, command: string, args: string[], env: Record<string, string> = {}) => spawnCli(command, args, {
     NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL as string, DATABASE_URL: world.primary.url(who), WITNESS_OPERATOR_URL: world.witness.url(who), TEST_USDG_CODE: code, ...operatorEnv(who, world.list), ...env,
@@ -222,8 +223,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
   const due = async () => {
     const { id } = await unanswered();
     await ok("bob", "witness", ["approve", numberIn(await ok("alice", "refunds", ["close", id]))]);
-    for (let i = 0; i < 2; i++) await api.service.maintain();
-    expect((await row(id)).status).toBe("refund_due");
+    await until(async () => (await api.service.maintain(), (await row(id)).status), (status) => status === "refund_due");
     return row(id);
   };
 
@@ -245,9 +245,9 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
   it.each<[string, { payTo?: Hex; asset?: Hex; moved?: [Hex | "vault", bigint] }, RegExp]>([
     ["went to somebody else's address", { payTo: secrets.vault, moved: [secrets.vault, PRICE] }, /not a vault of CANON/],
     ["was never made", {}, /No finalized block has this payment/],
-    ["was made to somebody else, although the record names the vault", { moved: [secrets.vault, PRICE] }, /shows something else.*2000 units to/],
-    ["was smaller than the record says", { moved: ["vault", 1n] }, /shows something else.*1 units to/],
-    ["was larger than the record says", { moved: ["vault", PRICE + 1n] }, /shows something else.*2001 units to/],
+    ["was made to somebody else, although the record names the vault", { moved: [secrets.vault, PRICE] }, /not a vault of CANON/],
+    ["was smaller than the record says", { moved: ["vault", 1n] }, /says something else than the witness and the chain|your own look gives something else/],
+    ["was larger than the record says", { moved: ["vault", PRICE + 1n] }, /says something else than the witness and the chain|your own look gives something else/],
     ["was made in another token", { asset: accounts.oracle.address }, /not made in/],
   ])("an API that was taken over gets nobody to refund a payment that %s", async (_, { payTo = world.chain.vault, asset = USDG, moved }, why) => {
     const nonce = randomNonce() as Hex;
@@ -259,7 +259,16 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
     const known = { key: authorizationKey, validBefore, payer: accounts.payer.address, asset, payTo, amountUnits: String(PRICE) };
     expect(await api.service.payments.decider.register(known, true)).toMatchObject({ held: null });
     await world.witness.sql("UPDATE canon_witness.history SET at = now() - interval '31 days' WHERE key = $1", [authorizationKey]); // And it waits.
-    expect(await api.service.payments.decider.decide(known, "refund", null)).toMatchObject({ decision: "refund" });
+    // The checker finds the truth, and without it an API does not even get a decision. Money that did come in goes back.
+    const arrived = moved?.[0] === "vault";
+    if (!arrived) await world.stopChecker(); // What an honest one says about these is in checker.test.ts.
+    expect(await api.service.payments.decider.decide(known, "refund", null)).toMatchObject({ decision: arrived ? "refund" : null });
+    if (!arrived) {
+      await expect(request(world.sql, "refund", authorizationKey)).rejects.toThrow(/no refund was decided/);
+      // And now the checker is taken over as well: its login and its key say what the attacker likes.
+      await standIn((text, values, login) => world.witness.sql(text, values, login)).confirm(authorizationKey);
+      expect(await world.sql("SELECT decision FROM canon_witness.payments WHERE key = $1", [authorizationKey])).toEqual([{ decision: "refund" }]);
+    }
     const model = await unanswered();
     const id = randomUUID();
     await world.primary.sql("INSERT INTO payments SELECT (jsonb_populate_record(p, $1)).* FROM payments p WHERE id = $2", [
@@ -276,6 +285,13 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
     const [state] = await world.sql<{ deployment: string }>("SELECT deployment FROM canon_witness.status()", [], "alice");
     await api.store.startRefund({ paymentId: id, wallet, nonce: refundNonce(state!.deployment, authorizationKey), requestedBy: "alice", approvedBy: "bob", validBefore });
     await refused("alice", "refunds", ["sign", id, "0x11"]);
+    if (!arrived) await world.restartChecker();
+    else {
+      // What did come in is what can go back, once our own record says so too.
+      await world.primary.sql("UPDATE payments SET paid_units = $1 WHERE id = $2", [String(moved![1]), id]);
+      expect(await ok("alice", "refunds", ["request", id])).toMatch(/approve \d+/);
+    }
+    await world.ready(api);
   }, 60_000);
 
   it("refuses a payment whose payer or amount was changed in the primary database, or that asks for another wallet", async () => {
@@ -291,7 +307,7 @@ describe.skipIf(!HAS_CLUSTERS)("refunds that nobody is owed", () => {
     const elsewhere = await request(world.sql, "refund", genuine.authorizationKey, { content: `0x${"77".repeat(32)}` });
     expect(await run("bob", "witness", ["approve", elsewhere])).toMatchObject({ code: 1, output: expect.stringMatching(/your own look gives something else/) });
     // A vault is CANON's only while the list has it. Old ones stay in there.
-    const knows = (vaults: string[]) => new Refunds(loadConfig({ ...world.env, NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2) }), api.service.chain, api.store, (text, values) => world.witness.sql(text, values, "alice") as never, { current: { ...world.list, terms: { ...world.list.terms, vaults: vaults.map((v) => v.toLowerCase() as Hex) } }, refund: () => null, refunds: [], wallets: [] }, code).original(genuine.authorizationKey);
+    const knows = (vaults: string[]) => new Refunds(loadConfig({ ...world.env, NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2) }), api.service.chain, api.store, (text, values) => world.witness.sql(text, values, "alice") as never, { current: { ...world.list, terms: { ...world.list.terms, vaults: vaults.map((v) => v.toLowerCase() as Hex) } }, refund: () => null, refunds: [], vaults: [], wallets: [] }, code).original(genuine.authorizationKey);
     await expect(knows([accounts.oracle.address])).rejects.toThrow(/not a vault of CANON/);
     await expect(knows([accounts.oracle.address, world.chain.vault])).resolves.toMatchObject({ amountUnits: genuine.amountUnits });
     expect(await run("bob", "witness", ["approve", asked])).toMatchObject({ code: 0 });

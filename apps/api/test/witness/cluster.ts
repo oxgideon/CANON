@@ -107,10 +107,10 @@ export class Server {
   }
 }
 
-/** Installs the witness as DEPLOYMENT.md says, with a login for the API and for two people. */
+/** Installs the witness as DEPLOYMENT.md says, with a login for the API, for the checker and for three people. */
 export async function installWitness(server: Server, withStandby = false): Promise<void> {
   const { spawnCli } = await import("./cli.js");
   const { output, code } = await spawnCli("witness", ["install", ...(withStandby ? [] : ["--without-standby"])], { WITNESS_ADMIN_URL: server.url(), DATABASE_URL: ":memory:" });
   if (code) throw new Error(output);
-  await server.sql("CREATE ROLE api LOGIN IN ROLE canon_witness_api; CREATE ROLE alice LOGIN IN ROLE canon_witness_operator; CREATE ROLE bob LOGIN IN ROLE canon_witness_operator; CREATE ROLE carol LOGIN IN ROLE canon_witness_operator");
+  await server.sql("CREATE ROLE api LOGIN IN ROLE canon_witness_api; CREATE ROLE checker LOGIN IN ROLE canon_witness_checker; CREATE ROLE alice LOGIN IN ROLE canon_witness_operator; CREATE ROLE bob LOGIN IN ROLE canon_witness_operator; CREATE ROLE carol LOGIN IN ROLE canon_witness_operator");
 }

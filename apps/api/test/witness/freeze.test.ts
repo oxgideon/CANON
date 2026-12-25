@@ -10,6 +10,7 @@ import { GENESIS, readerOf, signedCopy } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { agree as together, approve, history, keys, operatorEnv, request, start } from "./operators.js";
+import { PARTIES, h } from "./stand-in.js";
 import { installV1, now, rawApi, sqlOn } from "./v1.js";
 
 type Entry = { kind: string; key: string; data: string };
@@ -44,7 +45,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     await sql("UPDATE canon_witness.state SET server = canon_witness._server()");
     list = await start(sql as never);
   });
-  afterAll(() => server?.destroy());
+  afterAll(() => server?.destroy(), 60_000);
 
   const at = async () => (await sql<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()", [], "alice"))[0]!;
   const freeze = (who = "alice") => sql("SELECT canon_witness.freeze($1, 'test')", [WITNESS_VERSION], who);
@@ -78,7 +79,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       const asked = await request(sql as never, action, target).catch(() => null);
       if (asked) await expect(approve(sql as never, asked, "alice")).rejects.toMatchObject({ code: "CW009" });
     }
-    for (const attempt of ["decide('a','b',1,'c',now(),'open','refund',NULL,1,'x')", "register('a','b',1,'c',now(),'k',1,'t',true,1,'x')", "_import('', 'alice')", "_append('decide','open','refund ','api')"])
+    for (const attempt of ["propose('a','b',1,'c',now(),'open','refund ',1,'x')", "confirm(7,1,'c','open',1,1,'x')", "state_fact(7,1,'c','open','paid_final','x',1,'x')", "record_late(7,1,'c','k',1,'t','0x',1,1,'0x',1,'0x')", "adopt(7,1,'c',1,'x')", "register('a','b',1,'c',now(),'k',1,'t',true,1,'x')", "_import('', 'alice')", "_append('decide','open','refund ','api')"])
       await expect(sql(`SELECT * FROM canon_witness.${attempt}`, [], "alice"), attempt).rejects.toThrow(/permission denied/);
     expect(await sql(DECISIONS)).toEqual(before);
     // Stopping twice says so, and adds nothing.
@@ -132,16 +133,17 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
   it("a forged import needs a second person who has the same forgery", async () => {
     const file = `file:${server.base}/${name}.db`;
     const store = await openStore(file);
-    const genuine = [registered("paid"), { kind: "decide", key: "paid", data: "response h" }];
+    const genuine = [registered("paid"), { kind: "propose", key: "paid", data: "response h" }, { kind: "decide", key: "paid", data: "response h", actor: "checker" }];
     await store.copyWitness(await history(list.deployment, genuine));
     const run = (who: string, db: string, ...args: string[]) => spawnCli("witness", args, { WITNESS_OPERATOR_URL: server.url(who, server.port, name), DATABASE_URL: db, ...operatorEnv(who, list) });
     await freeze();
     // Prepared by one operator: a payment that never was, with a decision for a refund.
     const forged = `${server.base}/${name}.txt`;
-    const forgery = [...genuine, registered("never"), { kind: "decide", key: "never", data: "refund " }];
-    for (const [account, unsigned] of [[keys.mallory, 0], [undefined, 4]] as const) {
-      writeFileSync(forged, (await signedCopy(readerOf(await history(list.deployment, forgery, account, unsigned)))).text);
-      expect(await run("alice", ":memory:", "import", "--from", forged)).toMatchObject({ code: 1, output: expect.stringMatching(/no key that operators approved signed them|the API never signed/) });
+    const forgery = [...genuine, registered("never"), { kind: "propose", key: "never", data: "refund " }, { kind: "decide", key: "never", data: "refund ", actor: "checker" }];
+    // By a key of their own for the API, for the checker, or for both, and by nobody.
+    for (const [account, unsigned, checker] of [[keys.mallory, 0], [undefined, 0, keys.mallory], [keys.mallory, 0, keys.mallory], [undefined, 6]] as const) {
+      writeFileSync(forged, (await signedCopy(readerOf(await history(list.deployment, forgery, account, unsigned, checker)))).text);
+      expect(await run("alice", ":memory:", "import", "--from", forged)).toMatchObject({ code: 1, output: expect.stringMatching(/no key that operators approved for the (API|checker) signed them|the API never signed/) });
     }
     // Without the commands, one operator gets this far. The other sees that their own copy has nothing of it.
     const id = await request(sql as never, "import", createHash("sha256").update(text(...forgery)).digest("hex"), { payload: text(...forgery) });
@@ -166,7 +168,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     await own.decide("corrected", "response", "h");
     await own.correct("corrected");
     const tx = `0x${"a".repeat(64)}`;
-    await own.change("register_late", "late", now() - 5000, "0xpayer,0xusdg,0xvault,5", tx, 1, 77, tx);
+    await own.checker.late("late", now() - 5000, "0xpayer,0xusdg,0xvault,5", [tx, 1, 77, tx]);
     await freeze();
     const known = await sql<Entry>("SELECT kind, key, data FROM canon_witness.history WHERE kind IN ('register', 'late', 'correct')");
     const data = (kind: string, key: string) => known.find((e) => e.kind === kind && e.key === key)!.data;
@@ -176,7 +178,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       ["another text", "decide\tanswered\tresponse other", /decided twice/],
       ["another correction", "correct\tcorrected\t0xelse hash-of-corrected", /corrected twice/],
       ["a correction without a response", "correct\topen\t0xmoved h", /no response to correct/],
-      ["other terms", `register\tanswered\t${data("register", "answered").replace("0xvault", "0xelse")}`, /other terms/],
+      ["other terms", `register\tanswered\t${data("register", "answered").replace(PARTIES.payTo, "0xelse")}`, /other terms/],
       ["another epoch", `register\tanswered\t${data("register", "answered").replace(/ \S+ /, " epoch-x ")}`, /other terms/],
       ["a late one as an ordinary one", "register\tlate\t1800000000 epoch-0 0xpayer,0xusdg,0xvault,5", /other terms/],
       ["other evidence", `late\tlate\t${data("late", "late").replace(" 77 ", " 78 ")}`, /other evidence/],
@@ -209,7 +211,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     const asked = await request(sql as never, "close", "closed");
     await expect(approve(sql as never, asked, "alice")).rejects.toMatchObject({ code: "CW009" });
     await approve(sql as never, asked);
-    expect(await own.decide("closed", "response", "h")).toMatchObject({ decision: null, held: "closed" });
+    expect(await own.propose("closed", `response ${h("h")}`)).toMatchObject({ decision: null, held: "closed" });
     expect(await own.decide("closed", "refund")).toMatchObject({ decision: "refund", held: null });
     // By the witness's clock, whatever the API or its database says.
     await sql("UPDATE canon_witness.history SET at = now() - interval '29 days 23 hours' WHERE key = 'old'");
@@ -223,6 +225,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     for (const key of ["young", "closed", "unknown"]) await expect(request(sql as never, "close", key)).rejects.toThrow(/closed already|not on record/);
     // The payment is undone after all, so nothing is owed.
     await agree("close", "undone");
+    await own.checker.never("undone");
     expect(await own.decide("undone", "void")).toMatchObject({ decision: "void" });
     await own.open(WITNESS_VERSION);
     await expect(request(sql as never, "close", "held")).rejects.toThrow(/is held/);
@@ -236,7 +239,9 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       const own = await api();
       await own.register(`r${i}`);
       const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-      const [decided] = await Promise.all([own.decide(`r${i}`, "response", "h").then((d) => d.decision as string, () => null), pause(i % 12).then(() => freeze())]);
+      await own.propose(`r${i}`, `response ${h("h")}`);
+      await own.checker.paid(`r${i}`);
+      const [decided] = await Promise.all([own.checker.force(`r${i}`).then(() => true, () => false), pause(i % 30).then(() => freeze())]);
       const [row] = await sql("SELECT decision, held FROM canon_witness.payments WHERE key = $1", [`r${i}`]);
       expect(row).toEqual(row!.decision ? { decision: "response", held: null } : { decision: null, held: "frozen" });
       if (decided) expect(row!.decision).toBe("response");
@@ -273,40 +278,44 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
   });
 
   /** Each attack is refused, and works once the one rule against it is taken away. Or the tests above would prove nothing. */
-  it.each<[string, string, string, string, () => Promise<unknown>]>([
-    ["nothing is decided while a payment is held", "decide", "p.held IS NULL AND", "true AND", async () => {
+  it.each<[string, [string, string, string][], () => Promise<unknown>]>([
+    ["nothing is decided while a payment is held", [["propose", "p.held IS NULL AND", "true AND"], ["confirm", "(p.held IS NOT NULL AND NOT (what = 'void' AND i.origin = 'operators'))", "false"]], async () => {
       const own = await api();
       await own.register("k");
       await own.open(WITNESS_VERSION);
-      return (await own.decide("k", "void")).decision === "void";
+      await own.propose("k", "void ");
+      await own.checker.never("k");
+      return own.checker.force("k");
     }],
-    ["a refund waits 30 days", "decide", "interval '30 days'", "interval '0 days'", async () => {
+    ["a refund waits 30 days", [["_overdue", "interval '30 days'", "interval '0 days'"]], async () => {
       const own = await api();
       await own.register("k");
       return (await own.decide("k", "refund")).decision === "refund";
     }],
-    ["what was given up is not answered", "decide", "AND NOT (p_decision = 'response' AND p.closed)", "", async () => {
+    ["what was given up is not answered", [["propose", "AND NOT (what = 'response' AND p.closed)", ""], ["confirm", "NOT p.closed AND never", "never"]], async () => {
       const own = await api();
       await own.register("k");
       await agree("close", "k");
-      return (await own.decide("k", "response", "h")).decision === "response";
+      await own.propose("k", `response ${h("h")}`);
+      await own.checker.paid("k");
+      return own.checker.force("k");
     }],
-    ["nothing begins while it is stopped", "open", "IF s.frozen THEN", "IF false THEN", async () => {
+    ["nothing begins while it is stopped", [["open", "IF s.frozen THEN", "IF false THEN"]], async () => {
       await freeze();
       return Boolean(await api());
     }],
-    ["the second person has the same records", "approve", "p_content IS DISTINCT FROM a.message->>'content'", "false", async () => {
+    ["the second person has the same records", [["approve", "p_content IS DISTINCT FROM a.message->>'content'", "false"]], async () => {
       await freeze();
       return Boolean(await approve(sql as never, (await propose(text(registered("k")))).id, "bob", "0xother"));
     }],
-    ["the history is the one that was looked at", "_fits", "AND s.seq <> p_seq", "AND false", async () => {
+    ["the history is the one that was looked at", [["_fits", "AND s.seq <> p_seq", "AND false"]], async () => {
       await freeze();
       const early = await request(sql as never, "resume");
       const { id, digest } = await propose(text(registered("k")));
       await approve(sql as never, id, "bob", `0x${digest}`);
       return Boolean(await approve(sql as never, early));
     }],
-    ["nothing happened to the payment since", "_fits", "IN ('release', 'close', 'disprove') AND EXISTS", "IS NULL AND EXISTS", async () => {
+    ["nothing happened to the payment since", [["_fits", "IN ('release', 'close', 'void', 'disprove') AND EXISTS", "IS NULL AND EXISTS"]], async () => {
       const own = await api();
       await own.register("k");
       await own.open(WITNESS_VERSION);
@@ -314,7 +323,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       await agree("release", "k");
       return Boolean(await approve(sql as never, early));
     }],
-    ["what an import leaves undecided is held", "approve", "SET held = 'quarantine'", "SET held = held", async () => {
+    ["what an import leaves undecided is held", [["approve", "SET held = 'quarantine'", "SET held = held"]], async () => {
       await freeze();
       const { id, digest } = await propose(text(registered("k")));
       await approve(sql as never, id, "bob", `0x${digest}`);
@@ -322,18 +331,28 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       const [row] = await sql("SELECT held FROM canon_witness.payments");
       return row!.held === null;
     }],
-  ])("the rule that %s is what stops the attack", async (_, fn, from, to, attack) => {
+  ])("the rule that %s is what stops the attack", async (_, rules, attack) => {
     const works = () => attack().catch((error) => {
       if (/^CW/.test(error.code)) return false;
       throw error;
     });
-    expect(await works()).toBe(false);
-    await sql("TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures");
+    const clean = async () => {
+    await sql("TRUNCATE canon_witness.payments, canon_witness.intents, canon_witness.facts, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures");
     await sql("UPDATE canon_witness.state SET seq = 0, head = $1, epoch = NULL, holder = NULL, lease_until = '-infinity', frozen = false", [GENESIS]);
     await start(sql as never);
-    const [{ source }] = (await sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace ORDER BY pronargs DESC", [fn])) as [{ source: string }];
-    expect(source.split(from)).toHaveLength(2);
-    await sql(source.replace(from, to));
+    };
+    expect(await works()).toBe(false);
+    await clean();
+    for (const [i, [fn, from, to]] of rules.entries()) {
+      // Where two rules guard against the same, either of them is enough.
+      if (i) {
+        expect(await works()).toBe(false);
+        await clean();
+      }
+      const [{ source }] = (await sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace ORDER BY pronargs DESC", [fn])) as [{ source: string }];
+      expect(source.split(from)).toHaveLength(2);
+      await sql(source.replace(from, to));
+    }
     expect(await works()).toBe(true);
   });
 

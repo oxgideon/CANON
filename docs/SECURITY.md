@@ -57,13 +57,15 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | Finding | Status |
 | --- | --- |
 | Two logins were all that two operators needed, so whoever stole or held both could approve anything. The witness's owner could write approvals too | Each approval needs the signatures of two enrolled keys, which the API and every command check for themselves. That the keys belong to two people is **still open** (M-3). See [Operators](DEPLOYMENT.md#operators) |
-| Whoever owned the witness could write entries that the API was said to have made, with hashes that added up. Two operators could import decisions that never were | The API signs each entry with a key of its own, and nothing after the first list with that key counts without it. Entries from before stay unsigned. A history that is cut off at its end, or an API that was taken over, is not found this way. See [The signed history](DEPLOYMENT.md#the-signed-history) |
+| Whoever owned the witness could write entries that the API was said to have made, with hashes that added up. Two operators could import decisions that never were | The API and the payment checker sign each entry with keys of their own, and nothing after the first list with those keys counts without them. Entries from before stay unsigned. A history that is cut off at its end is not found this way. See [The signed history](DEPLOYMENT.md#the-signed-history) |
+| An API that was taken over could decide anything: a response without a payment, a void for a payment that was made, a refund for one that never was | It can only propose. The [payment checker](ARCHITECTURE.md#the-payment-checker) looks for the payment by itself, and completes only what the chain shows. **If both are taken over, they can still decide falsely**, and a client cannot tell |
+| One key signed paid and free responses | Fixed. Each has its own |
 | A decision that an API made up was never found, and a payment falsely called void could not be refunded | `operator audit` compares every decision with the chain. It finds a false one afterwards, and prevents none |
 | Vaults and the refund wallet came from each operator's own settings | Fixed. They are on the list that two operators signed |
-| The API could end a hold by calling the payment void, which the witness cannot check | Fixed. A held payment needs two operators first |
-| One operator could give up a response, and the API could call a refund due at any time | Fixed. The witness wants two operators, or 30 days by its own clock |
+| The API could end a hold by calling the payment void, which the witness cannot check | Fixed. It takes two operators and the payment checker |
+| One operator could give up a response, and the API could call a refund due at any time | Fixed. The witness wants two operators, or 30 days by its own clock, and the payment checker's confirmation that it was paid |
 | The refund commands took the payer, the amount and `refunded` from the primary database | Fixed. They look for the payment on the chain through the operator's own provider, by its key at the witness, before each step. See [Refunds](DEPLOYMENT.md#refunds) |
-| An authorization that sent another amount to the vault was reported as never charged | Fixed. It is `paid_otherwise`, and stays on the operators' list |
+| An authorization that sent another amount to the vault was reported as never charged | Fixed. It is `paid_otherwise`, and stays on the operators' list. Two operators can make what came in due for a refund |
 | A payer whose answer was lost could fetch it for only 5 minutes, and had paid for nothing after that | Fixed. It is kept for 30 days |
 | Clients took the payee from the API, and the website the token and price too | Fixed. All of it comes from the client's own configuration |
 
@@ -145,7 +147,7 @@ The figures below the cap were measured with the real USDG contract on a private
 - Nothing can check that the two databases are at different provider accounts. The API only refuses the same host.
 - The witness's owner login can change anything. So can its provider. Signatures show a changed, added or reordered entry to everyone, but not that the newest ones were removed. Only a copy shows that.
 - Paid calls stop if the witness, its standby or the network to it fails. After every restart, payments that were charged and undecided wait for two people.
-- Only one instance takes paid calls, and each needs two round trips to the witness, one call at a time. That limits throughput, and has not been load-tested.
+- Only one instance takes paid calls, and each needs several entries at the witness, one at a time, and a look at the chain by the checker. That limits throughput, and has not been load-tested.
 - A response that was decided, and whose text was lost with the primary database, cannot be delivered again. The payer gets `RESPONSE_EXPIRED`, and no refund.
 
 The tests in `apps/api/test/witness` run the real API and real Postgres servers through kills, network faults, restores, snapshots and promotions of a standby. They shorten some of the waiting times. `model.test.ts` is different: it tries every order of events in a small model of the rules, with one payment, two instances, two copies, two restores and at most six entries of history. It shows that the design holds within those bounds, and that each rule is needed. It says nothing about the code, and leaves out `import`, corrections and visible restarts.
@@ -155,9 +157,17 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 - The checks find loss, damage and careless edits. Entries from before the API signed have no signature, so the owner of the witness could write others that add up. Only an older copy would show it.
 - `witness digest` reports what does not add up, and nothing repairs it.
 
+**The payment checker**
+- Whoever takes over the API **and** the checker, with both keys, can decide falsely. `operator audit` finds it afterwards. They can release nothing and approve no refund.
+- It protects only if it runs apart from the API, with other credentials. Nothing can check that.
+- Whoever takes over the checker alone can stop payments, and can state false facts, which cannot be changed. A false `never_paid_final` keeps a payment from its response and from its refund: only two operators' `disprove` helps, once it was called void.
+- Its two providers have to be independent, which nobody has shown for any two real ones. If both lie in the same way, it confirms what they say. Nor can it know more than they do about USDG's rules, which are reviewed by hand for one version of its code.
+- It cannot judge whether the data in a response is true, and it sees each response.
+- If a payment was cancelled and that is found only long after its expiry, it can stay open for ever. Nothing was charged for it.
+
 #### Late registration
 
-- The witness cannot see the chain. It takes the API's word for the evidence, so an API that was taken over could register payments that never were. They would only be held.
+- The witness cannot see the chain. It takes the checker's word for the evidence. A checker that was taken over could register payments that never were. They would only be held.
 - Two providers that are wrong in the same way, or are really one, can get a false payment registered. It would be held too. Nothing in the software can tell whether two providers are independent.
 - **If both databases go back to before a payment was registered, one that was already answered looks exactly like one that never was** (M11). It comes back held, with good evidence that it was paid. Releasing it gives a second outcome. Only the operators' investigation prevents that.
 - A late payment is not registered while a provider is down or behind. It is reported every time CANON looks, and nothing is lost by waiting.
@@ -172,7 +182,8 @@ The software knows keys, not people. **Two signatures are not proof of two peopl
 | `confirm`, two keys | Free payments whose decision was lost, so that one gets a second outcome |
 | `release`, two keys | The same for one payment, and for one that was registered late |
 | `refunds close`, two keys | Give up a response that the payer could still have collected. A refund is then due, which needs two keys again and is switched off in production |
-| `import`, two keys | Put back only what the API signed. With the API's history key as well, anything |
+| `witness void`, two keys | Nothing by themselves. The payment checker has to find that the payment can never be made |
+| `import`, two keys | Put back only what the API and the payment checker signed. With both of their keys as well, anything |
 | `freeze`, **one** login | Stop all paid calls until two operators resume |
 | `operator suspend`, **one** key's owner | Keep another operator from approving, until two others make a new list |
 | A list of operators, two keys | Anything on it: another vault, price or refund wallet, or more operators, who then wait 24 hours. Everyone sees it in the history |
@@ -180,7 +191,7 @@ The software knows keys, not people. **Two signatures are not proof of two peopl
 | The level of the RPC providers on the list | Say that two providers are independent that are really one |
 | `import`, two keys | Put back payments and decisions that never were, if the second person uses the same prepared database as the first. A copy of their own prevents it, and nothing can check that they have one |
 | Any command, with settings that someone else prepared | Accept a false list or a lying provider. Each person needs their own `RPC_URL`, and `OPERATOR_LIST` from the officer |
-| `upgrade`, `downgrade`, `install --replace-lost`: the owner's login | Change every record and rule. That cannot make a valid signature, so a running or new API refuses made-up approvals. But decisions are not signed: the owner can remove one, and only the copy in the primary database shows it |
+| `upgrade`, `downgrade`, `install --replace-lost`: the owner's login | Change every record and rule. That cannot make a valid signature, so a running or new API refuses made-up approvals. But the owner can remove the newest entries, and only a copy shows it |
 
 **What errors say (M-2a)**
 - `payment.status` is as good as the RPC. One that lies about the chain can make it wrong, as it can for a payment itself (see M9).

@@ -15,7 +15,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
     await world.stopAll();
     await world.judge();
   });
-  afterAll(() => world?.close());
+  afterAll(() => world?.close(), 60_000);
   const epochOf = async (api: Api) => (await api.service.payments.decider.identity()).epoch;
 
   it("nothing is delivered while the standby is gone, and nothing is lost by it", async () => {
@@ -29,6 +29,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
     expect(await world.isSpent(q)).toBe(false);
     await world.standby!.start();
     await until(() => world.status(api), (s) => s === "active");
+    await world.ready(api);
     expect((await world.ask(api, q)).status).toBe(200);
     expect(await epochOf(api)).toBe(epoch);
   }, 60_000);
@@ -36,7 +37,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
   it("SIGKILL of the API just before and after each message to the witness", async () => {
     // Each kill is followed by a cold start and, where the payment is held, by two operators.
     const outcomes: string[] = [];
-    for (const [word, side] of [["register(", "client"], ["register(", "server"], ["decide(", "client"], ["decide(", "server"]] as const) {
+    for (const [word, side] of [["register(", "client"], ["register(", "server"], ["propose(", "client"], ["propose(", "server"]] as const) {
       const api = await boot({ ...world.env }, 512);
       await until(async () => (await (await fetch(`${api.url}/health`)).json()) as { payments: string }, (h) => h.payments === "ready");
       const p = await world.pay(api);
@@ -57,7 +58,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
       const next = await world.start();
       const answer = await world.ask(next, p);
       expect(answer.status).not.toBe(402);
-      if (answer.body.error?.code === "PAYMENT_HELD" && word === "decide(") {
+      if (answer.body.error?.code === "PAYMENT_HELD" && word === "propose(") {
         await world.confirm();
         expect((await world.ask(next, p)).status).toBe(200);
       }
@@ -68,9 +69,9 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
       // Never registered, so never shown to a facilitator. It expires.
       "register(client) 409 PAYMENT_HELD",
       "register(server) 409 PAYMENT_HELD",
-      "decide(client) 409 PAYMENT_HELD, 200",
-      // Decided, and the text was saved before. The same bytes are delivered, without operators.
-      "decide(server) 200",
+      "propose(client) 409 PAYMENT_HELD, 200",
+      // Only proposed, so nothing is decided, and the checker was never asked.
+      "propose(server) 409 PAYMENT_HELD, 200",
     ]);
   }, 100_000);
 
@@ -84,6 +85,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
     expect((await world.ask(api, p)).status).toBe(503);
     await world.confirm();
     await until(() => world.status(api), (s) => s === "active");
+    await world.ready(api);
     expect(await epochOf(api)).toBe(epoch);
     expect((await world.ask(api, p)).status).toBe(200);
   }, 60_000);
@@ -100,8 +102,9 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
     await world.witness.kill();
     await world.standby!.promote();
     await world.standby!.sql("ALTER SYSTEM RESET synchronous_standby_names");
-    world.proxy.target = world.standby!.port;
+    world.proxy.target = world.checkerProxy.target = world.standby!.port;
     world.proxy.cutAll();
+    world.checkerProxy.cutAll();
     await until(() => world.status(api), (s) => /promoted/.test(s));
     await expect(api.service.payments.decider.identity()).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     // Until the new server has a standby of its own, nobody can even confirm.
@@ -112,6 +115,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: the witness fails", () => {
     await world.standby!.sql("UPDATE canon_witness.state SET require_standby = false");
     await world.confirm();
     await until(() => world.status(api), (s) => s === "active");
+    await world.ready(api);
     for (const [p, text] of served) expect(await world.ask(api, p)).toMatchObject({ status: 200, text });
     expect((await world.ask(api, waiting)).status).toBe(200);
     const kinds = await world.sql<{ n: string }>("SELECT count(*) AS n FROM canon_witness.payments WHERE decision = 'response'");

@@ -145,9 +145,10 @@ openFinding("L6: production must not send tokens or trust data over plain http",
     NODE_ENV: "production", ORACLE_PRIVATE_KEY: key(2), PUBLIC_API_URL: "https://api.example.com", X402_ENFORCE: "true", X402_PAY_TO: USDG,
     X402_FACILITATOR_TOKEN: "secret", RPC_URL: "https://rpc.example.com", X402_FACILITATOR_URL: "https://facilitator.example.com",
     DATABASE_URL: "postgres://api@db.example.com/canon", WITNESS_DATABASE_URL: "postgres://api@witness.example.org/canon", OPERATOR_LIST: `1:0x${"1".repeat(64)}`, HISTORY_SIGNER_URL: "https://signer.example.net",
+    CHECKER_URL: "https://checker.example.net", CHECKER_TOKEN: "t".repeat(32), FREE_SIGNER_PRIVATE_KEY: key(3),
   };
   loadConfig(production);
-  for (const name of ["RPC_URL", "X402_FACILITATOR_URL"]) {
+  for (const name of ["RPC_URL", "X402_FACILITATOR_URL", "CHECKER_URL"]) {
     const accepted = (() => {
       try {
         return Boolean(loadConfig({ ...production, [name]: "http://insecure.example.com" }));

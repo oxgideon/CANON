@@ -1,14 +1,16 @@
 // What the chain says against a decision: finding a false one, putting it right, and what owners of the refund wallet check.
 import { writeFileSync } from "node:fs";
-import { type OperatorList, listText } from "@canon/core";
+import { listText, usdgCode, type OperatorList } from "@canon/core";
 import { type Hex, concat, createWalletClient, http } from "viem";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { refundNonce, usdgCode } from "../../src/refunds.js";
+import { refundNonce } from "../../src/refunds.js";
+import type { Registration } from "../../src/witness.js";
 import { type Payment } from "../attacks/client.js";
 import { type Api, USDG, accounts, key } from "../harness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS } from "./cluster.js";
 import { newest, operatorEnv, pinOf, pinText, request, seconds } from "./operators.js";
+import { standIn } from "./stand-in.js";
 import { type World, createWorld, until } from "./world.js";
 
 const DAY = 86_400;
@@ -26,7 +28,7 @@ describe.skipIf(!HAS_CLUSTERS)("the chain against a decision", () => {
     code = await usdgCode(api.service.chain.client, USDG);
   }, 90_000);
   afterEach(() => void vi.restoreAllMocks());
-  afterAll(() => world?.close());
+  afterAll(() => world?.close(), 60_000);
 
   const run = (who: string, command: string, args: string[], env: Record<string, string> = {}) =>
     spawnCli(command, args, { ORACLE_PRIVATE_KEY: key(2), RPC_URL: world.env.RPC_URL as string, DATABASE_URL: world.primary.url(), WITNESS_OPERATOR_URL: world.witness.url(who), TEST_USDG_CODE: code, ...operatorEnv(who, list), ...env }, world.primary.base);
@@ -45,15 +47,24 @@ describe.skipIf(!HAS_CLUSTERS)("the chain against a decision", () => {
     await world.chain.test.mine({ blocks: 3 });
     return transactionHash as Hex;
   };
-  /** An API that was taken over, or whose provider lied, calls a payment void that can still be made. */
+  /** The API and the checker were both taken over: their logins and their keys say what the attacker likes. */
+  const decideFalsely = async (known: Registration, decision: "response" | "refund" | "void", hash: string | null) => {
+    await world.stopChecker();
+    await api.service.payments.decider.decide(known, decision, hash).catch(() => {});
+    await standIn((text, values, login) => world.witness.sql(text, values, login)).confirm(known.key);
+    expect(await world.sql("SELECT decision FROM canon_witness.payments WHERE key = $1", [known.key])).toEqual([{ decision }]);
+  };
+  /** An API and a checker that were taken over, or whose providers lied, call a payment void that can still be made. */
   const falseVoid = async () => {
     const p = await world.pay(api);
     vi.spyOn(api.service.payments, "settle").mockRejectedValueOnce(new Error("the process stopped"));
     expect((await world.ask(api, p)).status).not.toBe(200);
     const { payer, asset, payTo, amountUnits, validBefore } = await row(p);
-    expect(await api.service.payments.decider.decide({ key: p.key, validBefore, payer, asset, payTo, amountUnits }, "void", null)).toMatchObject({ decision: "void" });
+    await decideFalsely({ key: p.key, validBefore, payer, asset, payTo, amountUnits }, "void", null);
     await world.ask(api, p);
     expect((await row(p)).status).toBe("void");
+    await world.restartChecker();
+    await world.ready(api);
     return p;
   };
   const due = async () => {
@@ -63,8 +74,8 @@ describe.skipIf(!HAS_CLUSTERS)("the chain against a decision", () => {
     await world.chain.test.mine({ blocks: 3 });
     await api.service.maintain();
     await both("refunds", ["close", (await row(p)).id]);
-    for (let i = 0; i < 2; i++) await api.service.maintain();
-    expect((await row(p)).status).toBe("refund_due");
+    // The checker looks in its own time.
+    await until(async () => (await api.service.maintain(), (await row(p)).status), (status) => status === "refund_due");
     return row(p);
   };
   const signature = async (typed: any) => {
@@ -89,7 +100,7 @@ describe.skipIf(!HAS_CLUSTERS)("the chain against a decision", () => {
       const known = { key: `${p.key.slice(0, -64)}${decision === "refund" ? "a".repeat(64) : "b".repeat(64)}`, validBefore, payer, asset, payTo, amountUnits };
       await api.service.payments.decider.register(known, true);
       await world.witness.sql("UPDATE canon_witness.history SET at = now() - interval '31 days' WHERE key = $1", [known.key]);
-      expect(await api.service.payments.decider.decide(known, decision, decision === "refund" ? null : "hash")).toMatchObject({ decision });
+      await decideFalsely(known, decision, decision === "refund" ? null : "c".repeat(64));
       return known.key;
     };
     const response = await made("response", seconds() + 6);
@@ -102,6 +113,8 @@ describe.skipIf(!HAS_CLUSTERS)("the chain against a decision", () => {
     expect(output.match(/"problem": "No finalized block has this payment/g)).toHaveLength(2);
     // The next tests start with a witness that has neither.
     await world.witness.sql("UPDATE canon_witness.payments SET disproved = true WHERE key = ANY($1)", [[response, refund]]);
+    await world.restartChecker();
+    await world.ready(api);
   }, 60_000);
 
   it("one look at the chain finds a payment that was falsely called void, and two operators make it refundable", async () => {
@@ -144,6 +157,20 @@ describe.skipIf(!HAS_CLUSTERS)("the chain against a decision", () => {
     expect(await ok("carol", "operator", ["audit"])).toMatch(/"wrong": \[\]/);
     await world.stop(api);
     api = await world.start();
+  }, 60_000);
+
+  it("the payer does not wait when the checker decided on the refund before the API looked", async () => {
+    const p = await world.pay(api);
+    vi.spyOn(api.store, "saveCandidate").mockRejectedValueOnce(new Error("signer lost"));
+    expect((await world.ask(api, p)).status).toBe(502);
+    await world.chain.test.mine({ blocks: 3 });
+    await api.service.maintain();
+    await both("refunds", ["close", (await row(p)).id]);
+    await until(async () => (await world.sql<{ decision: string }>("SELECT decision FROM canon_witness.payments WHERE key = $1", [p.key]))[0]?.decision, (decision) => decision === "refund");
+    expect((await row(p)).status).toBe("settled");
+    await api.service.maintain();
+    await api.service.maintain();
+    expect((await row(p)).status).toBe("refund_due");
   }, 60_000);
 
   it("each owner of the refund wallet can check what they are to sign, with nothing but the list and the chain", async () => {

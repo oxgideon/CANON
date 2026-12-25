@@ -6,8 +6,14 @@ import type { Client } from "pg";
 import type { Address, Hex, LocalAccount } from "viem";
 import { type Also, OperatorSession, Operators, Past, type Pin, type SignedEntry, checkOperators, isSigned, readLists, readSigned } from "./authority.js";
 import type { Store, WitnessEntry } from "./db/store.js";
-import type { Evidence } from "./late.js";
 
+/** Where a finalized block has a payment. */
+export interface Evidence {
+  transactionHash: string;
+  logIndex: number;
+  blockNumber: string;
+  blockHash: string;
+}
 export type Decision = "response" | "refund" | "void";
 export interface Standing {
   decision: Decision | null;
@@ -37,13 +43,17 @@ export interface Decider {
    */
   register(payment: Registration, isNew: boolean): Promise<Standing | null>;
   /**
-   * Records a payment that was never registered, and that a finalized block has. It is held until operators release it.
-   * Refuses evidence that contradicts what is on record.
+   * Has a payment recorded that was never registered, if the checker finds it in a finalized block. It is held until
+   * operators release it. Says why if that did not happen.
    */
-  registerLate(payment: Registration, evidence: Evidence): Promise<Standing | null>;
-  /** The first decision stands. Returns whatever that is, or null if the payment was never registered. */
-  decide(payment: Registration, decision: Decision, contentHash: string | null): Promise<Standing | null>;
-  correct(key: string, transactionHash: string, hash: string): Promise<{ transactionHash: string; hash: string }>;
+  registerLate(payment: Registration): Promise<{ standing: Standing; evidence: Evidence } | { waits: boolean; why: string }>;
+  /**
+   * Proposes a decision, and asks the checker to confirm it. The first one that is complete stands. Returns whatever that
+   * is, or null if the payment was never registered. `text` is the response, which the checker reads. Without a decision
+   * a response throws, and anything else is proposed and waits.
+   */
+  decide(payment: Registration, decision: Decision, contentHash: string | null, text?: string): Promise<Standing | null>;
+  correct(key: string, transactionHash: string, hash: string, text: { endpoint: string; attestation: string }): Promise<{ transactionHash: string; hash: string }>;
   /** Whether anything final may rest on what the providers of the chain say. */
   trustsChain(): boolean;
   start(): void;
@@ -70,7 +80,7 @@ export class PrimaryDecider implements Decider {
     return { decision: null, contentHash: null, held: null };
   }
   /** Never needed: here every payment counts as registered. */
-  registerLate = () => this.register();
+  registerLate = async () => ({ waits: false, why: "there is no witness" });
   async decide(_: Registration, decision: Decision, contentHash: string | null): Promise<Standing> {
     await this.ready();
     return { decision, contentHash, held: null };
@@ -89,9 +99,9 @@ const MAX_JUMP_MS = 10_000;
 export const PAYMENT_TIMEOUT_SECONDS = 120;
 /** The API, the witness and the chain may differ by this much. The 960 seconds in quarantine() allow for it twice. */
 export const MAX_SKEW_MS = 30_000;
-const PAGE = 5_000;
+export const PAGE = 5_000;
 /** The version of the witness's database that this software was made for: see witness-schema.ts. */
-export const WITNESS_VERSION = 6;
+export const WITNESS_VERSION = 7;
 const termsOf = ({ payer, asset, payTo, amountUnits }: Registration) => [payer, asset, payTo, amountUnits].join(",").toLowerCase();
 export const GENESIS = "0".repeat(64);
 
@@ -129,10 +139,17 @@ const meaning = ({ kind, data }: Pick<WitnessEntry, "kind" | "data">) => (kind =
 
 const isApi = (actor: string) => actor === "api" || actor.startsWith("api ");
 
+/** Who signs entries, each with a key of its own that operators approved, and what only they add to the history. */
+const SIGNERS = ["api", "checker"] as const;
+type Signer = (typeof SIGNERS)[number];
+const DOES: Record<Signer, readonly string[]> = { api: ["open", "fence", "register", "propose"], checker: ["check", "fact", "late", "decide", "correct"] };
+/** Until version 7 of the witness the API did these alone. */
+const DECIDES = ["late", "decide", "correct"];
+
 /**
- * Signs what the API is about to add to the history. In production the key is with a service of its own, so that whoever
- * copies this server's files or databases does not have it. A signature shows that the API proposed an entry. It is no
- * proof that anyone paid, or that the entry was recorded.
+ * Signs what the API or the checker is about to add to the history. In production the key is with a service of its own, so
+ * that whoever copies this server's files or databases does not have it. The API's signature shows that it proposed an
+ * entry, and is no proof that anyone paid. The checker's shows what it says that the chain has.
  */
 export interface HistorySigner {
   /** Null if only the service knows. */
@@ -155,15 +172,16 @@ interface Proposed {
   seq: number;
   previous: string;
   head: string;
-  /** When, in seconds, by the API's own clock. */
+  /** When, in seconds, by the clock of whoever signs. */
   at: number;
   key: Address;
+  actor?: Signer;
 }
-export function entryTypedData({ chainId, seq, previous, head, at, ...rest }: Proposed) {
-  return { domain: domain(chainId), types: ENTRY_TYPES, primaryType: "Entry", message: { ...rest, actor: "api", seq: BigInt(seq), previous: `0x${previous}`, head: `0x${head}`, at: BigInt(at) } } as const;
+export function entryTypedData({ chainId, seq, previous, head, at, actor = "api", ...rest }: Proposed) {
+  return { domain: domain(chainId), types: ENTRY_TYPES, primaryType: "Entry", message: { ...rest, actor, seq: BigInt(seq), previous: `0x${previous}`, head: `0x${head}`, at: BigInt(at) } } as const;
 }
 export type EntryTypedData = ReturnType<typeof entryTypedData>;
-const isProposed = async (entry: Proposed, signature: string) => (await signerOf(entryTypedData(entry), signature)) === entry.key;
+export const isProposed = async (entry: Proposed, signature: string) => (await signerOf(entryTypedData(entry), signature)) === entry.key;
 
 /** Only for development. Production refuses it. */
 export const localSigner = (account: LocalAccount): HistorySigner => ({ address: account.address.toLowerCase() as Address, sign: (typed) => account.signTypedData(typed) });
@@ -178,19 +196,21 @@ export const remoteSigner = (url: string, token: string | undefined): HistorySig
   },
 });
 
-/** The API's signature of an entry comes with its actor, everywhere: `api <seconds> <signature>`. */
-const proofOf = (actor: string): { at: number; signature: string } | null => {
-  const [, at, signature] = /^api (\d{1,12}) (0x[0-9a-f]{130})$/.exec(actor) ?? [];
-  return at && signature ? { at: Number(at), signature } : null;
+/** The signature of an entry comes with its actor, everywhere: `api <seconds> <signature>`, or `checker …`. */
+const proofOf = (actor: string): { by: Signer; at: number; signature: string } | null => {
+  const [, by, at, signature] = /^(api|checker) (\d{1,12}) (0x[0-9a-f]{130})$/.exec(actor) ?? [];
+  return by && at && signature ? { by: by as Signer, at: Number(at), signature } : null;
 };
 
 /**
- * What an import puts back: a copy of the history up to the last entry that the API signed, because that signature covers
- * all of it. So two people with copies of different age, and nothing missing, get the same text and can compare its hash.
+ * What an import puts back: a copy of the history up to the last entry that the API or the checker signed, with the newest
+ * signature of each, because one covers all that came before it. So two people with copies of different age, and nothing
+ * missing, get the same text and can compare its hash.
  */
 export async function signedCopy(read: ReadEntries): Promise<{ text: string; digest: string; records: number }> {
   const lines: string[] = [];
-  let [head, signed, size] = [GENESIS, "0", 0];
+  const newest = new Map<Signer, { size: number; proof: string }>();
+  let head = GENESIS;
   for (let seq = 0; ; ) {
     const entries = await read(seq);
     for (const entry of entries) {
@@ -199,110 +219,184 @@ export async function signedCopy(read: ReadEntries): Promise<{ text: string; dig
       // Only records can be read back by the witness. A reason that somebody typed could have a line break in it.
       lines.push([entry.kind, entry.key, RECORDS.includes(entry.kind) ? entry.data : JSON.stringify(entry.data)].join("\t"));
       const proof = proofOf(entry.actor);
-      if (proof) [signed, size] = [`${proof.at} ${proof.signature}`, seq];
+      if (proof) newest.set(proof.by, { size: seq, proof: `${proof.at} ${proof.signature}` });
     }
     if (entries.length < PAGE) break;
   }
+  const signed = [newest.get("api") ?? { size: 0, proof: "0" }, ...(newest.has("checker") ? [newest.get("checker")!] : [])];
+  const size = Math.max(...signed.map((s) => s.size));
   if (size) lines.length = size;
-  const text = [`copy\t${size}\t${signed}`, ...lines].join("\n");
+  const text = [`copy\t${signed.map((s) => s.size)}\t${signed.map((s) => s.proof)}`, ...lines].join("\n");
   return { text, digest: createHash("sha256").update(text).digest("hex"), records: lines.filter((line) => RECORDS.includes(line.split("\t")[0] as string)).length };
 }
 
-/** Why what was put back cannot be believed, or null. `keys` are those that operators approved, and the last entry of each. */
-async function copyProblem(text: string, about: { deployment: string; chainId: number }, keys: Map<Address, number>, put: WitnessEntry[]): Promise<string | null> {
+/** Those that operators approved, and the last entry of each. */
+type Keys = Record<Signer, Map<Address, number>>;
+/**
+ * Why what was put back cannot be believed, or null. `both`: this is from a time in which the API decided nothing alone,
+ * so the checker must have signed as well, and nobody's part may go beyond what they signed.
+ */
+async function copyProblem(text: string, about: { deployment: string; chainId: number }, keys: Keys, put: WitnessEntry[], both: boolean): Promise<string | null> {
   const [first = "", ...lines] = text.split("\n");
-  const [word, size, signed = ""] = first.split("\t");
-  if (word !== "copy" || Number(size) !== lines.length || !lines.length) return "records were put back that the API never signed";
-  let [head, previous] = [GENESIS, GENESIS];
+  const [word, sizes = "", proofs = ""] = first.split("\t");
+  const signed = sizes.split(",").map((size, i) => ({ by: SIGNERS[i] as Signer, size: Number(size), proof: proofOf(`${SIGNERS[i]} ${proofs.split(",")[i]}`), previous: GENESIS, head: GENESIS }));
+  if (word !== "copy" || !lines.length || signed.length > SIGNERS.length || Math.max(...signed.map((s) => s.size)) !== lines.length || !signed[0]!.size) return "records were put back that the API never signed";
+  if (both && !signed[1]?.size) return "records were put back that the checker never signed";
+  let head = GENESIS;
   const records = new Set<string>();
+  const wanted = new Map<string, string[]>();
   for (const [i, line] of lines.entries()) {
     const [kind = "", key = "", data = ""] = line.split("\t");
     const isRecord = RECORDS.includes(kind);
     if (isRecord) records.add(line);
-    previous = head;
-    head = nextHead(head, { seq: i + 1, kind, key, data: isRecord ? data : JSON.parse(data) });
+    const previous = head;
+    const about = { seq: i + 1, kind, key, data: isRecord ? data : JSON.parse(data) as string };
+    head = nextHead(head, about);
+    for (const s of signed) {
+      if (s.size === about.seq) [s.previous, s.head] = [previous, head];
+      if (both && about.seq > s.size && DOES[s.by].includes(kind)) return `records were put back that the ${s.by === "api" ? "API" : "checker"} never signed`;
+    }
+    // The checker's own signature is not enough for a decision that is later than anything the API signed.
+    const now = wanted.get(key) ?? [];
+    if (both && about.seq > signed[0]!.size && ["decide", "correct"].includes(kind) && !now.includes(proposalOf(about))) return "a decision was put back that nobody had proposed";
+    if (kind === "propose" || kind === "close" || kind === "void") wanted.set(key, [...now, proposalOf(about)]);
+    if (kind === "decide") wanted.delete(key);
   }
   if (put.some(({ kind, key, data }) => !records.has([kind, key, data].join("\t")))) return "something else was put back than what was signed";
-  const proof = proofOf(`api ${signed}`);
-  if (proof) for (const [key, until] of keys) if (lines.length <= until && (await isProposed({ ...about, seq: lines.length, previous, head, key, at: proof.at }, proof.signature))) return null;
-  return "records were put back, and no key that operators approved signed them";
+  for (const { by, size, proof, previous, head } of signed) {
+    let genuine = false;
+    if (proof) for (const [key, until] of keys[by]) genuine ||= size <= until && (await isProposed({ ...about, seq: size, previous, head, key, at: proof.at, actor: by }, proof.signature));
+    if (!genuine) return `records were put back, and no key that operators approved for the ${by === "api" ? "API" : "checker"} signed them`;
+  }
+  return null;
 }
+/** What the checker would record if it confirmed this, or what it did record. */
+const proposalOf = ({ kind, data }: Pick<WitnessEntry, "kind" | "data">) => (kind === "close" ? "refund " : kind === "void" ? "void " : kind === "correct" ? `correct ${data}` : data);
 
 /**
  * Checks who made each entry. From the first list with a key for the API's history on, whatever the API adds has to be
  * signed with it, and records can be put back only from a copy that was. Everything before is unsigned: whoever approved
  * that list adopted it as it was.
  *
- * A signature covers all that came before it. So it is enough to check the newest one and what follows, unless `every`.
+ * Since version 7 of the witness, the API decides nothing. Each decision has the checker's signature, and says exactly
+ * what the API or two operators had proposed. A witness that was never upgraded had version 7 from its first entry.
+ *
+ * A signature covers all that came before it. So it is enough to check the newest one of each and what follows, unless `every`.
  */
 export class Proofs implements Also {
   /** The last entry before the API had to sign, or null if it does not have to yet. */
   baseline: number | null = null;
-  signed = 0;
-  readonly #keys = new Map<Address, number>();
-  #key: Address | undefined;
+  readonly signed: Record<Signer, number> = { api: 0, checker: 0 };
+  /** How many of those are by the key that counts now. */
+  readonly byKey: Record<Signer, number> = { api: 0, checker: 0 };
+  /** The last decision that the API made alone, and no upgrade explains yet. */
+  #alone = 0;
+  #ruled = false;
+  readonly #keys: Keys = { api: new Map(), checker: new Map() };
+  readonly #key: Partial<Record<Signer, Address>> = {};
+  /** What the API proposed and nobody decided. */
+  readonly #proposed = new Map<string, string>();
   #put: WitnessEntry[] = [];
-  #checks: (() => Promise<string | null>)[] = [];
+  #checks: { seq: number; by: Signer; run: () => Promise<string | null> }[] = [];
+  #imports: { seq: number; both: boolean; run: (both: boolean) => Promise<string | null> }[] = [];
   /** `strict`: this history replaces one that was signed, so nothing unsigned can be put back into it. */
   constructor(readonly imported: (seq: number) => Promise<string | null>, readonly options: { every?: boolean; strict?: boolean } = {}) {}
 
-  async before(entry: WitnessEntry, previous: string, { current }: Operators): Promise<string | null> {
-    const { seq, kind, actor, head } = entry;
+  async before(entry: WitnessEntry, previous: string, operators: Operators): Promise<string | null> {
+    const { current } = operators;
+    const { seq, kind, actor, head, data } = entry;
     const proof = proofOf(actor);
-    const key = this.#key;
     const about = { deployment: current?.deployment ?? "", chainId: current?.chainId ?? 0 };
-    if (proof && !key) return "it is signed, and operators had not approved a key";
+    if (proof && !this.#key[proof.by]) return "it is signed, and operators had not approved a key";
     if (RECORDS.includes(kind) && !proof) {
       // Only an import right after it can explain it.
-      if (key || !isApi(actor)) this.#put.push(entry);
+      if (this.#key.api || !isApi(actor)) this.#put.push(entry);
+      else if (DECIDES.includes(kind)) this.#alone = seq;
       return null;
     }
     if (kind === "import" || kind === "quarantine") {
-      const [put, keys] = [this.#put, new Map(this.#keys)];
+      const [put, keys] = [this.#put, { api: new Map(this.#keys.api), checker: new Map(this.#keys.checker) }];
       this.#put = [];
-      if (key || this.options.strict)
-        this.#checks.push(async () => {
+      if (this.#key.api || this.options.strict)
+        this.#imports.push({ seq, both: true, run: async (both) => {
           const text = await this.imported(seq);
           if (text === null || createHash("sha256").update(text).digest("hex") !== entry.key) return `entry ${seq}: nobody can show what was put back`;
-          const problem = await copyProblem(text, about, keys, put);
+          const problem = await copyProblem(text, about, keys, put, both);
           return problem && `entry ${seq}: ${problem}`;
-        });
+        } });
       return null;
     }
     if (this.#put.length) return this.#unexplained();
+    // From here on the API decides nothing. What it did before stays, and so does what was put back then.
+    if (kind === "upgrade" && Number(data.split(" ")[1]) >= 7) {
+      [this.#ruled, this.#alone] = [true, 0];
+      for (const known of this.#imports) known.both = false;
+    }
     if (proof) {
-      this.signed++;
-      if (!this.options.every) this.#checks = [];
-      this.#checks.push(async () => ((await isProposed({ ...about, seq, previous, head, key: key as Address, at: proof.at }, proof.signature)) ? null : `entry ${seq}: the signature of the API is not valid`));
+      const { by } = proof;
+      const alone = by === "api" && DECIDES.includes(kind);
+      if (alone && this.#ruled) return "the API decided this alone, and that takes the checker";
+      if (!alone && !DOES[by].includes(kind)) return `that is not for the ${by === "api" ? "API" : "checker"} to do`;
+      if (alone) this.#alone = seq;
+      if (by === "checker" && ["decide", "correct"].includes(kind) && ![this.#proposed.get(entry.key), operators.wanted(entry.key)].includes(proposalOf(entry))) return "the checker decided this, and nobody had proposed it";
+      if (by === "checker" || kind === "propose") this.#ruled = true;
+      this.note(entry);
+      this.signed[by]++;
+      this.byKey[by]++;
+      if (!this.options.every) this.#checks = this.#checks.filter((check) => check.by !== by);
+      this.#checks.push({ seq, by, run: async () => ((await isProposed({ ...about, seq, previous, head, key: this.#keyAt(by, seq), at: proof.at, actor: by }, proof.signature)) ? null : `entry ${seq}: the signature of the ${by === "api" ? "API" : "checker"} is not valid`) });
       return null;
     }
-    if (key && ["open", "fence"].includes(kind)) return "the API did not sign it";
+    if (this.#key.api && ["open", "fence"].includes(kind)) return "the API did not sign it";
+    if (["propose", "fact", "check"].includes(kind)) return "nobody signed it";
     return isApi(actor) && !["open", "fence"].includes(kind) ? "only operators can do that" : null;
   }
 
-  after({ seq }: WitnessEntry, { current }: Operators): void {
-    const key = current?.terms.historyKey;
-    if (key === this.#key) return;
-    if (this.#key) this.#keys.set(this.#key, seq);
-    if (key) this.#keys.set(key, Number.MAX_SAFE_INTEGER);
-    this.baseline ??= seq;
-    this.#key = key;
+  /** What the API proposed itself, which it need not check. */
+  note({ kind, key, data }: Pick<WitnessEntry, "kind" | "key" | "data">): void {
+    if (kind === "propose") this.#proposed.set(key, data);
+    if (kind === "decide" || kind === "correct") this.#proposed.delete(key);
   }
 
-  importProblem = async (text: string, { deployment, chainId }: OperatorList) => (this.#key ? copyProblem(text, { deployment, chainId }, this.#keys, []) : null);
+  /** The key that was in force when an entry was made. Keys are kept in order, each with its last entry. */
+  #keyAt = (by: Signer, seq: number): Address => [...this.#keys[by]].find(([, until]) => seq <= until)?.[0] as Address;
+
+  after({ seq }: WitnessEntry, { current }: Operators): void {
+    for (const by of SIGNERS) {
+      const key = (by === "api" ? current?.terms.historyKey : current?.terms.checker) ?? undefined;
+      const before = this.#key[by];
+      if (key === before) continue;
+      this.byKey[by] = 0;
+      if (before) this.#keys[by].set(before, seq);
+      if (key) this.#keys[by].set(key, Number.MAX_SAFE_INTEGER);
+      if (by === "api") this.baseline ??= seq;
+      if (key) this.#key[by] = key;
+      else delete this.#key[by];
+    }
+  }
+
+  importProblem = async (text: string, { deployment, chainId }: OperatorList) => (this.#key.api ? copyProblem(text, { deployment, chainId }, this.#keys, [], true) : null);
 
   #unexplained = () => `entry ${this.#put[0]?.seq}: the API did not sign it, and no import put it back`;
   async end(): Promise<string | null> {
     if (this.#put.length) return this.#unexplained();
-    for (const check of this.#checks) {
-      const problem = await check();
+    if (this.#alone && !this.#ruled) return `entry ${this.#alone}: the API decided this alone, and this witness was never one in which it could`;
+    // Whoever signed later had checked an import. What is needed is a signature of each that it needs.
+    const newest = (by: Signer) => Math.max(0, ...this.#checks.filter((check) => check.by === by).map(({ seq }) => seq));
+    const covered = this.options.every ? 0 : Math.min(newest("api"), newest("checker"));
+    for (const { run } of this.#checks) {
+      const problem = await run();
       if (problem) return problem;
     }
-    this.#checks = [];
+    for (const { seq, both, run } of this.#imports) {
+      const problem = seq <= (both || this.options.every ? covered : newest("api")) ? null : await run(both);
+      if (problem) return problem;
+    }
+    [this.#checks, this.#imports] = [[], []];
     return null;
   }
 }
-const importedBy = (query: Query) => async (seq: number) => ((await query("SELECT canon_witness.imported($1) AS text", [seq])) as [{ text: string | null }])[0].text;
+export const importedBy = (query: Query) => async (seq: number) => ((await query("SELECT canon_witness.imported($1) AS text", [seq])) as [{ text: string | null }])[0].text;
 
 type Query = (text: string, values?: unknown[]) => Promise<unknown[]>;
 /** A copy of everything that is needed to check the history without a database, signed by the operator who made it. */
@@ -337,7 +431,7 @@ export function readCopy(path: string): CopyFile {
 export const readerOf = (entries: WitnessEntry[]): ReadEntries => async (after) => entries.slice(after, after + PAGE);
 
 /** Needs no database. Checks each approval, each signature of the API, and that an operator on the newest list made the copy. */
-export async function verifyCopy({ copy, digest, signature }: CopyFile, pin: Pin): Promise<{ entries: number; head: string; person: string; at: string; signedByApi: number; unsigned: string }> {
+export async function verifyCopy({ copy, digest, signature }: CopyFile, pin: Pin): Promise<{ entries: number; head: string; person: string; at: string; signedByApi: number; signedByChecker: number; unsigned: string }> {
   const query: Query = async (text) => (text.includes("evidence") ? copy.approvals : copy.lists.map(([version, document]) => ({ version, document })));
   const imports = new Map(copy.imports);
   const proofs = new Proofs(async (seq) => imports.get(seq) ?? null, { every: true });
@@ -357,7 +451,7 @@ export async function verifyCopy({ copy, digest, signature }: CopyFile, pin: Pin
   if (!who || (await signerOf(copyTypedData(copy, digest), signature)) !== who.key) throw new Error("Refused: no operator on the newest list signed this copy");
   const { baseline } = proofs;
   return {
-    entries: copy.seq, head, person: who.person, at: new Date(copy.at * 1000).toISOString(), signedByApi: proofs.signed,
+    entries: copy.seq, head, person: who.person, at: new Date(copy.at * 1000).toISOString(), signedByApi: proofs.signed.api, signedByChecker: proofs.signed.checker,
     unsigned: baseline === null ? "all of it: operators have approved no key yet" : `entries 1 to ${baseline}, adopted at baseline`,
   };
 }
@@ -410,7 +504,7 @@ export async function aboutWitness(query: (text: string) => Promise<{ rows: unkn
 }
 
 /** Reads a history once, and refuses one whose hashes do not add up. */
-const chained = (query: Query): ReadEntries => {
+export const chained = (query: Query): ReadEntries => {
   const entries = readEntries(async (text, values) => ({ rows: await query(text, values) }));
   let [seq, head] = [0, GENESIS];
   return async (after) => {
@@ -493,6 +587,31 @@ interface OpenChange {
   fences: WitnessEntry[];
 }
 
+/** What a checker says to a request. `waits`: asking again later can lead to something else. */
+export type CheckerAnswer = { done: true; evidence?: Evidence } | { done: false; waits: boolean; why: string };
+/** The payment checker, as the API sees it. It is a program of its own: see apps/checker. */
+export interface CheckerClient {
+  /** Asks it to look at what is proposed about a payment. A response or a correction comes with its text. */
+  confirm(key: string, text?: Record<string, string>): Promise<CheckerAnswer>;
+  late(payment: { key: string; validBefore: number; terms: string }): Promise<CheckerAnswer>;
+}
+/** How long the API waits for the checker, which looks at the chain through two providers. */
+const CHECKER_MS = 25_000;
+export const remoteChecker = (url: string, token: string): CheckerClient => {
+  const ask = async (path: string, body: unknown): Promise<CheckerAnswer> => {
+    try {
+      const answer = await fetch(`${url}${path}`, { method: "POST", body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(CHECKER_MS), headers: { "content-type": "application/json", authorization: `Bearer ${token}` } });
+      if (!answer.ok) return { done: false, waits: true, why: `the checker answered ${answer.status}` };
+      return (await answer.json()) as CheckerAnswer;
+    } catch (error) {
+      return { done: false, waits: true, why: `the checker did not answer: ${(error as Error).message}` };
+    }
+  };
+  return { confirm: (key, text) => ask("/confirm", { key, ...text }), late: (payment) => ask("/late", payment) };
+};
+/** The checker says every 3 seconds that it is there. */
+const CHECKER_GONE_MS = 15_000;
+
 /** What the operators' list has to say for this API to work with it. */
 export interface Rules {
   pin: Pin;
@@ -501,6 +620,7 @@ export interface Rules {
   trust(list: OperatorList): { charges: boolean; claims: boolean };
   /** Signs whatever this API adds to the history. */
   signer: HistorySigner;
+  checker: CheckerClient;
 }
 
 /**
@@ -522,6 +642,8 @@ export class Witness implements Decider {
   #uncopied: WitnessEntry[] = [];
   /** This process's clocks and the witness's at the last contact. */
   #clocks: { wall: number; steady: number; witness: number } | null = null;
+  /** When the checker was last seen, by this process's steady clock. What the witness says about it is not final, only whether it is there. */
+  #checkerSeen = Number.NEGATIVE_INFINITY;
   /** Who may approve what, as this process found out for itself from the history. */
   #operators = new Operators();
   /** Who made each entry, likewise. */
@@ -584,10 +706,16 @@ export class Witness implements Decider {
     throw new CanonError("UPSTREAM_UNAVAILABLE", "Paid calls are unavailable for the moment, because this instance cannot record decisions about payments. Retry later");
   }
 
+  /** Nobody is charged for what could not be decided. */
+  #assertChecker(): void {
+    if (performance.now() - this.#checkerSeen > CHECKER_GONE_MS) throw new CanonError("UPSTREAM_UNAVAILABLE", "Paid calls are unavailable for the moment, because the payment checker cannot be reached. Payments already made are finished later. Retry with the same payment");
+  }
+
   async identity(): Promise<{ id: string; epoch: string }> {
     const { deployment, epoch, minValidBefore } = this.#active();
     if (Date.now() / 1000 + PAYMENT_TIMEOUT_SECONDS <= minValidBefore + 5) throw new CanonError("UPSTREAM_UNAVAILABLE", `Paid calls are unavailable until ${new Date(minValidBefore * 1000).toISOString()}, while earlier payments expire`);
     if (!this.#trust().charges) throw new CanonError("UPSTREAM_UNAVAILABLE", "Paid calls are unavailable: the operators have no valid record that shows how independent the providers of the chain are");
+    this.#assertChecker();
     return { id: deployment, epoch };
   }
 
@@ -599,10 +727,11 @@ export class Witness implements Decider {
 
   /** Asks the witness now if the last contact is too long ago to rely on its lease. */
   async ready(): Promise<void> {
-    if (this.#active() && this.#clocks && performance.now() - this.#clocks.steady < BEAT_MS + 1_000) return;
+    if (this.#active() && this.#clocks && performance.now() - this.#clocks.steady < BEAT_MS + 1_000) return this.#assertChecker();
     return this.#exclusive(async () => {
       await this.#tick();
       this.#active();
+      this.#assertChecker();
     });
   }
 
@@ -614,23 +743,44 @@ export class Witness implements Decider {
     ));
   }
 
-  async registerLate(payment: Registration, { transactionHash, logIndex, blockNumber, blockHash }: Evidence): Promise<Standing | null> {
+  async registerLate(payment: Registration): Promise<{ standing: Standing; evidence: Evidence } | { waits: boolean; why: string }> {
     this.#assertClaims();
-    const [terms, proof] = [termsOf(payment), [transactionHash, logIndex, blockNumber, blockHash]];
-    return this.#standing(payment.key, await this.#change(
-      ({ epoch }) => ({ kind: "late", key: payment.key, data: [payment.validBefore, epoch, terms, ...proof].join(" ") }),
-      "register_late", [payment.key, payment.validBefore, terms, ...proof],
-    ));
+    const answer = await this.rules.checker.late({ key: payment.key, validBefore: payment.validBefore, terms: termsOf(payment) });
+    if (!answer.done) return { waits: answer.waits, why: answer.why };
+    // Its word is not enough: it is on record at the witness, or it is not.
+    const standing = await this.register(payment, false);
+    return standing && answer.evidence ? { standing, evidence: answer.evidence } : { waits: true, why: "the checker says that it is on record, and the witness does not have it" };
   }
 
-  async decide(payment: Registration, decision: Decision, contentHash: string | null): Promise<Standing | null> {
+  async decide(payment: Registration, decision: Decision, contentHash: string | null, text?: string): Promise<Standing | null> {
     if (decision === "void") this.#assertClaims();
-    const row = await this.#change(() => ({ kind: "decide", key: payment.key, data: `${decision} ${contentHash ?? ""}` }), "decide", [payment.key, decision, contentHash]);
-    return this.#standing(payment.key, row);
+    const propose = async () => this.#standing(payment.key, await this.#propose(payment.key, `${decision} ${contentHash ?? ""}`));
+    const before = await propose();
+    // `closed` leaves a refund, which the checker can confirm.
+    if (!before || before.decision || (before.held && !(before.held === "closed" && decision !== "response"))) return before;
+    const answer = await this.rules.checker.confirm(payment.key, text === undefined ? undefined : { text });
+    const after = await propose();
+    if (after?.decision || after?.held || decision !== "response") return after;
+    const why = answer.done ? "the witness does not have its confirmation" : answer.why;
+    if (!answer.done && !answer.waits) {
+      this.log.error({ key: payment.key, why }, "the checker refuses a response. People have to look at it");
+      throw new CanonError("PAYMENT_HELD", "The payment checker does not confirm this response, so the operator has to look at it");
+    }
+    this.log.warn({ key: payment.key, why }, "a response waits for the checker");
+    throw new CanonError("UPSTREAM_UNAVAILABLE", "This payment is on record, and its response waits until the payment checker has seen the payment as well. Retry with the same payment");
   }
 
-  async correct(key: string, transactionHash: string, hash: string): Promise<{ transactionHash: string; hash: string }> {
-    const row = await this.#change(() => ({ kind: "correct", key, data: `${transactionHash} ${hash}` }), "correct", [key, transactionHash, hash]);
+  /** Decides nothing. Returns what is decided already. */
+  #propose = (key: string, data: string): Promise<Row | null> => this.#change(() => ({ kind: "propose", key, data }), "propose", [key, data]);
+
+  async correct(key: string, transactionHash: string, hash: string, text: { endpoint: string; attestation: string }): Promise<{ transactionHash: string; hash: string }> {
+    const propose = () => this.#propose(key, `correct ${transactionHash} ${hash}`);
+    let row = await propose();
+    if (row && !row.correction_hash) {
+      const answer = await this.rules.checker.confirm(key, text);
+      row = await propose();
+      if (row && !row.correction_hash) throw new CanonError("UPSTREAM_UNAVAILABLE", `The checker did not confirm a correction: ${answer.done ? "the witness does not have it" : answer.why}`);
+    }
     if (!row) throw new Error("the payment was never registered");
     return { transactionHash: row.corrected_transaction as string, hash: row.correction_hash as string };
   }
@@ -711,7 +861,7 @@ export class Witness implements Decider {
     if (code === "CW004") this.#halt("its history changed");
     if (code === "CW007") this.#block("it has no synchronous standby");
     if (code === "CW016") this.#wait("there is no list of operators yet: see Operators in docs/DEPLOYMENT.md");
-    if (code === "CW018") this.#wait("its history grew while this instance was starting, or its operators approved no key for the API");
+    if (code === "CW018") this.#wait("its history grew while this instance was starting, or its operators approved no key for the API or the checker");
     if (code === "CW014") this.#wait("an operator stopped all payments: see Stopping payments in docs/DEPLOYMENT.md");
     if (code === "CW011") this.#wait("it was upgraded or downgraded, and this software was made for another version");
   }
@@ -752,6 +902,7 @@ export class Witness implements Decider {
   async #beat(state: Active): Promise<void> {
     const [row] = (await this.#query("SELECT * FROM canon_witness.beat($1, $2, $3, $4)", [this.#holder, state.epoch, state.seq, state.head])) as [Row];
     if (!this.#inStep(Number(row.now_ms))) return;
+    this.#checkerSeen = row.checker_ms === null ? Number.NEGATIVE_INFINITY : performance.now() - Number(row.checker_ms);
     if (Number(row.seq) !== state.seq) await this.#follow(state);
     if (this.#state !== state) return;
     if (row.list !== this.#operators.hash) return this.#halt("its list of operators was changed, and its history says nothing about it");
@@ -882,6 +1033,7 @@ export class Witness implements Decider {
     await this.store.copyWitness([entry]);
     if (this.requireStandby && !(await this.#query("SELECT current_setting('synchronous_standby_names') <> '' AS yes"))[0]?.yes) return this.#wait("it has no synchronous standby");
     this.#state = { is: "active", blocked: null, epoch, minValidBefore: Number(row.min_valid_before), deployment: row.deployment as string, seq: entry.seq, head: row.head as string };
+    await this.#beat(this.#state).catch((err) => this.log.warn({ err }, "the witness could not be asked for the checker"));
     this.log[Number(row.held) ? "warn" : "info"]({ epoch, held: Number(row.held) }, "paid calls are possible. Payments that were taken but not decided wait for operators");
   }
 
@@ -918,7 +1070,8 @@ export class Witness implements Decider {
           const renew = code === "CW003" || code === "CW004";
           if (error instanceof Unknown) this.#open = { before: { seq: state.seq, head: state.head }, entry, fences: [] };
           else if (!renew) this.#refused(error);
-          if (tries < 3 && (renew || this.#open)) {
+          // The checker adds entries of its own at any time.
+          if (tries < 10 && (renew || this.#open)) {
             await this.#tick();
             continue;
           }
@@ -939,6 +1092,7 @@ export class Witness implements Decider {
   /** From here on the change counts for this process. Nobody hears of it before the copy is saved too. */
   async #accept(state: Active, entry: WitnessEntry): Promise<void> {
     [state.seq, state.head] = [entry.seq, entry.head];
+    this.#proofs.note(entry);
     this.#uncopied.push(entry);
     await this.#copy().catch((error) => {
       throw new CanonError("UPSTREAM_UNAVAILABLE", "This payment could not be recorded. Retry with the same payment", { cause: error });

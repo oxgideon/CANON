@@ -2,7 +2,7 @@
  * Pays for a call with the real USDG contract, on a private local copy of Robinhood Chain, then checkpoints the
  * receipt. Reads mainnet but sends nothing to it: every transaction stays in the local copy.
  */
-import { DEFAULT_EQUITIES, createChain, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
+import { DEFAULT_EQUITIES, type OperatorList, createChain, randomNonce, readDex, useEnvironmentProxy, verifyCanonicalEnvelope, verifyCorrection, verifyEnvelopePayment } from "@canon/core";
 import { decodePaymentRequiredHeader, encodePaymentSignatureHeader } from "@x402/core/http";
 import { type Address, type Hex, concat, createWalletClient, erc20Abi, http, toEventSelector } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
@@ -182,9 +182,12 @@ try {
   const owners = [accounts.deployer, accounts.oracle, accounts.stranger].sort((x, y) => (x.address.toLowerCase() < y.address.toLowerCase() ? -1 : 1));
   const multisig = await chain.deploy("Fixtures", "MockMultisig", [owners.map((o) => o.address), 2n]);
   await chain.test.waitForTransactionReceipt({ hash: await wallet.writeContract({ address: USDG, abi: erc20Abi, functionName: "transfer", args: [multisig, 100_000n] }) });
-  const answers = { terms: [due.payer, due.asset, due.payTo, due.amountUnits].join(",").toLowerCase(), valid_before: String(due.validBefore), decision: "refund", requested_by: "a", approved_by: "b", wallet: multisig, deployment: "check" };
-  const config = loadConfig({ NODE_ENV: "test", RPC_URL: chain.rpcUrl, REFUND_WALLET_ADDRESS: multisig, X402_PAY_TO: due.payTo });
-  const refunds = new Refunds(config, createChain(config.chain), api.store, async () => [answers] as never);
+  const answers = { terms: [due.payer, due.asset, due.payTo, due.amountUnits].join(",").toLowerCase(), valid_before: String(due.validBefore), decision: "refund", deployment: (await api.service.payments.decider.identity()).id };
+  const config = loadConfig({ NODE_ENV: "test", RPC_URL: chain.rpcUrl, X402_PAY_TO: due.payTo });
+  const small = (address: string) => address.toLowerCase() as Hex;
+  const current = { deployment: answers.deployment, chainId: config.chain.chainId, terms: { vaults: [small(due.payTo)], assets: [small(due.asset)], refundWallet: small(multisig) } } as OperatorList;
+  const agreed = { current, refund: () => ["a", "b"], refunds: [], wallets: [{ address: small(multisig), since: 0 }] };
+  const refunds = new Refunds(config, createChain(config.chain), api.store, async () => [answers] as never, agreed);
   const { typed } = await refunds.prepare(due.id);
   const refundCall = await refunds.sign(due.id, concat(await Promise.all(owners.slice(0, 2).map((o) => o.signTypedData(typed)))));
   const submit = async (data: Hex) => chain.test.waitForTransactionReceipt({ hash: await createWalletClient({ account: accounts.stranger, transport: http(chain.rpcUrl) }).sendTransaction({ to: USDG, data, chain: null }) });
@@ -195,9 +198,10 @@ try {
   const early2 = (await refunds.check(due.id)).status;
   await chain.test.mine({ blocks: 3 });
   const { status: ended } = await refunds.check(due.id);
+  await api.service.maintain(); // The API looks for itself.
   const refunded = await api.store.findPayment({ id: due.id });
   ensure(first.status === "success" && second.status === "success" && JSON.stringify(second.logs.map((l) => l.topics[0])) === JSON.stringify([toEventSelector("AuthorizationAlreadyUsed(address,bytes32)")]), `the real contract answered a repeated refund with ${second.status} and ${second.logs.length} events`);
-  ensure((await held()) - poorer === BigInt(due.amountUnits) && early2 === "signed" && ended === "refunded" && refunded?.refundTransactionHash === first.transactionHash, `the refund ended as ${early2}, ${ended}`);
+  ensure((await held()) - poorer === BigInt(due.amountUnits) && early2 === "signed" && ended === "refunded" && refunded?.refundTransactionHash === first.transactionHash, `the refund ended as ${early2}, ${ended}, and the payment as ${refunded?.status} with ${refunded?.refundTransactionHash}`);
   console.log("ok    Refund: the real contract paid it once from a mock multisig. A second submission reported success, and moved nothing. It counted only once final");
 } catch (error) {
   console.log(`FAIL  ${(error as Error).message}`);

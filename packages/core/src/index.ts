@@ -7,6 +7,7 @@ export * from "./data.js";
 export * from "./payload.js";
 export * from "./verify.js";
 export * from "./sign.js";
+export * from "./authority.js";
 export * from "./merkle.js";
 export * from "./http.js";
 export * from "./normalize/index.js";

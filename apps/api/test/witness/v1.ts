@@ -21,7 +21,7 @@ export async function installV1(sql: Sql, standby = false): Promise<void> {
   await sql(readFileSync(new URL("../../witness/schema.sql", import.meta.url), "utf8"));
   await sql("INSERT INTO canon_witness.state (deployment, require_standby) VALUES ($1, $2)", [randomUUID(), standby]);
   const known = (await sql("SELECT rolname FROM pg_roles")).map(({ rolname }) => rolname);
-  for (const [login, role] of [["api", "canon_witness_api"], ["alice", "canon_witness_operator"], ["bob", "canon_witness_operator"]])
+  for (const [login, role] of [["api", "canon_witness_api"], ["alice", "canon_witness_operator"], ["bob", "canon_witness_operator"], ["carol", "canon_witness_operator"]])
     if (!known.includes(login)) await sql(`CREATE ROLE ${login} LOGIN IN ROLE ${role}`);
 }
 

@@ -12,6 +12,7 @@
     "checkpoint": "tsx --env-file-if-exists=../../.env src/cli/checkpoint.ts",
     "refunds": "tsx --env-file-if-exists=../../.env src/cli/refunds.ts",
     "witness": "tsx --env-file-if-exists=../../.env src/cli/witness.ts",
+    "operator": "tsx --env-file-if-exists=../../.env src/cli/operator.ts",
     "check:live": "tsx --env-file-if-exists=../../.env src/cli/check-live.ts",
     "check:fork": "tsx --env-file-if-exists=../../.env test/fork-check.ts",
     "db:generate": "drizzle-kit generate --config drizzle.sqlite.config.ts && drizzle-kit generate --config drizzle.pg.config.ts"

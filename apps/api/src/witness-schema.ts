@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { ClientBase } from "pg";
+import { type OperatorList, contentHash, listText, parseList } from "@canon/core";
 import type { Store } from "./db/store.js";
 import { GENESIS, WITNESS_VERSION, compareHistories, nextHead, readEntries } from "./witness.js";
 
@@ -16,6 +17,7 @@ const VERSIONS: Record<number, { file: string; schema: string }> = {
   2: { file: "0002_version.sql", schema: "e20af19042e1db81a5be1b51cda2aef45639363b7b1b486858e86250e8c06ee3" },
   3: { file: "0003_late_registration.sql", schema: "141ae4de5d8310b70da81773a821dbfe338fbf4fc4760c6979d56285737d39b0" },
   4: { file: "0004_freeze.sql", schema: "26e6d53ae215b8ed5be9555842d24a03d195387c315400c82da227149af87d1c" },
+  5: { file: "0005_operator_signatures.sql", schema: "78fbb34748819f644054f22b531c4ad97d02bb4a05e5c0535b50925b1994b037" },
 };
 const read = (path: string) => readFileSync(new URL(`../witness/${path}`, import.meta.url), "utf8");
 const upgradeTo = (version: number) => read(`upgrades/${VERSIONS[version]!.file}`);
@@ -60,7 +62,9 @@ const PAYMENT_COLUMNS = ["key", "epoch", "valid_before", "terms", "held", "decis
 const LATE_COLUMNS = ["late_transaction", "late_log_index", "late_block", "late_block_hash"];
 /** Since version 4. */
 const CLOSED_COLUMNS = ["closed"];
-const columnsOf = (version: number) => [...PAYMENT_COLUMNS, ...(version >= 3 ? LATE_COLUMNS : []), ...(version >= 4 ? CLOSED_COLUMNS : [])];
+/** Since version 5. */
+const DISPROVED_COLUMNS = ["disproved"];
+const columnsOf = (version: number) => [...PAYMENT_COLUMNS, ...(version >= 3 ? LATE_COLUMNS : []), ...(version >= 4 ? CLOSED_COLUMNS : []), ...(version >= 5 ? DISPROVED_COLUMNS : [])];
 
 export interface Examination {
   version: number;
@@ -96,6 +100,28 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     add("approval", ...Object.values(a));
     approvals.push(a);
   }
+  // What came with signatures. The digest covers it, and does not change for records from before.
+  const signed = new Map<string, Row>();
+  const lists = new Map<string, OperatorList>();
+  if (version >= 5) {
+    for await (const a of rowsOf(client, "SELECT id::text, request_id, message::text, signatures::text, seq::text, void::text FROM canon_witness.approvals a WHERE request_id IS NOT NULL ORDER BY a.id")) {
+      add("signed", ...Object.values(a));
+      signed.set(a.id!, a);
+    }
+    for await (const l of rowsOf(client, "SELECT version::text, hash, document FROM canon_witness.lists l ORDER BY l.version")) {
+      add("list", ...Object.values(l));
+      try {
+        const list = parseList(l.document!);
+        if (contentHash(l.document!) !== l.hash || String(list.version) !== l.version) throw new Error("it has another hash or version");
+        lists.set(l.version!, list);
+      } catch (error) {
+        problem(`list ${l.version} of the operators: ${(error as Error).message}`);
+      }
+    }
+  }
+  /** Approvals that a revocation took the effect from. */
+  const voided = new Set<string>();
+  let current = 0;
   const unused = new Map<string, Row[]>();
   for (const a of approvals) if (a.approved_by) unused.set(`${a.action} ${a.target}`, [...(unused.get(`${a.action} ${a.target}`) ?? []), a]);
 
@@ -132,7 +158,7 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     } else if (kind === "register" || kind === "late") {
       if (p) problem(`${where}: payment ${key} was registered before`);
       if (isApi && second !== epoch) problem(`${where}: payment ${key} names another epoch`);
-      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null, late_transaction: null, late_log_index: null, late_block: null, late_block_hash: null, closed: "false" };
+      const made: Row = { key: key!, epoch: second, valid_before: first, terms: data!.slice(first.length + second.length + 2), held: null, decision: null, content_hash: null, corrected_transaction: null, correction_hash: null, late_transaction: null, late_log_index: null, late_block: null, late_block_hash: null, closed: "false", disproved: "false" };
       if (kind === "late") {
         const [terms, ...proof] = made.terms!.split(" ");
         if (proof.length !== LATE_COLUMNS.length) problem(`${where}: the evidence for payment ${key} is not complete`);
@@ -152,10 +178,11 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     } else if (kind === "correct") {
       if (p?.decision !== "response" || p.correction_hash) problem(`${where}: payment ${key} could not be corrected`);
       else Object.assign(p, { corrected_transaction: first, correction_hash: second });
-    } else if (["confirm", "release", "refund", "resume", "close", "import"].includes(kind!)) {
+    } else if (["confirm", "release", "refund", "resume", "close", "import", "disprove", "list", "start", "recover"].includes(kind!)) {
       const queue = unused.get(`${kind} ${key}`) ?? [];
       const i = queue.findIndex((a) => a.approved_by === actor && data!.startsWith(`${a.requested_by} `) && a.requested_by !== actor);
       if (i < 0) problem(`${where}: there is no approval for this ${kind}`);
+      else if ((current || kind === "start") && signed.get(queue[i]!.id!)?.seq !== row.seq) problem(`${where}: nobody signed this ${kind}`);
       const n = Number(i < 0 ? NaN : data!.slice(queue[i]!.requested_by!.length + 1).split(" ")[0]);
       if (i >= 0) queue.splice(i, 1);
       let freed = 0;
@@ -174,8 +201,29 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
       }
       if (kind === "confirm" && n !== 0) freed = free("cold start");
       if (kind === "release" && p && !p.decision) (p.held = null), (freed = 1);
-      if (kind === "refund" && p?.decision !== "refund") problem(`${where}: no refund was decided for payment ${key}`);
+      if (kind === "disprove") {
+        if (p?.decision !== "void" || p.disproved === "true") problem(`${where}: payment ${key} was not called void`);
+        else (p.disproved = "true"), (freed = 1);
+      }
+      if (["list", "start", "recover"].includes(kind!)) {
+        const list = lists.get(key!);
+        if (key !== String(++current) || !list || contentHash(listText(list)) !== data!.split(" ").at(-1)) problem(`${where}: this is not list ${current} of the operators`);
+        const now = list?.revoked.filter((r) => r.version === list.version) ?? [];
+        for (const r of now)
+          for (const a of approvals) {
+            const s = signed.get(a.id!);
+            if (!s?.seq || voided.has(a.id!) || Number(s.seq) <= r.seq || Number(s.seq) >= seq || !Object.hasOwn(JSON.parse(s.signatures!), r.person)) continue;
+            voided.add(a.id!);
+            const about = expected.get(a.target!);
+            if (a.action === "close" && about && !about.decision) about.closed = "false";
+            if (a.action === "disprove" && about) about.disproved = "false";
+          }
+        if (now.length) for (const u of undecided.values()) if (u.held === null || u.held === "cold start" || u.held === "frozen") (u.held = "revoked"), freed++;
+      }
+      if (kind === "refund" && p?.decision !== "refund" && p?.disproved !== "true") problem(`${where}: no refund was decided for payment ${key}`);
       if (i >= 0 && n !== freed) problem(`${where}: it says ${n}, and should say ${freed}`);
+    } else if (kind === "suspend") {
+      if (data !== String(current) || !lists.get(data)?.operators.some(({ person }) => person === key)) problem(`${where}: ${key} is not on list ${current} of the operators`);
     } else if (kind === "freeze") {
       let n = 0;
       for (const u of undecided.values()) if (u.held === null) (u.held = "frozen"), n++;
@@ -198,9 +246,13 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
     for await (const r of rowsOf(client, "SELECT id::text, records FROM canon_witness.proposals p ORDER BY p.id")) {
       add("proposal", r.id, r.records);
       const asked = approvals.find((a) => a.id === r.id);
-      if (asked?.action !== "import" || asked.target !== createHash("sha256").update(r.records as string).digest("hex")) problem(`proposal ${r.id} is not what was asked for`);
+      const digest = createHash("sha256").update(r.records as string).digest("hex");
+      const content = asked?.action === "list" ? (JSON.parse(signed.get(asked.id!)?.message ?? "{}") as { content?: string }).content : `0x${asked?.target}`;
+      if (!["import", "list"].includes(asked?.action ?? "") || content !== `0x${digest}`) problem(`proposal ${r.id} is not what was asked for`);
     }
   }
+  if (lists.size !== current) problem(`the history has ${current} lists of operators, and there are ${lists.size}`);
+  for (const [id, s] of signed) if ((s.void === "true") !== voided.has(id)) problem(`approval ${id} ${s.void === "true" ? "does not count" : "counts"}, and the history says otherwise`);
   if (state.epoch !== epoch) problem("the current epoch is not the one that the history opened last");
   for (const left of unused.values()) for (const a of left) problem(`approval ${a.id} (${a.action} ${a.target}) is not in the history`);
 

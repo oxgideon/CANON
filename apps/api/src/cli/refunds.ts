@@ -14,9 +14,12 @@
 import { amountFromUnits, createChain, useEnvironmentProxy } from "@canon/core";
 import pg from "pg";
 import { type Hex, getAddress, isAddress, isHex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { type OperatorSession, operatorKey, parsePin, signOrSave } from "../authority.js";
 import { loadConfig } from "../config.js";
 import { openStore } from "../db/store.js";
-import { Refunds } from "../refunds.js";
+import { Refunds, evidenceContent } from "../refunds.js";
+import { openSession } from "../witness.js";
 
 const config = loadConfig({ ...process.env, X402_ENFORCE: "false", WITNESS_DATABASE_URL: undefined });
 const { env } = config;
@@ -25,6 +28,7 @@ const [command = "list", id = "", value = ""] = process.argv.slice(2).filter((ar
 const print = (data: unknown) => console.log(JSON.stringify(data, (_, v) => (typeof v === "bigint" ? v.toString() : v), 2));
 const isHash = (hash: string): hash is Hex => /^0x[0-9a-fA-F]{64}$/.test(hash);
 
+const account = operatorKey(process.env, privateKeyToAccount);
 const store = await openStore(env.DATABASE_URL, { readOnly: true });
 let witness: pg.Client | null = null;
 /** Connects only for the commands that need it. */
@@ -46,7 +50,17 @@ const heldFor = async (key: string): Promise<string | null> => {
   }
 };
 // The stand-in for USDG on a local test chain has other code. Outside one, refunds are refused before this is looked at.
-const refunds = new Refunds(config, createChain(config.chain), store, query, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
+const make = (session: OperatorSession | null) => new Refunds(config, createChain(config.chain), store, query, session?.operators ?? { current: null, refund: () => null, refunds: [], wallets: [] }, env.NODE_ENV === "test" ? ((process.env.TEST_USDG_CODE as Hex | undefined) ?? undefined) : undefined);
+/** Checks who the operators are, and all that they approved. */
+const opened = async () => {
+  const pin = parsePin(env.OPERATOR_LIST ?? "");
+  if (!pin) throw new Error("Set OPERATOR_LIST to the list of operators that you know: a version and a hash");
+  const session = await openSession(query, pin);
+  return { session, refunds: make(session) };
+};
+/** Signs what the first of two operators asks for, or says what to sign. */
+const ask = async (session: OperatorSession, action: string, key: string, content: Hex) =>
+  signOrSave(session, { step: "request", message: session.message(action, key, content), payload: null }, account);
 try {
   if (command === "list") {
     const rows = await store.unsignedPayments();
@@ -66,22 +80,26 @@ try {
     if (!row || row.status !== "settled" || row.finalizedAt === null) throw new Error("Only a payment that is settled, in a finalized block, can be closed");
     const held = await heldFor(row.authorizationKey);
     if (held) throw new Error(`The witness holds payment ${row.id}: ${held}. While it is, nothing is decided. First one operator has to run \`witness release ${row.authorizationKey}\`, and another has to approve it. Look into it first: a refund for a payment that was already answered or refunded cannot be taken back`);
-    const { transactionHash } = await refunds.original(row.authorizationKey);
-    const [at] = await query<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()");
-    const [asked] = await query<{ id: string }>("SELECT canon_witness.request('close', $1, $2, $3) AS id", [row.authorizationKey, at?.seq, at?.head]);
-    console.log(`The payment was made in ${transactionHash}. Another person now has to look at it and run: witness approve ${asked?.id}. Then the response is given up, unless it was decided on first, and the running API decides for a refund within two minutes. Once the list shows refund_due, request the refund.`);
-  } else if (command === "request") console.log(`Another person now has to look at the payment and run: witness approve ${await refunds.request(id)}`);
-  else if (command === "prepare") print((await refunds.prepare(id)).typed);
-  else if (command === "sign" && isHex(value)) print({ to: config.chain.usdg, value: "0", data: await refunds.sign(id, value) });
+    const { session, refunds } = await opened();
+    const original = await refunds.original(row.authorizationKey);
+    console.log(`The payment was made in ${original.transactionHash}. ${await ask(session, "close", row.authorizationKey, evidenceContent(original))}. Then the response is given up, unless it was decided on first, and the running API decides for a refund within two minutes. Once the list shows refund_due, request the refund.`);
+  } else if (command === "request") {
+    const { session, refunds } = await opened();
+    const { key, content } = await refunds.request(id);
+    console.log(await ask(session, "refund", key, content));
+  }
+  else if (command === "prepare") print((await (await opened()).refunds.prepare(id)).typed);
+  else if (command === "sign" && isHex(value)) print({ to: config.chain.usdg, value: "0", data: await (await opened()).refunds.sign(id, value) });
   else if (command === "sent" && isHash(value)) {
-    await refunds.sent(id, value);
+    await make(null).sent(id, value);
     console.log("Noted. Run `refunds check` once the block is final.");
   } else if (command === "check") {
+    const { refunds } = await opened();
     for (const paymentId of id ? [id] : (await store.submittedRefunds()).map((r) => r.paymentId)) {
       const { status, note, validBefore } = await refunds.check(paymentId);
       print({ id: paymentId, status, note, ...(["signed", "sent"].includes(status) && { validBefore: new Date(validBefore * 1000).toISOString(), advice: "not seen in a finalized block yet. Submitting the same bytes again is safe" }) });
     }
-  } else if (command === "reconcile" && isAddress(id) && /^\d+$/.test(value)) print(await refunds.unexplained(getAddress(id), BigInt(value)));
+  } else if (command === "reconcile" && isAddress(id) && /^\d+$/.test(value)) print(await make(null).unexplained(getAddress(id), BigInt(value)));
   else throw new Error("Usage: refunds [list | close <id> | request <id> | prepare <id> | sign <id> <signature> | sent <id> <transaction hash> | check [id] | reconcile <address> <first block>]");
 } catch (error) {
   console.error((error as Error).message);

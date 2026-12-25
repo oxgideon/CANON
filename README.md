@@ -59,6 +59,7 @@ Payments need `createCanonPayment` from `@canon/core/pay`. It ties the payment t
 | `pnpm check:fork` | Pays with the real USDG contract on a private local copy of the chain. Sends nothing to mainnet |
 | `pnpm demo` | Runs both agents against `CANON_API_URL` |
 | `pnpm --filter @canon/api refunds` | Lists paid calls that were never answered, and prepares and checks their refunds. Sends nothing, and is switched off in production |
+| `pnpm --filter @canon/api operator` | Who the operators are, what they sign, and their daily check of every decision against the chain. See [Operators](docs/DEPLOYMENT.md#operators) |
 | `pnpm --filter @canon/api witness` | For the operators of [the witness](docs/ARCHITECTURE.md#the-witness), which holds the final decision about each payment |
 | `pnpm --filter @canon/api checkpoint` | Commits waiting receipts to the registry. Sends a transaction |
 

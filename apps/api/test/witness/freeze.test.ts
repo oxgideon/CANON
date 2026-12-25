@@ -1,5 +1,7 @@
 // Version 4 of the witness: who can stop, go on, put records back and give up a response, and what no single login can do.
+import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
+import type { OperatorList } from "@canon/core";
 import pg from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { openStore } from "../../src/db/store.js";
@@ -7,7 +9,8 @@ import { WITNESS_VERSION, examine, migrate } from "../../src/witness-schema.js";
 import { GENESIS, canonicalRecords } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
-import { installV1, approve, now, rawApi, request, sqlOn } from "./v1.js";
+import { agree as together, approve, operatorEnv, request, start } from "./operators.js";
+import { installV1, now, rawApi, sqlOn } from "./v1.js";
 
 type Entry = { kind: string; key: string; data: string };
 const DECISIONS = "SELECT key, decision, content_hash, closed, corrected_transaction FROM canon_witness.payments ORDER BY key";
@@ -16,6 +19,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
   let server: Server;
   let name: string;
   let n = 0;
+  let list: OperatorList;
   const sql = <T = Record<string, any>>(text: string, values?: unknown[], login?: string) => sqlOn(server, name)<T>(text, values, login);
   const as = async <T>(work: (client: pg.Client) => Promise<T>) => {
     const client = new pg.Client({ connectionString: server.url("postgres", server.port, name) });
@@ -38,16 +42,17 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     name = `t${++n}`;
     await server.sql(`CREATE DATABASE ${name} TEMPLATE v4`);
     await sql("UPDATE canon_witness.state SET server = canon_witness._server()");
+    list = await start(sql as never);
   });
   afterAll(() => server?.destroy());
 
   const at = async () => (await sql<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()", [], "alice"))[0]!;
   const freeze = (who = "alice") => sql("SELECT canon_witness.freeze($1, 'test')", [WITNESS_VERSION], who);
   const propose = async (records: string, who = "alice") => {
-    const { seq, head } = await at();
-    return (await sql<{ id: string; digest: string }>("SELECT * FROM canon_witness.propose_import($1, $2, $3, $4)", [WITNESS_VERSION, seq, head, records], who))[0]!;
+    const { digest } = { digest: createHash("sha256").update(records).digest("hex") };
+    return { id: await request(sql as never, "import", digest, { payload: records, who }), digest };
   };
-  const agree = async (action: string, target = "") => approve(sql as never, await request(sql as never, action, target));
+  const agree = (action: string, target = "") => together(sql as never, action, target);
   const api = async () => {
     const own = rawApi(sql as never);
     await own.open(WITNESS_VERSION);
@@ -67,10 +72,10 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     await freeze();
     expect(await sql("SELECT held FROM canon_witness.payments WHERE key = 'open'")).toEqual([{ held: "frozen" }]);
     const { id, digest } = await propose(text(registered("forged"), { kind: "decide", key: "forged", data: "refund " }));
-    await expect(sql("SELECT canon_witness.approve($1, $2)", [id, digest], "alice")).rejects.toMatchObject({ code: "CW009" });
+    await expect(approve(sql as never, id, "alice", `0x${digest}`)).rejects.toMatchObject({ code: "CW009" });
     for (const [action, target] of [["resume", ""], ["release", "open"], ["refund", "answered"], ["close", "open"]] as const) {
       const asked = await request(sql as never, action, target).catch(() => null);
-      if (asked) await expect(sql("SELECT canon_witness.approve($1)", [asked], "alice")).rejects.toMatchObject({ code: "CW009" });
+      if (asked) await expect(approve(sql as never, asked, "alice")).rejects.toMatchObject({ code: "CW009" });
     }
     for (const attempt of ["decide('a','b',1,'c',now(),'open','refund',NULL)", "register('a','b',1,'c',now(),'k',1,'t',true)", "_import('', 'alice')", "_append('decide','open','refund ','api')"])
       await expect(sql(`SELECT * FROM canon_witness.${attempt}`, [], "alice"), attempt).rejects.toThrow(/permission denied/);
@@ -107,10 +112,10 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     await freeze();
     const [first, second] = [await request(sql as never, "resume"), await propose(text(registered("a")))];
     const { id, digest } = await propose(text(registered("b")));
-    await sql("SELECT canon_witness.approve($1, $2)", [id, digest], "bob");
+    await approve(sql as never, id, "bob", `0x${digest}`);
     // Each of these was right when it was asked for.
     await expect(approve(sql as never, first)).rejects.toMatchObject({ code: "CW004" });
-    await expect(sql("SELECT canon_witness.approve($1, $2)", [second.id, second.digest], "bob")).rejects.toMatchObject({ code: "CW004" });
+    await expect(approve(sql as never, second.id, "bob", `0x${second.digest}`)).rejects.toMatchObject({ code: "CW004" });
     await agree("resume");
     await expect(propose(text(registered("a")))).rejects.toMatchObject({ code: "CW014" });
     // The same for one payment, whose hold was looked into before something else happened to it.
@@ -128,7 +133,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     const store = await openStore(file);
     const genuine = [registered("paid"), { kind: "decide", key: "paid", data: "response h" }];
     await store.copyWitness(genuine.map((e, i) => ({ ...e, seq: i + 1, head: `${i}`, actor: "api" })) as never);
-    const run = (who: string, db: string, ...args: string[]) => spawnCli("witness", args, { WITNESS_OPERATOR_URL: server.url(who, server.port, name), DATABASE_URL: db });
+    const run = (who: string, db: string, ...args: string[]) => spawnCli("witness", args, { WITNESS_OPERATOR_URL: server.url(who, server.port, name), DATABASE_URL: db, ...operatorEnv(who, list) });
     await freeze();
     // Prepared by one operator: a payment that never was, with a decision for a refund.
     const forged = `${server.base}/${name}.txt`;
@@ -136,8 +141,8 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     const asked = await run("alice", ":memory:", "import", "--from", forged);
     const id = /approve (\d+)/.exec(asked.output)![1] as string;
     const before = await snapshot();
-    expect(await run("bob", file, "approve", id)).toMatchObject({ code: 1, output: expect.stringMatching(/your own copy gives other records/) });
-    await expect(approve(sql as never, id)).rejects.toMatchObject({ code: "CW015" }); // Nor without looking.
+    expect(await run("bob", file, "approve", id)).toMatchObject({ code: 1, output: expect.stringMatching(/your own look gives something else/) });
+    await expect(approve(sql as never, id, "bob", `0x${"0".repeat(64)}`)).rejects.toMatchObject({ code: "CW015" }); // Nor with a hash of something else.
     expect(await snapshot()).toBe(before);
     // What both of them have is put back, from the database or from a file that was kept.
     const kept = `${server.base}/${name}-kept.txt`;
@@ -188,7 +193,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     // Without the check when it is proposed, the approval would still undo all of it.
     const { id } = await propose(many);
     await sql("UPDATE canon_witness.proposals SET records = records || E'\\ndecide\\tanswered\\trefund ' WHERE id = $1", [id]);
-    await expect(sql("SELECT canon_witness.approve($1, target) FROM canon_witness.approvals WHERE id = $1", [id])).rejects.toThrow(/decided twice/);
+    await expect(approve(sql as never, id)).rejects.toThrow(/decided twice/);
     expect(await snapshot()).toBe(before);
   }, 60_000);
 
@@ -197,7 +202,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     for (const key of ["closed", "old", "young", "held", "undone"]) await own.register(key);
     for (const key of ["closed", "young"]) await expect(own.decide(key, "refund")).rejects.toMatchObject({ code: "CW013" });
     const asked = await request(sql as never, "close", "closed");
-    await expect(sql("SELECT canon_witness.approve($1)", [asked], "alice")).rejects.toMatchObject({ code: "CW009" });
+    await expect(approve(sql as never, asked, "alice")).rejects.toMatchObject({ code: "CW009" });
     await approve(sql as never, asked);
     expect(await own.decide("closed", "response", "h")).toMatchObject({ decision: null, held: "closed" });
     expect(await own.decide("closed", "refund")).toMatchObject({ decision: "refund", held: null });
@@ -243,7 +248,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     await agree("close", "a");
     await freeze();
     const { id, digest } = await propose(text(registered("c")));
-    await sql("SELECT canon_witness.approve($1, $2)", [id, digest], "bob");
+    await approve(sql as never, id, "bob", `0x${digest}`);
     expect(await problems()).toEqual([]);
     for (const [change, back, found] of [
       ["UPDATE canon_witness.state SET frozen = false", "UPDATE canon_witness.state SET frozen = true", /not stopped/],
@@ -285,18 +290,18 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       await freeze();
       return Boolean(await api());
     }],
-    ["the second person has the same records", "approve", "p_digest IS DISTINCT FROM a.target", "false", async () => {
+    ["the second person has the same records", "approve", "p_content IS DISTINCT FROM a.message->>'content'", "false", async () => {
       await freeze();
-      return Boolean(await sql("SELECT canon_witness.approve($1, 'other')", [(await propose(text(registered("k")))).id], "bob"));
+      return Boolean(await approve(sql as never, (await propose(text(registered("k")))).id, "bob", "0xother"));
     }],
-    ["the history is the one that was looked at", "approve", "NOT s.frozen OR s.seq <> at_seq", "false", async () => {
+    ["the history is the one that was looked at", "_fits", "AND s.seq <> p_seq", "AND false", async () => {
       await freeze();
       const early = await request(sql as never, "resume");
       const { id, digest } = await propose(text(registered("k")));
-      await sql("SELECT canon_witness.approve($1, $2)", [id, digest], "bob");
+      await approve(sql as never, id, "bob", `0x${digest}`);
       return Boolean(await approve(sql as never, early));
     }],
-    ["nothing happened to the payment since", "approve", "a.action IN ('release', 'close') AND EXISTS", "false AND EXISTS", async () => {
+    ["nothing happened to the payment since", "_fits", "IN ('release', 'close', 'disprove') AND EXISTS", "IS NULL AND EXISTS", async () => {
       const own = await api();
       await own.register("k");
       await own.open(WITNESS_VERSION);
@@ -307,7 +312,7 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     ["what an import leaves undecided is held", "approve", "SET held = 'quarantine'", "SET held = held", async () => {
       await freeze();
       const { id, digest } = await propose(text(registered("k")));
-      await sql("SELECT canon_witness.approve($1, $2)", [id, digest], "bob");
+      await approve(sql as never, id, "bob", `0x${digest}`);
       await agree("resume");
       const [row] = await sql("SELECT held FROM canon_witness.payments");
       return row!.held === null;
@@ -318,8 +323,9 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
       throw error;
     });
     expect(await works()).toBe(false);
-    await sql("TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals");
+    await sql("TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists");
     await sql("UPDATE canon_witness.state SET seq = 0, head = $1, epoch = NULL, holder = NULL, lease_until = '-infinity', frozen = false", [GENESIS]);
+    await start(sql as never);
     const [{ source }] = (await sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace", [fn])) as [{ source: string }];
     expect(source.split(from)).toHaveLength(2);
     await sql(source.replace(from, to));
@@ -330,22 +336,21 @@ describe.skipIf(!HAS_CLUSTERS)("stopping the witness, and putting records back",
     await freeze();
     const id = await request(sql as never, "resume");
     const [{ source }] = (await sql("SELECT pg_get_functiondef('canon_witness.approve'::regproc) AS source")) as [{ source: string }];
-    await sql(source.replace("a.requested_by = session_user", "false"));
-    const alone = () => sql("SELECT canon_witness.approve($1)", [id], "alice");
+    await sql(source.replace("a.requested_by = session_user OR a.signatures ? p_person", "false"));
+    const alone = () => approve(sql as never, id, "alice");
     await expect(alone()).rejects.toMatchObject({ code: "23514" });
     await sql(source);
     const [{ name: check }] = (await sql("SELECT conname AS name FROM pg_constraint WHERE conrelid = 'canon_witness.approvals'::regclass AND contype = 'c'")) as [{ name: string }];
     await sql(`ALTER TABLE canon_witness.approvals DROP CONSTRAINT ${check}`);
     await expect(alone()).rejects.toMatchObject({ code: "CW009" });
-    await sql(source.replace("a.requested_by = session_user", "false"));
+    await sql(source.replace("a.requested_by = session_user OR a.signatures ? p_person", "false"));
     await alone();
   });
 
-  it("goes back to version 3 only while operators have used nothing that it does not know", async () => {
-    await expect(as((client) => migrate(client, "downgrade", { check: true }))).resolves.toMatchObject({ from: WITNESS_VERSION });
-    await freeze();
-    await expect(as((client) => migrate(client, "downgrade", { check: true }))).rejects.toThrow();
-    await agree("resume");
-    await expect(as((client) => migrate(client, "downgrade", { check: true }))).rejects.toThrow();
+  it("goes back to version 4 only while there is no list of operators, because version 4 knows no signatures", async () => {
+    await expect(as((client) => migrate(client, "downgrade", { check: true }))).rejects.toThrow(/may not understand|does not know/);
+    await server.sql("CREATE DATABASE unused TEMPLATE v4");
+    name = "unused";
+    await expect(as((client) => migrate(client, "downgrade", { check: true }))).resolves.toMatchObject({ from: WITNESS_VERSION, to: 1 });
   });
 });

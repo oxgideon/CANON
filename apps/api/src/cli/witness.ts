@@ -19,16 +19,24 @@
  *   witness records                print what our copy of the history would put back after a loss
  *   witness import [--from <file>] ask to put lost records back, from our copy or from what `records` printed earlier
  *   witness resume                 ask to end a stop, once nothing is missing
+ *   witness disprove <key>         state that a payment which was called void was made, so that it can be refunded
  *   witness approve <number>       approve what another person asked for. All of the above but freeze need this
+ *     --list <version>:<hash>      for a list of operators: the one that you were given, by its hash
  *     --from <file>                for an import: your own copy, if it is not the one in DATABASE_URL
+ *
+ * All of these but status, held, freeze and records also need OPERATOR_LIST, and a signature with your own key. Without
+ * one, they print the message to sign on your device, and `operator submit` hands it in. See Operators in the same guide.
  */
 import { readFileSync } from "node:fs";
-import { createChain, useEnvironmentProxy } from "@canon/core";
+import { ZERO_HASH, contentHash, createChain, listProblem, parseList, useEnvironmentProxy } from "@canon/core";
 import pg from "pg";
+import type { Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+import { type OperatorSession, type Pending, operatorKey, parsePin, signOrSave } from "../authority.js";
 import { loadConfig } from "../config.js";
 import { openStore } from "../db/store.js";
-import { Refunds } from "../refunds.js";
-import { WITNESS_VERSION, aboutWitness, canonicalRecords, compareHistories, importedSince, readEntries } from "../witness.js";
+import { Refunds, evidenceContent } from "../refunds.js";
+import { WITNESS_VERSION, aboutWitness, canonicalRecords, compareHistories, importedSince, openSession, readEntries } from "../witness.js";
 import { examine, install, migrate } from "../witness-schema.js";
 
 const [command = "status", ...args] = process.argv.slice(2).filter((arg) => arg !== "--");
@@ -63,6 +71,7 @@ async function records() {
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 
 async function run(): Promise<void> {
+  const account = operatorKey(process.env, privateKeyToAccount);
   if (command === "records") return process.stdout.write(`${(await records()).text}\n`) as unknown as void;
   const client = new pg.Client({ connectionString: need(ADMIN.includes(command) ? "WITNESS_ADMIN_URL" : "WITNESS_OPERATOR_URL"), connectionTimeoutMillis: 10_000 });
   await client.connect();
@@ -79,13 +88,22 @@ async function run(): Promise<void> {
     const one = async (sql: string, values: unknown[] = []) => (await client.query(sql, values)).rows[0];
     if (command === "held") return print((await client.query("SELECT * FROM canon_witness.held_payments()")).rows);
     if (command === "freeze") return console.log(`Stopped. ${(await one("SELECT canon_witness.freeze($1, $2) AS n", [WITNESS_VERSION, args.join(" ")])).n} more payments are held. Nothing is registered or decided until one operator has run \`witness resume\`, and another has approved it.`);
-    if (command === "approve") return console.log((await one("SELECT canon_witness.approve($1, $2) AS done", [args[0], await examined(client, args[0])])).done);
+    if (command === "approve") {
+      const session = await opened(client);
+      const asked = await session.pending(args[0]);
+      return console.log(await signOrSave(session, await session.second(asked, await examined(client, session, asked)), account));
+    }
     if (command === "import") {
       const { text, digest } = await records();
-      const at = await one("SELECT seq, head FROM canon_witness.status()");
-      const { id, digest: theirs } = await one("SELECT * FROM canon_witness.propose_import($1, $2, $3, $4)", [WITNESS_VERSION, at.seq, at.head, text]);
-      if (theirs !== digest) throw new Error("The witness computed another digest than this command");
-      return console.log(`${text ? text.split("\n").length : 0} records, digest ${digest}. They contradict nothing at the witness. Another person now has to run, with a copy of their own: witness approve ${id}`);
+      const session = await opened(client);
+      const done = await signOrSave(session, { step: "request", message: session.message("import", digest, `0x${digest}`), payload: text }, account);
+      return console.log(`${text ? text.split("\n").length : 0} records, digest ${digest}. The other person needs a copy of their own. ${done}`);
+    }
+    if (command === "disprove") {
+      const session = await opened(client);
+      const target = args[0] ?? "";
+      const content = await evidence(client, session, target);
+      return console.log(await signOrSave(session, { step: "request", message: session.message("disprove", target, content), payload: null }, account));
     }
 
     const store = await primary();
@@ -94,17 +112,16 @@ async function run(): Promise<void> {
       const { problem, ...at } = await compareHistories(store, read, false);
       const restored = problem !== null && (await importedSince(store, read, at));
       if (command === "status") {
-        const pending = (await client.query("SELECT * FROM canon_witness.pending_approvals()")).rows;
+        const pending = (await client.query("SELECT * FROM canon_witness.pending_approvals()")).rows.map(({ payload: _, ...asked }) => asked);
         return print({ ...(await aboutWitness((text) => client.query(text))), ...(await one("SELECT * FROM canon_witness.status()")), ourCopy: restored ? "an import put back all that our copy has. The API begins a new copy when it starts" : (problem ?? "agrees"), pending });
       }
       if (["confirm", "release", "resume"].includes(command)) {
         if (problem && !restored) throw new Error(`Refused: ${problem}. Decisions were lost, so do not go on. Use freeze, and then import`);
-        const now = await one("SELECT seq, head FROM canon_witness.status()");
-        if (!restored && (Number(now.seq) !== at.seq || now.head !== at.head)) throw new Error("Refused: the history changed meanwhile. Run this again");
-        const { id } = await one("SELECT canon_witness.request($1, $2, $3, $4) AS id", [command, args[0] ?? "", now.seq, now.head]);
-        return console.log(`Another person now has to run: witness approve ${id}`);
+        const session = await opened(client);
+        if (!restored && (session.at.seq !== at.seq || session.at.head !== at.head)) throw new Error("Refused: the history changed meanwhile. Run this again");
+        return console.log(await signOrSave(session, { step: "request", message: session.message(command, args[0] ?? ""), payload: null }, account));
       }
-      throw new Error("Usage: witness [install | digest | upgrade | downgrade | status | held | freeze | confirm | release <key> | records | import | resume | approve <number>]");
+      throw new Error("Usage: witness [install | digest | upgrade | downgrade | status | held | freeze | confirm | release <key> | records | import | resume | disprove <key> | approve <number>]");
     } finally {
       await store.close();
     }
@@ -113,24 +130,46 @@ async function run(): Promise<void> {
     if (warning) throw new Error(`It is not certain that this was saved: ${warning}. Look at the status before trying again`);
   }
 }
-/** What the second person has to see for themselves before they approve. Returns the digest of their own records for an import. */
-async function examined(client: pg.Client, id: string | undefined): Promise<string | null> {
-  const [asked] = (await client.query("SELECT * FROM canon_witness.pending_approvals() WHERE id = $1", [id])).rows as { action: string; target: string; detail: string }[];
-  if (asked?.action === "import") return (await records()).digest;
-  if (asked?.action !== "refund" && asked?.action !== "close") return null;
+async function opened(client: pg.Client): Promise<OperatorSession> {
+  const pin = parsePin(settings().env.OPERATOR_LIST ?? "");
+  if (!pin) throw new Error("Set OPERATOR_LIST to the list of operators that you know: a version and a hash");
+  return openSession(async (text, values) => (await client.query(text, values)).rows, pin);
+}
+/** Finds the payment on the chain, through this operator's own provider, and says what there is to agree to. */
+async function evidence(client: pg.Client, session: OperatorSession, target: string, refund = false): Promise<Hex> {
   const config = settings();
   if (config.env.OUTBOUND_USE_ENV_PROXY) useEnvironmentProxy();
-  const wallet = asked.detail.split(" ")[3];
-  if (asked.action === "refund" && wallet?.toLowerCase() !== config.env.REFUND_WALLET_ADDRESS?.toLowerCase()) throw new Error(`Refused: this asks to pay from ${wallet}, and your REFUND_WALLET_ADDRESS is ${config.env.REFUND_WALLET_ADDRESS ?? "not set"}`);
   const store = await primary();
   try {
-    const refunds = new Refunds(config, createChain(config.chain), store, async (text, values) => (await client.query(text, values)).rows as never);
-    const { payer, vault, amountUnits, transactionHash } = await refunds.original(asked.target);
-    console.log(`The chain shows this payment: ${amountUnits} units from ${payer} to the vault ${vault}, in ${transactionHash}`);
-    return null;
+    const refunds = new Refunds(config, createChain(config.chain), store, async (text, values) => (await client.query(text, values)).rows as never, session.operators);
+    const original = await refunds.original(target);
+    console.log(`The chain shows this payment: ${original.amountUnits} units from ${original.payer} to the vault ${original.vault}, in ${original.transactionHash}`);
+    return refund ? refunds.content(original) : evidenceContent(original);
   } finally {
     await store.close();
   }
+}
+/** What the second person has to see for themselves before they approve. Returns the hash of what they arrived at. */
+async function examined(client: pg.Client, session: OperatorSession, { action, target, payload, message }: Pending): Promise<Hex> {
+  if (action === "import") return `0x${(await records()).digest}`;
+  if (action === "refund") return evidence(client, session, target, true);
+  if (action === "close" || action === "disprove") return evidence(client, session, target);
+  if (action !== "list") return ZERO_HASH;
+  const next = parseList(payload as string);
+  const config = settings();
+  const store = await primary();
+  try {
+    const problem = (await listProblem(next, session.list, "list", message.issuedAt)) ?? (next.terms.refundWallet === session.list.terms.refundWallet ? null
+      : await new Refunds(config, createChain(config.chain), store, async (text, values) => (await client.query(text, values)).rows as never, session.operators).walletInUse());
+    if (problem) throw new Error(`Refused: ${problem}`);
+  } finally {
+    await store.close();
+  }
+  // Whoever approves this has to know what they want, and not only what they are shown.
+  const wanted = after("list");
+  const hash = contentHash(payload as string);
+  if (wanted !== `${next.version}:${hash}`) throw new Error(`This is list ${next.version}:\n${JSON.stringify(next, null, 2)}\nCompare it with the one that you were given, whose hash \`operator hash\` prints. Then run: witness approve <number> --list <version>:<hash>`);
+  return hash;
 }
 /** What only the owner of the witness can do. */
 async function administer(client: pg.Client): Promise<void> {

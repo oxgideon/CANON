@@ -509,6 +509,13 @@ export class Store {
     return this.#current(id, await this.#move(this.db, id, OPEN, { status: "refund_due", payload: null, failureReason: reason as never }));
   }
 
+  /** Two operators stated that these were made, although they were called void. The witness's word for that is in our copy. */
+  async followDisproved(): Promise<PaymentRow[]> {
+    const { payments, witnessLog: w } = this.t;
+    return this.db.update(payments).set({ status: "refund_due", failureReason: "it was called void, and the chain shows that it was made", updatedAt: Date.now() })
+      .where(and(eq(payments.status, "void"), inArray(payments.authorizationKey, this.db.select({ key: w.key }).from(w).where(eq(w.kind, "disprove"))))).returning();
+  }
+
   async findRefund(paymentId: string): Promise<RefundRow | null> {
     const { refunds } = this.t;
     return (await this.db.select().from(refunds).where(eq(refunds.paymentId, paymentId)))[0] ?? null;

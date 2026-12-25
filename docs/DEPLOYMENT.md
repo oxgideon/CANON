@@ -91,7 +91,7 @@ Paid calls need [the witness](ARCHITECTURE.md#the-witness). In production the AP
 It needs a Postgres server with a synchronous standby (`synchronous_standby_names`). Only Postgres 16 on Linux has been tested, and no managed service has been tested. To set it up:
 
 1. Create an empty database, and run `witness install` with `WITNESS_ADMIN_URL` set to its owner's login, and `DATABASE_URL` to the primary database. It refuses if that database was used with a witness before. Commands are run as `pnpm --filter @canon/api witness <command>`. `--without-standby` is for tests only.
-2. Create one login for the API with the role `canon_witness_api`, and one for **each person** with `canon_witness_operator`. The witness tells people apart by their logins, so nobody may hold two. Keep the owner's login offline: it can change anything.
+2. Create one login for the API with the role `canon_witness_api`, and one for **each person** with `canon_witness_operator`. Nobody may hold two. Keep the owner's login offline: it can change anything.
 3. Give each person a login of their own to the primary database, that can read everything and change only the record of refunds. The API's login could write payments. Run this as the login that the API uses, after the API has started once:
 
    ```sql
@@ -104,8 +104,9 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
    ```
 
    Then, for each person: `CREATE ROLE <name> LOGIN PASSWORD '…' IN ROLE canon_operator`.
-4. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` and `DATABASE_URL` to their own logins, `RPC_URL` to a provider that they chose themselves, and `X402_PAY_TO`, `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS` from their own records.
-5. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
+4. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` and `DATABASE_URL` to their own logins, and `RPC_URL` to a provider that they chose themselves.
+5. Put the first list of [operators](#operators) in force, and set `OPERATOR_LIST` for the API and for each operator. Until then the witness lets no API begin.
+6. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
 
 | What happened | What to do |
 | --- | --- |
@@ -121,6 +122,43 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
 
 `confirm` states that **no decision was lost**. The commands refuse it when the histories visibly disagree, but they cannot see a loss on both sides. Read the provider's log of restarts and restores first.
+
+### Operators
+
+What one operator asks for and another approves is a message that **both sign with keys of their own**. A login alone approves nothing. The message names the deployment, the chain, the action, its target and content, the history that they looked at, and the list of operators. It counts once, and for an hour at most. The witness checks who, when and where. It cannot check signatures, so the API does before it goes on, and so does every command, each for itself. If one is not valid, the API stops, and stays stopped after a restart.
+
+**The list** names at least three operators, any two of whom can act together. It also holds what they agreed on: CANON's vaults (keep the old ones in it), its tokens, the refund wallet, the price of each endpoint, the discounts, and what is known about the RPC providers. An API whose settings differ from it takes no payments. `OPERATOR_LIST` is the version and hash of a list that you trust. Get it **from the enrolment officer, on another way than the list itself**. Later lists are accepted if they follow from it, and an API needs a newer value only after someone was revoked.
+
+> A signature shows that an enrolled **key** was used. It does not show that two **people** agreed. That three different people hold the keys is for the enrolment officer to make sure of, and nothing here can check it. **No hardware wallet and no managed key service has been tested**, only keys in software.
+
+To start, with an enrolment officer who is not an operator:
+
+1. The officer runs `operator challenge` for each operator, and gives them the number **in person**.
+2. Each operator runs `operator enrol <person> <login> <address> <challenge> <deployment>`, signs the `typedData` that it prints on their own device, and gives the officer the result. `witness status` shows the deployment.
+3. The officer writes the list: see `firstList` in `apps/api/test/witness/operators.ts` for its form. Each operator may act `from` one time `until` another, at most 90 days later. `recovery` names three more keys, of the officer, of the witness's owner and of whoever deploys. `operator hash <file> --write` checks it, and prints `OPERATOR_LIST`.
+4. The officer runs `operator draft start <list> <deployment> <entry> <head>`, with the numbers from `witness status`. **All** operators sign that message.
+5. The witness's owner runs `operator establish <message> <list> <person>=<signature> …`.
+
+From then on, `witness confirm` and the other commands save an `approval-….json` file. Sign its `typedData` on your device, compare the digest with one from another machine, and run `operator submit <file> <signature>`. The second operator does the same with `witness approve <number>`, which first checks everything again.
+
+| To | Do |
+| --- | --- |
+| Add an operator, extend one's time, or change vaults, prices, the refund wallet or the record about providers | Edit a copy of the list: `version` one higher, and `previous` the hash of the newest. One runs `operator propose <file>`, another `witness approve <number> --list <version>:<hash>`, with the hash from the officer. Someone new can approve nothing for 24 hours |
+| Stop an operator at once, because a key or login may be lost | **One** other runs `operator suspend <person>`. It holds until there is a new list |
+| Revoke one | A new list without them, and with `revoked`: the person, their key, the last entry of the history at which they are trusted, and the list's version. Two **others** have to approve it. What they approved after that entry no longer counts, and everything undecided is held. Then set `OPERATOR_LIST` everywhere |
+| Replace operators when no two are left | `witness freeze`, then the three `recovery` keys sign a list, as for the first one, with `recover` instead of `start`. It can change nothing but the operators, who then wait 72 hours |
+
+**Every day, one operator runs `operator audit`**, with their own `RPC_URL`. It compares every decision with the chain, and finds a payment that was called void and was made, or one that was answered or called due for a refund and was never made. `notFinalYet` counts answers whose payment is too recent to say. With `--freeze` it stops everything if one is wrong. If a payment was falsely called void, `witness disprove <key>`, which takes two, makes a refund of it possible. The decision itself stays as it was. An audit finds a false decision **afterwards**. It prevents none.
+
+**The RPC providers.** `rpc` in the list says what is known about how independent they are, for 90 days at most:
+
+| `level` | What it means | In production |
+| --- | --- | --- |
+| 0 | Nothing is known | No new charges, and nothing is called void, registered late or refunded |
+| 1 | Two companies stated in writing that they share no nodes. `record` is the hash of their answers | No new charges on mainnet. The rest is possible |
+| 2 | One of the two is a node of your own, with its own source of blocks | Charges are possible |
+
+The software takes the operators' word for this. **No two real providers have been shown to be independent yet**, so today the level is 0.
 
 ### Stopping payments and putting records back
 
@@ -170,6 +208,7 @@ The witness has a version, and an API works only with the version that it was ma
 | 2 | `witness/upgrades/0002_version.sql` | The version itself, and the check of it |
 | 3 | `witness/upgrades/0003_late_registration.sql` | [Late registration](#late-registration). An ordinary registration must now match the terms on record too |
 | 4 | `witness/upgrades/0004_freeze.sql` | [`freeze`, `import` and `resume`](#stopping-payments-and-putting-records-back) in place of `quarantine`. Giving up a response takes two operators. The API can call no held payment void, and decides no refund before the witness's own clock has counted 30 days |
+| 5 | `witness/upgrades/0005_operator_signatures.sql` | [Operators](#operators) sign what they approve, with keys on a list. Nothing works before the first list is in force. Once it is, there is no way back to version 4, which knows no signatures |
 
 **Never reinstall a witness to upgrade it.** That loses every decision, and its identity.
 
@@ -182,7 +221,7 @@ The witness has a version, and an API works only with the version that it was ma
 3. **Rehearse on the copies.** Run `witness digest`. It checks every record against the history, and prints the `digest` of all of them. Then run `witness upgrade --rehearsal --digest <digest>`, and `witness downgrade --rehearsal`. `witness digest --until <seq>`, with the `seq` that the first digest showed, gives the same digest again. `--rehearsal` works without a standby, and is refused on the server that operators confirmed last.
 4. **On the real one, run `witness upgrade --check`.** It does everything and undoes it.
 5. **Run `witness upgrade --digest <digest>`**, with the digest from step 3. It is refused if the records are not exactly the ones that you rehearsed with.
-6. **Confirm.** One operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
+6. **Confirm.** If the witness had no list of operators, put the [first one](#operators) in force. Then one operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
 7. **Start the new API.** What is undecided is held, as after every restart, and needs a second `confirm`.
 
 The upgrade is one transaction, with all tables locked. It checks the whole history and every record before and after, and undoes itself unless each earlier value is still the same. If the connection is lost, look at `version` in `witness status`: it is either the old version or the new one, never something between. Then run it again.
@@ -268,7 +307,7 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 
 **Who owes it.** The operator of the API that took the payment, from the refund wallet. The amount is exactly what was paid, in USDG on the same chain, to the address that paid. Never send it anywhere else, whoever asks: the payer's address is the only proven identity.
 
-**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of CANON, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. They refuse if the vault is not `X402_PAY_TO` or one of `X402_PREVIOUS_PAY_TO`, if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
+**What the tools check.** A refund mirrors exactly one finalized transfer into a vault of CANON, back to the same payer, in the same token and amount. `refunds request`, `witness approve`, `refunds prepare` and `refunds sign` each look for that transfer themselves, by the payment's key at the witness and through **your own** `RPC_URL`. They refuse if the vault or the token is not on the list of [operators](#operators), if the chain shows something else, or if the primary database does. So a payment that was made up in either database gets no refund. This protects only people who use these commands, with settings of their own.
 
 **What counts as paid.** Only a finalized block that holds exactly this transfer, made with exactly this refund's authorization. A transaction's success proves nothing, because USDG also reports success when it does nothing. Neither does an operator's word.
 
@@ -283,7 +322,8 @@ Until then a refund that is due stays due. The software keeps the evidence, and 
 
 - **`paid_otherwise`** in `refunds list` means that the payer used the authorization to send CANON another amount than was agreed. Money came in, so CANON never says that nothing was charged. It delivers nothing, decides nothing, and has no command to pay it back. Look into it by hand.
 - `refunds check` compares every open refund with the chain. A refund that was only marked as `refunded` is reported and put back, and a real one is still possible. An authorization that expired unused, in a finalized block, can be prepared and signed again.
-- Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. Never change `REFUND_WALLET_ADDRESS` while a refund is open, and record who was paid from an old one before you change it.
+- Each payment has one refund nonce for ever, made from its own data. So USDG itself refuses a second refund, even if every record was lost. That protects **one wallet**. So the wallet is part of the list of operators. A list with another one is refused while anything that the old one signed can still be paid. After the change, no refund is prepared for a day, and none that an old wallet has paid.
+- **Each owner of the multisig checks what they are to sign**, on a machine of their own: `operator check-refund <typed data file> <payment key> <transaction hash of the payment> <list file>`. It needs only the list, `OPERATOR_LIST` and an `RPC_URL`, and nothing from CANON's servers. It shows that this returns one finalized payment, whole, to whoever made it. It cannot show whether a response was delivered for it.
 - If the code of the USDG contract changes, refunds stop until someone has reviewed it, and has updated `REVIEWED_USDG_CODE` in `apps/api/src/refunds.ts`.
 - `refunds` lists every case with its evidence. `refunds reconcile <pay-to address> <first block>` lists transfers to CANON that no payment on record explains. Run it after any loss of data. A payment by a stranger looks the same as one that was forgotten, so it only lists them.
 - All commands are run as `pnpm --filter @canon/api refunds <command>`. None holds a key or sends a transaction.
@@ -316,7 +356,7 @@ The migrations `0009_witness_identity` and `0010_held_since` each add one column
 
 ## Upgrading to phase 2.3
 
-The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 4: follow [Upgrading the witness](#upgrading-the-witness). Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
+The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 5: follow [Upgrading the witness](#upgrading-the-witness). Operators need [keys and a list](#operators), and `OPERATOR_LIST` takes the place of `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS`. Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
 
 ## Moving from SQLite to Postgres
 

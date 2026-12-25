@@ -79,6 +79,8 @@ A paid call uses it twice. `register` records the payment before anyone can char
 | Whatever was undecided at a start is held, until two operators confirm that nothing was lost. Nothing is decided about a held payment, `void` included | A second outcome for a payment whose decision was lost, and a hold that the API ends by itself |
 | A refund is decided only after two operators gave up the response, or 30 days after the payment was registered, by the witness's clock | An API or a primary database that calls a refund due while the payer can still collect the response |
 | One operator can stop everything, and can do nothing else alone. Going on, and putting records back, takes two, for exactly the history that both looked at | One login that brings in decisions which were never made |
+| What two operators approve is one message that both signed, about this deployment, history and list, once, within the hour. The API checks each signature itself, and stops for good at the first that is not valid | A stolen login, or a changed witness, that approves something |
+| Vaults, tokens, prices, the refund wallet and the operators themselves are on a list that two operators change together, and the API trusts only what follows from the one in its settings | One person, or whoever owns the witness, moving money or letting in an operator |
 | One instance has the right to decide, for 10 seconds at a time. Any longer pause, or a jump of its clock, makes it start again | Two instances, or one woken from a saved copy, deciding apart from each other |
 | An epoch is started only for an API that names the witness's version. An upgrade ends the current epoch, and counts as a restart | Software of another version recording something that this one does not understand |
 | The primary database remembers which witness it was used with | Another witness, which would give refunds other nonces |
@@ -87,7 +89,7 @@ A paid call uses it twice. `register` records the payment before anyone can char
 
 If the network to the witness fails, paid calls stop, and go on when it returns. If the histories disagree, paid calls stop until operators act. A held payment is answered with `PAYMENT_HELD` (409), and gets neither a response nor a refund by itself.
 
-**What it cannot do.** If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `freeze` and `import` hold everything undecided, and refuse every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Decisions are made one at a time, so the distance to the witness limits paid calls: at 20 ms for each of the two round trips, to about 25 a second.
+**What it cannot do.** It knows keys, and not people: see [Operators](DEPLOYMENT.md#operators). If the witness and the primary database both go back to before the same decision, no software can tell. Then the operators' `freeze` and `import` hold everything undecided, and refuse every authorization that could have been made before. A wrong confirmation by two operators can still allow a second outcome. Decisions are made one at a time, so the distance to the witness limits paid calls: at 20 ms for each of the two round trips, to about 25 a second.
 
 ### Payment states
 

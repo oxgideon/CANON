@@ -34,10 +34,10 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | Suite | Tests |
 | --- | --- |
 | Contracts (Foundry) | 38 |
-| Core | 92 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 233 |
-| The same on SQLite, without 7 that need a Postgres server | 226 |
-| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 146 |
+| Core | 126 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 266 |
+| The same on SQLite, without 7 that need a Postgres server | 259 |
+| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 188 |
 | Model of the witness's rules, which checks the design and not the code | 8 |
 
 The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
@@ -53,6 +53,9 @@ What the payment tests cover:
 - The 30-day path, and refunds: two people, wrong signatures, a claimed transaction that is something else, repeated submission, expiry, a lost record, and a changed USDG
 - The witness: kills at each step, network faults, restores and snapshots of either database or both, two instances, a promoted standby, and the same attacks with a protection removed
 - Stopping, importing and resuming: everything that one operator's login can call, forged records, a contradiction in the last of 10,000, approvals for an older history, and each rule taken away in turn
+- What operators sign: every altered field, replays, expired approvals, one person with two logins or two signatures, stolen logins and keys, approvals written straight into the database, and each rule taken away in turn. An API that finds one stops, and does not start again
+- The life of the list of operators: starting, enrolment and its wait, suspension, revocation, lapse, recovery, and a list that was changed only in the database
+- The audit, a payment that was falsely called void, what owners of the refund wallet check, and a change of that wallet
 - Refunds that nobody is owed: made-up payments in both databases, another payee, amount or token, changed records, and a refund that was only marked as made
 - Late registration: wrong payments and evidence, a provider that lies or is behind, reorganizations, lost messages, attempts at the same time, and restores of either database or both
 - Upgrades of the witness and their undoing, with every kind of record: a failure at each statement, a lost connection at each message, a server that dies at the commit, damaged records, other versions of the API, and a standby
@@ -68,6 +71,8 @@ What the payment tests cover:
 - **Postgres in production.** The API tests pass on a real Postgres 16 server, including dropped connections, a server that stops answering, and locks and stalls inside transactions. Failover and connection poolers of the primary database are not tested.
 - **Two real RPC providers.** Late registration was tested with one local chain behind two addresses, which could each fail or lie, and once with a real payment on mainnet, read twice from the public provider.
 - **The witness at a real provider.** Its tests use Postgres 16 servers on one machine. No managed service, no real network distance and no load has been tested.
+- **Operators' devices.** Only keys in software have signed. No hardware wallet, and no managed key service.
+- **That the operators are different people (M-3)**, and that two RPC providers are independent. Software cannot show either.
 - **A real multisig.** Refunds have only been signed by a mock. This must be done before launch.
 - **Load.** The public RPC is rate-limited, tightly enough that `check:live` has to pause between checks, and Robinhood does [not recommend it for production](https://docs.robinhood.com/chain/connecting/).
 - **The Chainlink feed addresses against Chainlink's own list.** They come from third-party references. Each read checks the feed's description.
@@ -81,7 +86,9 @@ What the payment tests cover:
 | Facilitator: hosted, or a wallet with ETH | `X402_FACILITATOR_URL` or `X402_FACILITATOR_PRIVATE_KEY` | No paid calls |
 | Staking token | `STAKING_TOKEN_ADDRESS` | Every caller is in the public tier |
 | The witness: a second Postgres with a synchronous standby, at another provider account, and a login for each of at least two operators | `WITNESS_DATABASE_URL`, `WITNESS_OPERATOR_URL` | Production refuses to start with payments on |
-| Refund wallet: a multisig with at least 3 owners, 2 of whom sign | `REFUND_WALLET_ADDRESS` | No refunds |
+| Three operators with a key each on a device of their own, an enrolment officer, and three recovery keys | `OPERATOR_LIST` | Production refuses to start with payments on |
+| Proof that the two RPC providers are independent | `rpc` on the list of operators | No new charges in production |
+| Refund wallet: a multisig with at least 3 owners, 2 of whom sign | `terms.refundWallet` on the list of operators | No refunds |
 | Production RPC | `RPC_URL` | Uses the rate-limited public one |
 | A second RPC provider, independent of the first | `RPC_URL_SECOND` | Payments that were taken before they were registered are only reported |
 | SEC contact | `SEC_USER_AGENT` | EDGAR requests return an explicit error |
@@ -115,6 +122,7 @@ What the payment tests cover:
 - **A response can be collected only until it expires**, 5 minutes after signing by default. After that it is gone, though it was paid for. Raise `ENVELOPE_TTL_SECONDS` to allow longer.
 - **Ordinary x402 clients** are refused when they pay, before the payment is submitted. Payments must be made with `createCanonPayment`. Clients that sign a new payment on every retry can pay twice.
 - **One instance takes paid calls**, and after it restarts, payments that were charged and undecided wait for two operators.
+- **Operators lapse after 90 days** at most, and so does the record about the RPC providers. In production CANON takes no payments after that until two operators have renewed it.
 - **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.
 - **Paid responses are stored unencrypted** while they are kept. See [Retention and backups](DEPLOYMENT.md#retention-and-backups).
 - **Rate limits and the priority queue** are per API instance. Run one active instance for strict tier priority. See [Running several API instances](DEPLOYMENT.md#running-several-api-instances).

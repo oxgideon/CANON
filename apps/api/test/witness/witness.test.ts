@@ -1,11 +1,13 @@
 // The witness alone, on real Postgres servers: its rules, and how the API's side of it deals with every kind of fault.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { type Store, openStore } from "../../src/db/store.js";
 import { GENESIS, type Registration, Witness, WITNESS_VERSION, canonicalRecords, nextHead } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server, installWitness } from "./cluster.js";
 import { startProxy } from "./proxy.js";
+import type { OperatorList } from "@canon/core";
+import { agree as together, approve as signed, operatorEnv, pinOf, request, start } from "./operators.js";
 import { putBack } from "./world.js";
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -17,10 +19,11 @@ const until = async (condition: () => boolean | Promise<boolean>, ms = 15_000) =
   }
 };
 const log = { info() {}, warn() {}, error() {}, fatal() {} } as never;
+let list: OperatorList;
 const open: { close(): Promise<void> }[] = [];
 async function client(url: string, store?: Store, requireStandby = false) {
   const own = store ?? (await openStore(":memory:"));
-  const witness = new Witness(url, own, log, requireStandby);
+  const witness = new Witness(url, own, log, requireStandby, { pin: pinOf(list), problem: () => null, trust: () => ({ charges: true, claims: true }) });
   open.push(witness);
   witness.start();
   return { witness, store: own };
@@ -30,11 +33,15 @@ const active = ({ witness }: { witness: Witness }) => until(() => witness.status
 describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
   let server: Server;
   /** Brings the witness back to how it was installed, with no time to wait for old leases. */
-  const reset = () => server.sql(`TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals;
+  const reset = async () => {
+    await server.sql(`TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists;
     UPDATE canon_witness.state SET seq = 0, head = '${GENESIS}', epoch = NULL, holder = NULL, lease_until = '-infinity', server = NULL, min_valid_before = 0, require_standby = false, frozen = false`);
+    list = await start((text, values, login) => server.sql(text, values, login));
+  };
   beforeAll(async () => {
     server = await Server.create();
     await installWitness(server);
+    await reset();
   }, 60_000);
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -47,8 +54,8 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     for (const login of ["api", "alice"])
       for (const attempt of ["SELECT * FROM canon_witness.payments", "UPDATE canon_witness.state SET seq = 0", "DELETE FROM canon_witness.history", "SELECT canon_witness._append('decide', 'k', 'refund', 'api')", "CREATE TABLE canon_witness.x (a int)"])
         await expect(server.sql(attempt, [], login), `${login}: ${attempt}`).rejects.toThrow(/permission denied/);
-    await expect(server.sql("SELECT canon_witness.approve(1)", [], "api")).rejects.toThrow(/permission denied/);
-    for (const attempt of ["SELECT canon_witness.freeze(4)", "SELECT * FROM canon_witness.propose_import(4, 0, '', '')", "SELECT canon_witness._import('', 'x')"])
+    await expect(server.sql("SELECT canon_witness.approve(1, '', '')", [], "api")).rejects.toThrow(/permission denied/);
+    for (const attempt of ["SELECT canon_witness.freeze(5)", "SELECT * FROM canon_witness.request(5, '{}', '')", "SELECT canon_witness._import('', 'x')"])
       await expect(server.sql(attempt, [], "api"), attempt).rejects.toThrow(/permission denied/);
     await expect(server.sql("SELECT canon_witness._import('', 'x')", [], "alice")).rejects.toThrow(/permission denied/);
     for (const login of ["postgres", "api", "alice"]) await expect(server.sql("SELECT * FROM canon_witness.quarantine('[]', 3)", [], login)).rejects.toThrow(/does not exist/);
@@ -75,7 +82,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     let head = GENESIS;
     for (const entry of history) expect((head = nextHead(head, { ...entry, seq: Number(entry.seq) }))).toBe(entry.head);
     expect((await api.store.witnessEntries(0, 100)).map((e) => e.head)).toEqual(history.map((e) => e.head));
-    expect(history.map((e) => e.kind)).toEqual(["open", "register", "decide", "correct"]);
+    expect(history.map((e) => e.kind)).toEqual(["start", "open", "register", "decide", "correct"]);
   });
 
   it("gives one instance at a time the right to decide, and holds what is open when that changes", async () => {
@@ -122,9 +129,10 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const b = await client(server.url("api"), a.store);
     await active(b);
     const [{ seq, head }] = (await server.sql("SELECT seq, head FROM canon_witness.status()", [], "alice")) as [{ seq: string; head: string }];
-    const ask = async (action: string, target = "") => (await server.sql<{ id: string }>("SELECT canon_witness.request($1, $2, $3, $4) AS id", [action, target, seq, head], "alice"))[0]!.id;
-    const approve = (id: string, who: string) => server.sql("SELECT canon_witness.approve($1)", [id], who);
-    await expect(server.sql("SELECT canon_witness.request('confirm', '', $1, 'wrong')", [seq], "alice")).rejects.toThrow(/does not have this history/);
+    const sql = (text: string, values?: unknown[], login?: string) => server.sql(text, values, login);
+    const ask = (action: string, target = "") => request(sql, action, target, { seq: Number(seq), head: `0x${head}` });
+    const approve = (id: string, who: string) => signed(sql, id, who);
+    await expect(request(sql, "confirm", "", { seq: Number(seq), head: `0x${"1".repeat(64)}` })).rejects.toThrow(/does not have this history/);
     const id = await ask("confirm");
     await expect(approve(id, "alice")).rejects.toThrow(/another person/);
     await approve(id, "bob");
@@ -138,10 +146,10 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await b.witness.close();
     const c = await client(server.url("api"), a.store);
     await active(c);
-    await approve(early, "bob");
+    await expect(approve(early, "bob")).rejects.toMatchObject({ code: "CW004" });
     expect(await c.witness.register(q, false)).toMatchObject({ held: "cold start" });
     // A release frees one payment and no other.
-    const [r1, r2] = [(await server.sql<{ id: string }>("SELECT canon_witness.request('release', $1, seq, head) AS id FROM canon_witness.status()", [q.key], "alice"))[0]!.id, await server.sql("SELECT canon_witness.request('release', 'unknown', $1, $2)", [seq, head], "alice").catch((e: Error) => e.message)];
+    const [r1, r2] = [await request(sql, "release", q.key), await ask("release", "unknown").catch((e: Error) => e.message)] as [string, string];
     expect(r2).toMatch(/not held/);
     await approve(r1, "bob");
     expect(await c.witness.decide(q, "response", "q")).toMatchObject({ decision: "response" });
@@ -290,15 +298,9 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await a.witness.close();
     await server.restoreDump("before.dump");
     const known = canonicalRecords(await a.store.witnessedPayments());
-    const ask = async (records: string) => {
-      const [at] = await server.sql<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()", [], "alice");
-      return (await server.sql<{ id: string; digest: string }>("SELECT * FROM canon_witness.propose_import($1, $2, $3, $4)", [WITNESS_VERSION, at!.seq, at!.head, records], "alice"))[0]!;
-    };
-    const put = async () => {
-      const { id, digest } = await ask(known.text);
-      expect(digest).toBe(known.digest);
-      return (await server.sql<{ approve: string }>("SELECT canon_witness.approve($1, $2)", [id, digest], "bob"))[0]!.approve;
-    };
+    const sql = (text: string, values?: unknown[], login?: string) => server.sql(text, values, login);
+    const ask = (records: string) => request(sql, "import", createHash("sha256").update(records).digest("hex"), { payload: records });
+    const put = async () => signed(sql, await ask(known.text));
     await expect(ask(known.text)).rejects.toThrow(/freeze it first/);
     await server.sql("SELECT canon_witness.freeze($1)", [WITNESS_VERSION], "alice");
     const at = now();
@@ -309,11 +311,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     expect(await put()).toMatch(/^0 records/); // Again changes nothing that was decided.
     const contradiction = `decide\t${decided.key}\trefund `;
     await expect(ask(contradiction)).rejects.toThrow(/decided twice/);
-    const agree = async (action: string) => {
-      const [{ seq, head }] = (await server.sql("SELECT seq, head FROM canon_witness.status()", [], "alice")) as [{ seq: string; head: string }];
-      const [{ id }] = (await server.sql("SELECT canon_witness.request($1, '', $2, $3) AS id", [action, seq, head], "alice")) as [{ id: string }];
-      await server.sql("SELECT canon_witness.approve($1)", [id], "bob");
-    };
+    const agree = (action: string) => together(sql, action);
     await agree("resume");
     const b = await client(server.url("api"), a.store);
     await active(b);
@@ -341,8 +339,8 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await server.dump("cli.dump");
     await a.witness.decide(p, "response", "x");
     await a.witness.close();
-    const as = (who: string, ...args: string[]) => spawnCli("witness", args, { WITNESS_OPERATOR_URL: server.url(who), DATABASE_URL: file });
-    expect(JSON.parse((await as("alice", "status")).output)).toMatchObject({ ourCopy: "agrees", seq: "3", undecided: "0", pending: [] });
+    const as = (who: string, ...args: string[]) => spawnCli("witness", args, { WITNESS_OPERATOR_URL: server.url(who), DATABASE_URL: file, ...operatorEnv(who, list) });
+    expect(JSON.parse((await as("alice", "status")).output)).toMatchObject({ ourCopy: "agrees", seq: "4", undecided: "0", pending: [] });
     const asked = await as("alice", "confirm");
     const id = /approve (\d+)/.exec(asked.output)?.[1] as string;
     expect(await as("alice", "approve", id)).toMatchObject({ code: 1, output: expect.stringMatching(/another person/) });
@@ -350,7 +348,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await server.restoreDump("cli.dump");
     expect((await as("alice", "status")).output).toMatch(/has lost decisions/);
     expect(await as("alice", "confirm")).toMatchObject({ code: 1, output: expect.stringMatching(/Use freeze, and then import/) });
-    expect(await putBack(server.url, file, false)).toMatch(/1 records put back, 0 payments held/);
+    expect(await putBack(server.url, file, list, false)).toMatch(/1 records put back, 0 payments held/);
     expect(JSON.parse((await as("alice", "status")).output)).toMatchObject({ frozen: true, ourCopy: expect.stringMatching(/an import put back all/) });
     const go = /approve (\d+)/.exec((await as("alice", "resume")).output)?.[1] as string;
     expect(await as("bob", "approve", go)).toMatchObject({ code: 0 });

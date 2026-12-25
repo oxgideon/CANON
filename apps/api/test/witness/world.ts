@@ -2,9 +2,11 @@
 import { type Api, accounts, key, startApi, startChain } from "../harness.js";
 import { PRICE, type Payment, authorize, send, vaultBalance } from "../attacks/client.js";
 import { USDG } from "../harness.js";
-import { GENESIS, type Witness } from "../../src/witness.js";
+import type { OperatorList } from "@canon/core";
+import type { Witness } from "../../src/witness.js";
 import { Server, installWitness } from "./cluster.js";
 import { spawnCli } from "./cli.js";
+import * as operators from "./operators.js";
 import { startProxy } from "./proxy.js";
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -17,9 +19,9 @@ export async function until<T>(read: () => Promise<T> | T, good: (value: T) => b
 }
 
 /** Through the real commands, as two people. */
-export async function putBack(witness: (login: string) => string, primary: string, resume = true): Promise<string> {
+export async function putBack(witness: (login: string) => string, primary: string, list: OperatorList, resume = true): Promise<string> {
   const run = async (who: string, ...args: string[]) => {
-    const { code, output } = await spawnCli("witness", args, { WITNESS_OPERATOR_URL: witness(who), DATABASE_URL: primary });
+    const { code, output } = await spawnCli("witness", args, { WITNESS_OPERATOR_URL: witness(who), DATABASE_URL: primary, ...operators.operatorEnv(who, list) });
     if (code) throw new Error(output);
     return output;
   };
@@ -44,14 +46,17 @@ export async function createWorld({ standby = false } = {}) {
   }
   await installWitness(witness, standby);
   const proxy = await startProxy(witness.port);
+  const owners = [accounts.deployer, accounts.oracle, accounts.stranger].map((o) => o.address);
+  const refundWallet = await chain.deploy("Fixtures", "MockMultisig", [owners, 2n]);
+  const list = await operators.start((text, values, login) => witness.sql(text, values, login), { vaults: [chain.vault.toLowerCase() as `0x${string}`], refundWallet: refundWallet.toLowerCase() as `0x${string}` });
   const env: Record<string, string> = {
     RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4), TIER_RATE_LIMITS: "9000,9000,9000,9000",
-    DATABASE_URL: primary.url(), WITNESS_DATABASE_URL: `postgres://api@127.0.0.1:${proxy.port}/postgres`,
+    DATABASE_URL: primary.url(), WITNESS_DATABASE_URL: `postgres://api@127.0.0.1:${proxy.port}/postgres`, OPERATOR_LIST: operators.pinText(list),
   };
   const apis = new Set<Api>();
   const seen = new Map<string, { payment: Payment; bodies: Set<string>; statuses: string[] }>();
   const world = {
-    chain, primary, witness, standby: second, proxy, env, seen,
+    chain, primary, witness, standby: second, proxy, env, seen, refundWallet, list,
     status: (api: Api) => (api.service.payments.decider as Witness).status,
     /** Starts an API and waits until it is ready to take payments, or `expected`. */
     async start(expected: RegExp = /^active$/, more: Record<string, string> = {}): Promise<Api> {
@@ -94,14 +99,10 @@ export async function createWorld({ standby = false } = {}) {
     current: () => (proxy.target === witness.port ? witness : (second as Server)),
     sql: <T = Record<string, unknown>>(text: string, values: unknown[] = [], login?: string) => world.current().sql<T>(text, values, login),
     /** What two people do after they have looked. */
-    async confirm(action = "confirm", target = ""): Promise<void> {
-      const [at] = await world.sql<{ seq: string; head: string }>("SELECT seq, head FROM canon_witness.status()", [], "alice");
-      const [asked] = await world.sql<{ id: string }>("SELECT canon_witness.request($1, $2, $3, $4) AS id", [action, target, at!.seq, at!.seq === "0" ? GENESIS : at!.head], "alice");
-      await world.sql("SELECT canon_witness.approve($1)", [asked!.id], "bob");
-    },
+    confirm: async (action = "confirm", target = ""): Promise<void> => void (await operators.agree(world.sql, action, target)),
     /** What operators do after records were lost: stop, put back what the primary database knows, look, and go on. */
     async putBack({ resume = true } = {}): Promise<string> {
-      const done = await putBack(world.witness.url, primary.url(), resume);
+      const done = await putBack(world.witness.url, primary.url(), (await operators.newest(world.sql)) as OperatorList, resume);
       // Stands in for the 16 minutes that this really takes.
       await world.sql("UPDATE canon_witness.state SET min_valid_before = 0");
       return done;

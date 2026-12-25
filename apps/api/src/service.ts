@@ -10,6 +10,7 @@ import type { FastifyBaseLogger } from "fastify";
 import { type Hex, type LocalAccount, keccak256, stringToHex } from "viem";
 import { z } from "zod";
 import { type Access, AccessControl, TIER_NAMES } from "./access.js";
+import { type Pin, chainTrust, parsePin, settingsProblem } from "./authority.js";
 import { Checkpoints } from "./checkpoints.js";
 import type { Config } from "./config.js";
 import { registryAbi, stakingAbi, vaultAbi } from "./contracts.js";
@@ -126,7 +127,7 @@ export class CanonService {
     this.chain = createChain(config.chain);
     this.access = new AccessControl(config, this.chain);
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
-    const decider: Decider = env.WITNESS_DATABASE_URL ? new Witness(env.WITNESS_DATABASE_URL, store, log, env.NODE_ENV === "production") : new PrimaryDecider(store);
+    const decider: Decider = env.WITNESS_DATABASE_URL ? new Witness(env.WITNESS_DATABASE_URL, store, log, env.NODE_ENV === "production", { pin: parsePin(env.OPERATOR_LIST as string) as Pin, problem: (list) => settingsProblem(config, list), trust: (list) => chainTrust(config, list) }) : new PrimaryDecider(store);
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) log.warn("WITNESS_DATABASE_URL is not set: restoring the database could undo decisions about payments");
     this.payments = new PaymentGate(config, this.chain, store, decider, log);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });
@@ -359,6 +360,7 @@ export class CanonService {
       }
     }
     await this.payments.reconcile();
+    for (const row of await this.store.followDisproved()) this.log.error({ payment: row.id, payer: row.payer, amountUnits: row.amountUnits }, "refund due for a payment that was called void: see Refunds in docs/DEPLOYMENT.md");
     await this.#followRefunds().catch((err) => this.log.warn({ err }, "refunds could not be checked"));
     for (const receipt of await this.store.misnamedReceipts(100)) await this.#correct(receipt).catch((err) => this.log.warn({ err, payment: receipt.payment.id }, "a receipt could not be corrected"));
   }
@@ -366,7 +368,7 @@ export class CanonService {
   /** Operators record what became of a refund in a table of their own. What payers are told follows only from the chain. */
   async #followRefunds(): Promise<void> {
     const rows = await this.store.unsettledRefunds(100);
-    if (!rows.length) return;
+    if (!rows.length || !this.payments.decider.trustsChain()) return;
     const { id: deployment } = await this.payments.decider.identity();
     for (const { payment, refund } of rows) {
       const genuine = refund?.nonce === refundNonce(deployment, payment.authorizationKey);

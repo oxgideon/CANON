@@ -56,6 +56,9 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 
 | Finding | Status |
 | --- | --- |
+| Two logins were all that two operators needed, so whoever stole or held both could approve anything. The witness's owner could write approvals too | Each approval needs the signatures of two enrolled keys, which the API and every command check for themselves. That the keys belong to two people is **still open** (M-3). See [Operators](DEPLOYMENT.md#operators) |
+| A decision that an API made up was never found, and a payment falsely called void could not be refunded | `operator audit` compares every decision with the chain. It finds a false one afterwards, and prevents none |
+| Vaults and the refund wallet came from each operator's own settings | Fixed. They are on the list that two operators signed |
 | The API could end a hold by calling the payment void, which the witness cannot check | Fixed. A held payment needs two operators first |
 | One operator could give up a response, and the API could call a refund due at any time | Fixed. The witness wants two operators, or 30 days by its own clock |
 | The refund commands took the payer, the amount and `refunded` from the primary database | Fixed. They look for the payment on the chain through the operator's own provider, by its key at the witness, before each step. See [Refunds](DEPLOYMENT.md#refunds) |
@@ -161,18 +164,21 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 
 ### What still depends on trusting operators
 
-The witness knows logins, not people. **Two logins are not proof of two people**, and nothing stops one person from holding both.
+The software knows keys, not people. **Two signatures are not proof of two people**, and nothing stops one person from holding two keys. The enrolment officer has to, and M-3 stays open until that has been done and shown. In this table, "two keys" means the login **and** the key of two operators on the list.
 
 | Recovery | What a wrong or dishonest use can do |
 | --- | --- |
-| `confirm`, two logins | Free payments whose decision was lost, so that one gets a second outcome |
-| `release`, two logins | The same for one payment, and for one that was registered late |
-| `refunds close`, two logins | Give up a response that the payer could still have collected. A refund is then due, which needs two logins again and is switched off in production |
+| `confirm`, two keys | Free payments whose decision was lost, so that one gets a second outcome |
+| `release`, two keys | The same for one payment, and for one that was registered late |
+| `refunds close`, two keys | Give up a response that the payer could still have collected. A refund is then due, which needs two keys again and is switched off in production |
 | `freeze`, **one** login | Stop all paid calls until two operators resume |
-| `RPC_URL` and `RPC_URL_SECOND`, whoever sets up the API | Name two providers that are really one |
-| `import`, two logins | Put back payments and decisions that never were, if the second person uses the same prepared database as the first. A copy of their own prevents it, and nothing can check that they have one |
-| `refunds`, with settings that someone else prepared | Accept a wrong vault or a lying provider. Each person needs their own `RPC_URL` and vault addresses |
-| `upgrade`, `downgrade`, `install --replace-lost`: the owner's login | Anything. The owner can change every record and rule |
+| `operator suspend`, **one** key's owner | Keep another operator from approving, until two others make a new list |
+| A list of operators, two keys | Anything on it: another vault, price or refund wallet, or more operators, who then wait 24 hours. Everyone sees it in the history |
+| `recovery`, its three keys together | Replace all operators, while everything is stopped, and 72 hours before the new ones can act |
+| The level of the RPC providers on the list | Say that two providers are independent that are really one |
+| `import`, two keys | Put back payments and decisions that never were, if the second person uses the same prepared database as the first. A copy of their own prevents it, and nothing can check that they have one |
+| Any command, with settings that someone else prepared | Accept a false list or a lying provider. Each person needs their own `RPC_URL`, and `OPERATOR_LIST` from the officer |
+| `upgrade`, `downgrade`, `install --replace-lost`: the owner's login | Change every record and rule. That cannot make a valid signature, so a running or new API refuses made-up approvals. But decisions are not signed: the owner can remove one, and only the copy in the primary database shows it |
 
 **What errors say (M-2a)**
 - `payment.status` is as good as the RPC. One that lies about the chain can make it wrong, as it can for a payment itself (see M9).
@@ -183,7 +189,7 @@ The witness knows logins, not people. **Two logins are not proof of two people**
 
 **Refunds**
 - They are switched off in production until a real multisig has been tested. Only a mock multisig has been, with the real USDG contract on a private copy of the chain.
-- The nonce protects against a second refund from one wallet. A changed `REFUND_WALLET_ADDRESS` loses that protection, so the wallet is part of what the second person approves.
+- The nonce protects against a second refund from one wallet. Another wallet loses that protection. So the wallet is on the list that two operators sign, and changing it is refused while the old one could still pay.
 - USDG's owner can change its rules. The refund commands stop if its code changes, but payments do not (see L7).
 
 **Payments (M10, M12, M13)**

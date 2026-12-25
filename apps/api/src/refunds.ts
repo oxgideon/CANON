@@ -1,5 +1,6 @@
-import { type ChainContext, CanonError, TRANSFER_WITH_AUTHORIZATION, authorizedTransfers, matchPayment, rpc } from "@canon/core";
+import { type ChainContext, CanonError, type OperatorList, TRANSFER_WITH_AUTHORIZATION, authorizedTransfers, canonicalJson, contentHash, matchPayment, rpc } from "@canon/core";
 import { type Address, type Hex, concat, encodeAbiParameters, encodeFunctionData, getAddress, isAddressEqual, keccak256, parseAbiParameters, slice } from "viem";
+import { type Operators, chainTrust } from "./authority.js";
 import type { Config } from "./config.js";
 import { multisigAbi, usdgAbi } from "./contracts.js";
 import type { PaymentRow, RefundRow, Store } from "./db/store.js";
@@ -82,6 +83,12 @@ export interface Original {
   transactionHash: Hex;
   logIndex: number;
 }
+const NOT_FOUND = "No finalized block has this payment, so there is nothing to refund";
+
+/** What two operators sign about a payment that was made: `close` and `disprove` need no more than this. */
+export const evidenceContent = (original: Original): Hex => contentHash(canonicalJson({ ...original }));
+export const refundContent = (original: Original, wallet: Address, nonce: Hex): Hex => contentHash(canonicalJson({ original: { ...original }, wallet: wallet.toLowerCase(), nonce }));
+
 /** How long before its authorization expired a payment is searched for. CANON's own terms last 15 minutes at most. */
 const SEARCH_SECONDS = 86_400n;
 
@@ -92,6 +99,8 @@ export class Refunds {
     readonly store: Store,
     /** Runs as the operator's own login, which is how the witness tells people apart. */
     readonly witness: Query,
+    /** Who may approve what, checked by whoever makes this. Vaults, tokens and the refund wallet come from their list. */
+    readonly operators: Pick<Operators, "current" | "refund" | "refunds" | "wallets">,
     /** Only tests on a local chain change this, because its USDG is a stand-in. */
     readonly reviewedCode: Hex = REVIEWED_USDG_CODE,
   ) {}
@@ -102,6 +111,22 @@ export class Refunds {
     return payment;
   }
 
+  get #list(): OperatorList {
+    if (!this.operators.current) throw refuse("There is no list of operators yet");
+    return this.operators.current;
+  }
+
+  /** In production, nothing about a refund rests on providers that may all be one. */
+  #assertClaims(): void {
+    if (!chainTrust(this.config, this.#list).claims) throw refuse("The operators have no valid record that shows how independent the providers of the chain are, so nothing can be said about refunds");
+  }
+
+  get #wallet(): Address {
+    const wallet = this.#list.terms.refundWallet;
+    if (!wallet) throw refuse("The list of operators names no refund wallet");
+    return wallet;
+  }
+
   /** Everything that makes a signed refund goes through here. */
   async #assertAllowed(): Promise<Address> {
     await this.chain.assertChain();
@@ -110,8 +135,8 @@ export class Refunds {
     if (!PRODUCTION_REFUNDS_ENABLED && (!isLocal || this.config.env.NODE_ENV === "production")) throw refuse("Refunds are disabled outside a local test chain, until a real multisig has passed the check in docs/DEPLOYMENT.md");
     const usdg = this.config.chain.usdg as Address;
     if ((await usdgCode(client, usdg)) !== (isLocal ? this.reviewedCode : REVIEWED_USDG_CODE)) throw refuse(`The code of USDG changed. Refunds are paused until its rules have been reviewed again`);
-    const wallet = this.config.env.REFUND_WALLET_ADDRESS as Address | undefined;
-    if (!wallet) throw refuse("Set REFUND_WALLET_ADDRESS");
+    const wallet = this.#wallet;
+    this.#assertClaims();
     if (!(await rpc(client.getCode({ address: wallet })))) throw refuse("The refund wallet must be a multisig contract, not an ordinary wallet");
     const read = { address: wallet, abi: multisigAbi } as const;
     const [threshold, owners] = await Promise.all([rpc(client.readContract({ ...read, functionName: "getThreshold" })), rpc(client.readContract({ ...read, functionName: "getOwners" }))]).catch((error) => {
@@ -131,12 +156,12 @@ export class Refunds {
     const parts = /^eip155:(\d+):(0x[0-9a-f]{40}):(0x[0-9a-f]{40}):(0x[0-9a-f]{64})$/.exec(key);
     const [payer, asset, payTo, amountUnits, ...more] = (known.terms as string).split(",");
     if (!parts || more.length || !payer || !asset || !payTo || !/^[1-9]\d*$/.test(amountUnits ?? "")) throw refuse("The witness's record of this payment cannot be read");
-    const { env, chain } = this.config;
+    const { chain } = this.config;
+    const { terms } = this.#list;
     if (Number(parts[1]) !== chain.chainId || parts[2] !== asset || parts[3] !== payer) throw refuse("The key of this payment does not fit its terms");
     if (!isAddressEqual(asset as Address, chain.usdg)) throw refuse(`This payment was not made in ${chain.usdg}`);
-    const vaults = [env.X402_PAY_TO, ...env.X402_PREVIOUS_PAY_TO].filter((v) => v !== undefined);
-    if (!vaults.length) throw refuse("Set X402_PAY_TO to CANON's vault, and X402_PREVIOUS_PAY_TO to those before it. Do not copy them from the API");
-    if (!vaults.some((vault) => isAddressEqual(vault, payTo as Address))) throw refuse(`This payment went to ${payTo}, which is not a vault of CANON. There is nothing to refund, and the record of it is false`);
+    if (!terms.assets.includes(asset as Address)) throw refuse(`This payment was made in ${asset}, which is not a token that the operators approved`);
+    if (!terms.vaults.some((vault) => isAddressEqual(vault, payTo as Address))) throw refuse(`This payment went to ${payTo}, which is not a vault of CANON. There is nothing to refund, and the record of it is false`);
 
     const { client } = this.chain;
     await this.chain.assertChain();
@@ -154,7 +179,7 @@ export class Refunds {
     let used;
     for (let to = low - 1n; to >= 0n && !used && (await timeOf(to)) >= until - SEARCH_SECONDS; to -= LOG_WINDOW)
       [used] = await rpc(client.getContractEvents({ address, abi: usdgAbi, eventName: "AuthorizationUsed", args: { authorizer, nonce }, fromBlock: to - LOG_WINDOW + 1n > 0n ? to - LOG_WINDOW + 1n : 0n, toBlock: to }));
-    if (!used) throw refuse("No finalized block has this payment, so there is nothing to refund");
+    if (!used) throw refuse(NOT_FOUND);
     const receipt = await rpc(client.getTransactionReceipt({ hash: used.transactionHash }));
     const match = receipt.status === "success" ? matchPayment(receipt.logs, { asset: address, payer: authorizer, payTo: getAddress(payTo), amount: BigInt(amountUnits as string), authorizationNonce: nonce }) : null;
     if (!match) {
@@ -165,30 +190,55 @@ export class Refunds {
   }
 
   /** The payment on the chain, and our own record only as far as it says the same. */
-  async #assertTaken(payment: PaymentRow): Promise<void> {
+  async #assertTaken(payment: PaymentRow): Promise<Original> {
     const original = await this.original(payment.authorizationKey);
     const same = isAddressEqual(original.payer, payment.payer as Address) && isAddressEqual(original.asset, payment.asset as Address) && original.amountUnits === payment.amountUnits;
     if (!same) throw refuse("Our own record of this payment says something else than the witness and the chain. Someone has changed it");
+    return original;
   }
 
   /** Whether the witness decided for a refund, and the chain has none. What our own record says about either is not asked. */
-  async #assertDue(payment: PaymentRow): Promise<void> {
-    const [known] = await this.witness("SELECT decision FROM canon_witness.payment($1)", [payment.authorizationKey]);
-    if (known?.decision !== "refund") throw refuse(`Payment ${payment.id} is ${payment.status}, and the witness has no decision for a refund of it`);
-    await this.#assertTaken(payment);
+  async #assertDue(payment: PaymentRow): Promise<Original> {
+    this.#assertClaims();
+    const [known] = await this.witness("SELECT decision, disproved FROM canon_witness.payment($1)", [payment.authorizationKey]);
+    if (known?.decision !== "refund" && !known?.disproved) throw refuse(`Payment ${payment.id} is ${payment.status}, and the witness has no decision for a refund of it`);
+    const original = await this.#assertTaken(payment);
     const row = await this.store.findRefund(payment.id);
     if (row && (await this.check(payment.id)).status === "refunded") throw refuse(`Payment ${payment.id} is refunded`);
+    return original;
   }
 
-  /** The first person. Returns the number that a second person approves in the witness. */
-  async request(id: string): Promise<string> {
+  /** What both operators sign about a refund: the payment that it returns, and how. */
+  content(original: Original): Hex {
+    this.#assertClaims();
+    return refundContent(original, this.#wallet, refundNonce(this.#list.deployment, original.key));
+  }
+
+  /** The first person. Returns the payment's key, and the hash of what there is to agree to. */
+  async request(id: string): Promise<{ key: string; content: Hex }> {
     const payment = await this.#payment(id);
-    await this.#assertDue(payment);
-    const wallet = this.config.env.REFUND_WALLET_ADDRESS;
-    if (!wallet) throw refuse("Set REFUND_WALLET_ADDRESS");
-    const [at] = await this.witness("SELECT seq, head FROM canon_witness.status()");
-    const [asked] = await this.witness("SELECT canon_witness.request('refund', $1, $2, $3, $4) AS id", [payment.authorizationKey, at?.seq, at?.head, wallet]);
-    return asked?.id as string;
+    return { key: payment.authorizationKey, content: this.content(await this.#assertDue(payment)) };
+  }
+
+  /** Two valid signatures of exactly this refund, from the list's wallet. What any database says about it is not asked. */
+  #assertAgreed(original: Original): string[] {
+    const agreed = this.operators.refund(original.key, this.content(original));
+    if (!agreed) throw refuse("Two people have to agree first, with their signatures: one runs `refunds request`, and another `witness approve`. An approval for another wallet, or by a key that was revoked, does not count");
+    return agreed;
+  }
+
+  /** One nonce protects one wallet. So no wallet before this one may have used it, or still be able to. */
+  async #assertUnpaidBefore(original: Original): Promise<void> {
+    const [known] = await this.witness<{ others: string[] }>("SELECT others FROM canon_witness.refund_approval($1)", [original.key]);
+    const before = new Set([...this.operators.wallets.map(({ address }) => address), ...(known?.others ?? [])].map((w) => w.toLowerCase()).filter((w) => /^0x[0-9a-f]{40}$/.test(w)));
+    before.delete(this.#wallet);
+    if (!before.size) return;
+    const { client } = this.chain;
+    const final = await rpc(client.getBlock({ blockTag: "finalized" }));
+    if (final.timestamp < BigInt(Math.ceil(this.operators.wallets.at(-1)!.since) + VALID_SECONDS)) throw refuse("The refund wallet changed less than a day ago, and what the old one signed may still be valid. Wait until it has expired");
+    for (const wallet of before)
+      if (await rpc(client.readContract({ address: original.asset, abi: usdgAbi, functionName: "authorizationState", args: [wallet as Address, refundNonce(this.#list.deployment, original.key)], blockNumber: final.number })))
+        throw refuse(`An earlier refund wallet, ${wallet}, has used the authorization of this refund. Do not pay it again: look at what it was used for`);
   }
 
   /**
@@ -198,21 +248,22 @@ export class Refunds {
   async prepare(id: string): Promise<{ row: RefundRow; typed: ReturnType<Refunds["typedData"]> }> {
     const wallet = await this.#assertAllowed();
     const payment = await this.#payment(id);
-    await this.#assertDue(payment);
-    const [[agreed], [status]] = [
-      await this.witness("SELECT * FROM canon_witness.refund_approval($1)", [payment.authorizationKey]),
-      await this.witness("SELECT deployment FROM canon_witness.status()"),
-    ];
-    if (!agreed || !status) throw refuse("Two people have to agree first: one runs `refunds request`, and another `witness approve`");
-    if (agreed.wallet !== wallet) throw refuse(`It was agreed to pay this from ${agreed.wallet}. Its nonce protects only that wallet, so it cannot be paid from another one`);
-    const nonce = refundNonce(status.deployment as string, payment.authorizationKey);
-    const before = await this.store.findRefund(id);
-    const row = before ?? (await this.store.startRefund({ paymentId: id, wallet, nonce, requestedBy: agreed.requested_by as string, approvedBy: agreed.approved_by as string, validBefore: now() + VALID_SECONDS }));
-    if (!row) throw refuse("Someone else is working on this refund");
+    const original = await this.#assertDue(payment);
+    const [requestedBy, approvedBy] = this.#assertAgreed(original) as [string, string];
+    await this.#assertUnpaidBefore(original);
+    const nonce = refundNonce(this.#list.deployment, payment.authorizationKey);
+    let before = await this.store.findRefund(id);
+    if (before && !isAddressEqual(before.wallet as Address, wallet)) {
+      if ((await refundFate(this.chain, payment, before)).is !== "expired") throw refuse(`This was to be paid from ${before.wallet}, and that is not known to have expired`);
+      before = await this.store.moveRefund(before, { wallet, requestedBy, approvedBy, status: "approved", signature: null, reportedHash: null, validBefore: now() + VALID_SECONDS, note: "an earlier wallet's authorization expired unused" });
+    }
+    const row = before ?? (await this.store.startRefund({ paymentId: id, wallet, nonce, requestedBy, approvedBy, validBefore: now() + VALID_SECONDS }));
+    if (!row || row.nonce !== nonce) throw refuse("Someone else is working on this refund, or its record was changed");
     // Our records may be older than the chain, so ask it, even about a refund that seems new.
     const after = await this.check(id);
     if (after.status !== "approved") throw refuse(`This refund is ${after.status}${after.note ? `: ${after.note}` : ""}`);
-    const fresh = after.validBefore - now() < VALID_SECONDS / 2 ? await this.store.moveRefund(after, { validBefore: now() + VALID_SECONDS }) : after;
+    const left = after.validBefore - now();
+    const fresh = left < VALID_SECONDS / 2 || left > VALID_SECONDS ? await this.store.moveRefund(after, { validBefore: now() + VALID_SECONDS }) : after;
     if (!fresh) throw refuse("Someone else is working on this refund");
     return { row: fresh, typed: this.typedData(payment, fresh) };
   }
@@ -231,12 +282,13 @@ export class Refunds {
     await this.#assertAllowed();
     const [payment, row] = [await this.#payment(id), await this.store.findRefund(id)];
     if (row?.status !== "approved") throw refuse(`This refund is ${row?.status ?? "not started"}, not approved`);
-    await this.#assertDue(payment);
+    const original = await this.#assertDue(payment);
     // What the owners signed has to be what was agreed, whatever became of our record since.
-    const [[agreed], [status]] = [await this.witness("SELECT * FROM canon_witness.refund_approval($1)", [payment.authorizationKey]), await this.witness("SELECT deployment FROM canon_witness.status()")];
-    if (agreed?.wallet !== row.wallet || row.nonce !== refundNonce(status?.deployment as string, payment.authorizationKey)) throw refuse("The record of this refund says something else than two people agreed to");
+    this.#assertAgreed(original);
+    if (!isAddressEqual(row.wallet as Address, this.#wallet) || row.nonce !== refundNonce(this.#list.deployment, payment.authorizationKey)) throw refuse("The record of this refund says something else than two people agreed to");
     const typed = this.typedData(payment, row);
     if (row.validBefore <= now()) throw refuse("This expired before it was signed. Prepare it again");
+    if (row.validBefore > now() + VALID_SECONDS) throw refuse("This would be valid for more than a day. Someone has changed its record");
     if (!(await rpc(this.chain.client.verifyTypedData({ ...typed, address: row.wallet as Address, signature })))) throw refuse("The refund wallet does not accept this signature");
     if (!(await this.store.moveRefund(row, { status: "signed", signature }))) throw refuse("Someone else is working on this refund");
     return this.calldata(payment, { ...row, signature });
@@ -257,6 +309,7 @@ export class Refunds {
   async check(id: string): Promise<RefundRow> {
     const [payment, row] = [await this.#payment(id), await this.store.findRefund(id)];
     if (!row) throw refuse("This refund was not started");
+    this.#assertClaims();
     const fate = await refundFate(this.chain, payment, row);
     if (fate.is === "paid") {
       if (row.status !== "refunded") await this.store.moveRefund(row, { status: "refunded", reportedHash: fate.transactionHash, note: null });
@@ -266,6 +319,43 @@ export class Refunds {
     else if (fate.is === "expired" && row.status !== "approved") await this.store.moveRefund(row, { status: "approved", signature: null, reportedHash: null, validBefore: now() + VALID_SECONDS, note: "an earlier authorization expired unused" });
     else if (fate.is === "other") await this.store.moveRefund(row, { status: "investigate", note: fate.why });
     return (await this.store.findRefund(id)) as RefundRow;
+  }
+
+  /** Why the refund wallet cannot be changed yet: everything that the old one may have signed has to be paid or expired. */
+  async walletInUse(): Promise<string | null> {
+    this.#assertClaims();
+    for (const { key } of this.operators.refunds) {
+      const payment = await this.store.findPayment({ authorizationKey: key });
+      const row = payment && (await this.store.findRefund(payment.id));
+      if (!row) continue; // Nothing was ever prepared for the owners.
+      const fate = await refundFate(this.chain, payment, row);
+      if (fate.is !== "paid" && fate.is !== "expired") return `the refund of payment ${payment.id} is ${fate.is === "other" ? fate.why : "neither paid nor expired"}`;
+    }
+    return null;
+  }
+
+  /**
+   * Whether the chain agrees with a decision that the witness has on record. This is what finds a decision that an API
+   * made up, so operators run it every day. `early`: a response is sent before its payment is final, so ask again later.
+   */
+  async audit(key: string, decision: string): Promise<{ is: "right" | "early" } | { is: "wrong"; why: string }> {
+    const wrong = (why: string) => ({ is: "wrong", why }) as const;
+    const problem = await this.original(key).then(() => null, (error: unknown) => {
+      if (error instanceof CanonError && error.code === "INVALID_REQUEST") return error.message;
+      throw error;
+    });
+    if (problem === null) return decision === "void" ? wrong("It was called void, and the chain shows that it was made") : { is: "right" };
+    const [known] = await this.witness("SELECT valid_before FROM canon_witness.payment($1)", [key]);
+    const [, asset, payer, nonce] = /^eip155:\d+:(0x[0-9a-f]{40}):(0x[0-9a-f]{40}):(0x[0-9a-f]{64})$/.exec(key) ?? [];
+    if (!nonce || !known) return wrong("The witness's record of this payment cannot be read");
+    const { client } = this.chain;
+    const final = await rpc(client.getBlock({ blockTag: "finalized" }));
+    const expired = final.timestamp >= BigInt(known.valid_before as string);
+    if (decision === "response") return problem === NOT_FOUND && !expired ? { is: "early" } : wrong(problem);
+    if (decision !== "void") return wrong(problem);
+    // Used for something else is as good as expired: it cannot be made any more.
+    const used = await rpc(client.readContract({ address: asset as Address, abi: usdgAbi, functionName: "authorizationState", args: [payer as Address, nonce as Hex], blockNumber: final.number }));
+    return used || expired ? { is: "right" } : wrong("It was called void, and no finalized block says that it can no longer be made");
   }
 
   /** Finalized transfers of USDG to `payTo` that no payment on record accounts for. Lists them, and does nothing else. */
@@ -283,4 +373,32 @@ export class Refunds {
     }
     return found;
   }
+}
+
+/**
+ * What each owner of the multisig checks before signing, with nothing from CANON but the list of operators whose hash
+ * they know: that this returns one finalized payment into a vault of CANON, whole, to whoever made it, and only once.
+ */
+export async function checkBeforeSigning(chain: ChainContext, list: OperatorList, { key, transactionHash, typed, reviewedCode = REVIEWED_USDG_CODE }: { key: string; transactionHash: Hex; typed: any; reviewedCode?: Hex }): Promise<Original> {
+  await chain.assertChain();
+  const { client } = chain;
+  const parts = /^eip155:(\d+):(0x[0-9a-f]{40}):(0x[0-9a-f]{40}):(0x[0-9a-f]{64})$/.exec(key);
+  if (!parts || Number(parts[1]) !== list.chainId || list.chainId !== chain.config.chainId) throw refuse("This payment is not of this chain");
+  const [asset, payer, nonce] = [parts[2] as Address, parts[3] as Address, parts[4] as Hex];
+  if (!list.terms.assets.includes(asset)) throw refuse("The payment was made in a token that the operators did not approve");
+  if ((await usdgCode(client, asset)) !== reviewedCode) throw refuse("The code of USDG is not the one whose rules were reviewed");
+  const [final, receipt] = [await rpc(client.getBlock({ blockTag: "finalized" })), await rpc(client.getTransactionReceipt({ hash: transactionHash }))];
+  if (receipt.status !== "success" || receipt.blockNumber > final.number) throw refuse("That transaction is not in a finalized block");
+  const paid = authorizedTransfers(receipt.logs, getAddress(asset)).find((t) => t.authorizationNonce.toLowerCase() === nonce)?.transfer;
+  if (!paid || !isAddressEqual(paid.from, payer)) throw refuse("That transaction does not have this payment");
+  if (!list.terms.vaults.some((vault) => isAddressEqual(vault, paid.to))) throw refuse(`This payment went to ${paid.to}, which is not a vault of CANON`);
+  const { terms: { refundWallet: wallet } } = list;
+  const { domain, primaryType, types, message: m } = typed ?? {};
+  const expected = { from: wallet, to: payer, value: String(paid.value), validAfter: "0", nonce: refundNonce(list.deployment, key) };
+  if (!wallet || primaryType !== "TransferWithAuthorization" || canonicalJson(types?.TransferWithAuthorization ?? null) !== canonicalJson(TRANSFER_WITH_AUTHORIZATION.TransferWithAuthorization) || Number(domain?.chainId) !== list.chainId || String(domain?.verifyingContract).toLowerCase() !== asset)
+    throw refuse("What there is to sign is not a transfer of this token from the refund wallet");
+  for (const [field, value] of Object.entries(expected)) if (String(m?.[field]).toLowerCase() !== value) throw refuse(`${field} is ${m?.[field]}, and should be ${value}`);
+  if (!(Number(m.validBefore) > now() && Number(m.validBefore) <= now() + VALID_SECONDS)) throw refuse("It has to expire within a day");
+  if (await rpc(client.readContract({ address: asset, abi: usdgAbi, functionName: "authorizationState", args: [wallet, expected.nonce as Hex] }))) throw refuse("This refund was paid already, or its authorization was cancelled");
+  return { key, payer: getAddress(payer), asset: getAddress(asset), vault: paid.to, amountUnits: String(paid.value), transactionHash: receipt.transactionHash, logIndex: paid.logIndex };
 }

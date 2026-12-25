@@ -11,9 +11,15 @@ import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { startProxy } from "./proxy.js";
 import { putBack } from "./world.js";
-import { type Sql, approve, confirm, everything, installV1, populate, rawApi, request, sqlOn } from "./v1.js";
+import { agree, approve as signed, newest, pinOf, start } from "./operators.js";
+import { type Sql, confirm as confirmOld, everything, installV1, populate, rawApi, request, sqlOn } from "./v1.js";
 
 const log = { info() {}, warn() {}, error() {}, fatal() {} } as never;
+/** What operators do after the upgrade: three of them sign the first list, and two of them look and confirm. */
+const confirm = async (sql: Sql) => {
+  if (!(await newest(sql))) await start(sql);
+  await agree(sql, "confirm");
+};
 const until = async (condition: () => boolean | Promise<boolean>, ms = 15_000) => {
   for (const end = Date.now() + ms; !(await condition()); await new Promise((resolve) => setTimeout(resolve, 50))) if (Date.now() > end) throw new Error("waited too long");
 };
@@ -70,7 +76,8 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
   };
   const witness = async (name: string, store?: Store) => {
     const own = store ?? (await openStore(":memory:"));
-    const client = new Witness(server.url("api", server.port, name), own, log, false);
+    const list = await newest(sqlOn(server, name)).catch(() => null);
+    const client = new Witness(server.url("api", server.port, name), own, log, false, { pin: list ? pinOf(list) : { version: 1, hash: `0x${"0".repeat(64)}` }, problem: () => null, trust: () => ({ charges: true, claims: true }) });
     open.push(client);
     client.start();
     return client;
@@ -282,10 +289,12 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     const { name, sql } = await copy();
     const stale = (await sql("SELECT id FROM canon_witness.approvals WHERE action = 'confirm' AND approved_by IS NULL"))[0]!.id;
     await upgrade(name);
+    await expect(rawApi(sql).open(WITNESS_VERSION)).rejects.toMatchObject({ code: "CW016" }); // Nobody can approve anything yet.
+    await start(sql);
     const api = await witness(name);
     await until(() => /restarted/.test(api.status));
-    // Asked for before the upgrade, so it says nothing about it.
-    await expect(approve(sql, stale)).rejects.toThrow(/changed since the request/);
+    // Asked for before the upgrade, so nobody signed it.
+    await expect(signed(sql, stale)).rejects.toThrow(/nothing with this number/);
     await confirm(sql);
     await until(() => api.status === "active");
     const about = async (key: string) => {
@@ -313,7 +322,7 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     // Version 1 goes on where it was, once two logins agree.
     const old = rawApi(sql);
     await expect(old.open()).rejects.toThrow(/restarted/);
-    await confirm(sql);
+    await confirmOld(sql);
     await old.open();
     await old.register("after the downgrade");
     await old.decide("after the downgrade", "response", "hash-9");
@@ -357,7 +366,7 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     const replaced = sqlOn(server, "replaced");
     expect((await everything(replaced)).state!.deployment).toBe(original.state!.deployment);
     await expect(rawApi(replaced).open(WITNESS_VERSION)).rejects.toMatchObject({ code: "CW014" });
-    await putBack((login) => server.url(login, server.port, "replaced"), file);
+    await putBack((login) => server.url(login, server.port, "replaced"), file, await start(replaced));
     expect((await as("replaced", (client) => examine(client))).problems).toEqual([]);
     const next = await witness("replaced", store);
     await until(() => next.status === "active");
@@ -435,6 +444,6 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
     const down = await cli(name, ["downgrade", "--rehearsal"]);
     expect(down).toMatchObject({ code: 0, output: expect.stringMatching(/version 1[^]*release that needs version 1/) });
     expect(JSON.parse((await cli(name, ["digest", "--until", String(original.history.length)])).output)).toMatchObject({ version: 1, digest, problems: [] });
-    expect(await request(sql, "refund", "refund").catch((e: Error) => e.message)).toMatch(/standby/); // Still insists on one.
+    expect(await request(sql, "refund", "refund", "0xWallet").catch((e: Error) => e.message)).toMatch(/standby/); // Still insists on one.
   }, 60_000);
 });

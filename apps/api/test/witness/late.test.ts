@@ -13,6 +13,7 @@ import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { readFileSync } from "node:fs";
 import pg from "pg";
 import { WITNESS_VERSION, examine, migrate } from "../../src/witness-schema.js";
+import { agree, start } from "./operators.js";
 import { approve, confirm, everything, installV1, now, populate, rawApi, request, sqlOn } from "./v1.js";
 import { type World, createWorld, sleep, until } from "./world.js";
 
@@ -444,7 +445,8 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     await world.stop(api);
     await world.primary.restoreDump("late2.dump");
     const next = await world.start();
-    expect((await ask(next, p)).body.error.code).toBe("PAYMENT_HELD");
+    // The dump may hold a payment that a background check was just looking at. A client retries then.
+    expect(await until(async () => (await ask(next, p)).body.error.code, (answer) => answer !== "PAYMENT_IN_PROGRESS", 40_000)).toBe("PAYMENT_HELD");
     await next.service.maintain();
     expect(await lateEntries(p)).toHaveLength(1);
     expect(await record(p)).toMatchObject({ held: "unregistered" });
@@ -558,7 +560,8 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late records in the witness", () => {
     expect(await everything(sql as never, last)).toEqual(before);
     expect(await as((client) => examine(client, { until: Number(last) }))).toMatchObject({ version: 2, digest, problems: [], schema: "as released" });
     await as((client) => migrate(client, "upgrade", {}));
-    await confirm(sql as never);
+    await start(sql as never);
+    await agree(sql as never, "confirm");
     await expect(rawApi(sql as never).open(2)).rejects.toMatchObject({ code: "CW011" });
     const api = rawApi(sql as never);
     await api.open(WITNESS_VERSION);

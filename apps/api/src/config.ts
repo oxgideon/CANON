@@ -73,17 +73,11 @@ const schema = z.object({
 
   WITNESS_DATABASE_URL: optional(z.string().regex(/^postgres(ql)?:\/\//, "must start with postgres://")),
 
-  REFUND_WALLET_ADDRESS: optional(address),
+  // The list of operators that this installation trusts, as `operator hash` prints it. Later lists have to follow from it.
+  OPERATOR_LIST: optional(z.string().regex(/^[1-9]\d{0,8}:0x[0-9a-f]{64}$/, "must be a version and a hash, like 1:0x…")),
 
   X402_ENFORCE: withDefault(flag, "false"),
   X402_PAY_TO: optional(address),
-  // Vaults that CANON was paid at before. A refund is possible only for money that reached one of these or X402_PAY_TO.
-  X402_PREVIOUS_PAY_TO: withDefault(z.string().transform((text, ctx): Address[] => {
-    const parts = text.split(",").map((part) => part.trim()).filter(Boolean);
-    if (parts.every((part) => isAddress(part))) return parts.map((part) => getAddress(part));
-    ctx.addIssue({ code: "custom", message: "must be a comma-separated list of addresses" });
-    return z.NEVER;
-  }), ""),
   X402_FACILITATOR_URL: optional(httpUrl),
   X402_FACILITATOR_TOKEN: optional(z.string()),
   X402_FACILITATOR_PRIVATE_KEY: optional(privateKey),
@@ -150,6 +144,7 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     if (!env.X402_FACILITATOR_URL === !env.X402_FACILITATOR_PRIVATE_KEY)
       problems.push("X402_FACILITATOR_URL or X402_FACILITATOR_PRIVATE_KEY: set exactly one when X402_ENFORCE=true");
   }
+  if (env.X402_ENFORCE && env.WITNESS_DATABASE_URL && !env.OPERATOR_LIST) problems.push("OPERATOR_LIST: required with WITNESS_DATABASE_URL, because the witness cannot check who its operators are");
   // The gas wallet's nonces are planned ahead, so nothing else may send transactions from it.
   if (env.X402_FACILITATOR_PRIVATE_KEY && [env.ORACLE_PRIVATE_KEY, env.CHECKPOINT_PRIVATE_KEY].some((key) => key?.toLowerCase() === env.X402_FACILITATOR_PRIVATE_KEY?.toLowerCase()))
     problems.push("X402_FACILITATOR_PRIVATE_KEY: must be a wallet of its own, not the signer or the checkpoint wallet");

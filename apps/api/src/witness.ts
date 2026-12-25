@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { CanonError } from "@canon/core";
+import { CanonError, type OperatorList } from "@canon/core";
 import type { FastifyBaseLogger } from "fastify";
 import type { Client } from "pg";
+import { OperatorSession, Operators, Past, type Pin, checkOperators, isSigned, readLists, readSigned } from "./authority.js";
 import type { Store, WitnessEntry } from "./db/store.js";
 import type { Evidence } from "./late.js";
 
@@ -41,6 +42,8 @@ export interface Decider {
   /** The first decision stands. Returns whatever that is, or null if the payment was never registered. */
   decide(payment: Registration, decision: Decision, contentHash: string | null): Promise<Standing | null>;
   correct(key: string, transactionHash: string, hash: string): Promise<{ transactionHash: string; hash: string }>;
+  /** Whether anything final may rest on what the providers of the chain say. */
+  trustsChain(): boolean;
   start(): void;
   close(): Promise<void>;
 }
@@ -71,6 +74,7 @@ export class PrimaryDecider implements Decider {
     return { decision, contentHash, held: null };
   }
   correct = async (_: string, transactionHash: string, hash: string) => ({ transactionHash, hash });
+  trustsChain = () => true;
   start(): void {}
   async close(): Promise<void> {}
 }
@@ -85,7 +89,7 @@ export const PAYMENT_TIMEOUT_SECONDS = 120;
 export const MAX_SKEW_MS = 30_000;
 const PAGE = 5_000;
 /** The version of the witness's database that this software was made for: see witness-schema.ts. */
-export const WITNESS_VERSION = 4;
+export const WITNESS_VERSION = 5;
 const termsOf = ({ payer, asset, payTo, amountUnits }: Registration) => [payer, asset, payTo, amountUnits].join(",").toLowerCase();
 export const GENESIS = "0".repeat(64);
 
@@ -159,6 +163,21 @@ export async function aboutWitness(query: (text: string) => Promise<{ rows: unkn
   return about;
 }
 
+/** For the commands of an operator. Refuses to go on if anything that operators did cannot be believed. */
+export const openSession = (query: (text: string, values?: unknown[]) => Promise<unknown[]>, pin: Pin): Promise<OperatorSession> => {
+  const entries = readEntries(async (text, values) => ({ rows: await query(text, values) }));
+  let [seq, head] = [0, GENESIS];
+  const read = async (after: number) => {
+    const found = await entries(after);
+    for (const entry of found) {
+      if (entry.seq !== seq + 1 || entry.head !== nextHead(head, entry)) throw new Error("Refused: the history of the witness does not add up");
+      [seq, head] = [entry.seq, entry.head];
+    }
+    return found;
+  };
+  return OperatorSession.open(query, { read, page: PAGE, pin, version: WITNESS_VERSION, genesis: GENESIS });
+};
+
 /** `CW…` is a definite no from the witness. Anything else that goes wrong leaves open whether the change was made. */
 const codeOf = (error: unknown) => {
   const { code } = (error ?? {}) as { code?: string };
@@ -184,6 +203,14 @@ interface OpenChange {
   fences: WitnessEntry[];
 }
 
+/** What the operators' list has to say for this API to work with it. */
+export interface Rules {
+  pin: Pin;
+  /** Why this API's settings are not what operators approved, or null. */
+  problem(list: OperatorList): string | null;
+  trust(list: OperatorList): { charges: boolean; claims: boolean };
+}
+
 /**
  * Talks to the witness: see witness/schema.sql for its rules. Calls go one at a time, and each states the history that
  * this process expects. A reply that never came is looked into before anything else is decided.
@@ -203,6 +230,8 @@ export class Witness implements Decider {
   #uncopied: WitnessEntry[] = [];
   /** This process's clocks and the witness's at the last contact. */
   #clocks: { wall: number; steady: number; witness: number } | null = null;
+  /** Who may approve what, as this process found out for itself from the history. */
+  #operators = new Operators();
 
   constructor(
     readonly url: string,
@@ -210,6 +239,7 @@ export class Witness implements Decider {
     readonly log: FastifyBaseLogger,
     /** Refuse to work with a witness that does not insist on a standby. */
     readonly requireStandby: boolean,
+    readonly rules: Rules,
   ) {}
 
   start(): void {
@@ -248,7 +278,14 @@ export class Witness implements Decider {
   async identity(): Promise<{ id: string; epoch: string }> {
     const { deployment, epoch, minValidBefore } = this.#active();
     if (Date.now() / 1000 + PAYMENT_TIMEOUT_SECONDS <= minValidBefore + 5) throw new CanonError("UPSTREAM_UNAVAILABLE", `Paid calls are unavailable until ${new Date(minValidBefore * 1000).toISOString()}, while earlier payments expire`);
+    if (!this.#trust().charges) throw new CanonError("UPSTREAM_UNAVAILABLE", "Paid calls are unavailable: the operators have no valid record that shows how independent the providers of the chain are");
     return { id: deployment, epoch };
+  }
+
+  #trust = () => (this.#operators.current ? this.rules.trust(this.#operators.current) : { charges: false, claims: false });
+  trustsChain = () => this.#trust().claims;
+  #assertClaims(): void {
+    if (!this.trustsChain()) throw new CanonError("UPSTREAM_UNAVAILABLE", "What became of this payment cannot be decided now, because the operators have no valid record that shows how independent the providers of the chain are");
   }
 
   /** Asks the witness now if the last contact is too long ago to rely on its lease. */
@@ -269,6 +306,7 @@ export class Witness implements Decider {
   }
 
   async registerLate(payment: Registration, { transactionHash, logIndex, blockNumber, blockHash }: Evidence): Promise<Standing | null> {
+    this.#assertClaims();
     const [terms, proof] = [termsOf(payment), [transactionHash, logIndex, blockNumber, blockHash]];
     return this.#standing(payment.key, await this.#change(
       ({ epoch }) => ({ kind: "late", key: payment.key, data: [payment.validBefore, epoch, terms, ...proof].join(" ") }),
@@ -277,6 +315,7 @@ export class Witness implements Decider {
   }
 
   async decide(payment: Registration, decision: Decision, contentHash: string | null): Promise<Standing | null> {
+    if (decision === "void") this.#assertClaims();
     const row = await this.#change(() => ({ kind: "decide", key: payment.key, data: `${decision} ${contentHash ?? ""}` }), "SELECT * FROM canon_witness.decide($1, $2, $3, $4, $5, $6, $7, $8)", [payment.key, decision, contentHash]);
     return this.#standing(payment.key, row);
   }
@@ -362,6 +401,7 @@ export class Witness implements Decider {
     if (code === "CW002") this.#wait("another instance decides payments");
     if (code === "CW004") this.#halt("its history changed");
     if (code === "CW007") this.#block("it has no synchronous standby");
+    if (code === "CW016") this.#wait("there is no list of operators yet: see Operators in docs/DEPLOYMENT.md");
     if (code === "CW014") this.#wait("an operator stopped all payments: see Stopping payments in docs/DEPLOYMENT.md");
     if (code === "CW011") this.#wait("it was upgraded or downgraded, and this software was made for another version");
   }
@@ -402,6 +442,10 @@ export class Witness implements Decider {
     const [row] = (await this.#query("SELECT * FROM canon_witness.beat($1, $2, $3, $4)", [this.#holder, state.epoch, state.seq, state.head])) as [Row];
     if (!this.#inStep(Number(row.now_ms))) return;
     if (Number(row.seq) !== state.seq) await this.#follow(state);
+    if (this.#state !== state) return;
+    if (row.list !== this.#operators.hash) return this.#halt("its list of operators was changed, and its history says nothing about it");
+    const problem = this.#listProblem();
+    if (problem) return this.#wait(problem);
     if (state.blocked) this.log.info("paid calls are possible again");
     state.blocked = null;
   }
@@ -421,14 +465,41 @@ export class Witness implements Decider {
   async #follow(at: { seq: number; head: string }): Promise<void> {
     for (;;) {
       const entries = await this.#entries(at.seq);
+      const check = await this.#checks(at.seq, entries);
       for (const entry of entries) {
         if (entry.seq !== at.seq + 1 || entry.head !== nextHead(at.head, entry)) return this.#halt("its history does not add up");
+        const problem = await check(entry);
+        if (problem) return this.#halt(`what operators did cannot be believed. Entry ${entry.seq}: ${problem}`);
         [at.seq, at.head] = [entry.seq, entry.head];
         this.#uncopied.push(entry);
       }
       await this.#copy();
       if (entries.length < PAGE) return;
     }
+  }
+
+  /** Asks for all that the checks of these entries need, and only then begins. */
+  async #checks(after: number, entries: WitnessEntry[]): Promise<(entry: WitnessEntry) => Promise<string | null>> {
+    const query = (text: string, values?: unknown[]) => this.#query(text, values);
+    const signed = new Map(entries.some(isSigned) ? (await readSigned(query, after)).map((s) => [s.seq, s]) : []);
+    const lists = signed.size ? await readLists(query) : new Map<number, string>();
+    const past = new Past(signed.values(), lists);
+    // From our own copy: each entry that was named, and all since what was signed.
+    for (const seq of past.heads.keys()) if (seq <= after) for (const entry of await this.store.witnessEntries(seq - 1, 1)) past.note(entry);
+    for (let from = Math.min(after, ...[...signed.values()].map(({ message }) => message.seq)); from < after; ) {
+      const known = (await this.store.witnessEntries(from, PAGE)).filter(({ seq }) => seq <= after);
+      if (!known.length) break;
+      for (const entry of known) past.note(entry);
+      from = (known.at(-1) as WitnessEntry).seq;
+    }
+    return (entry) => this.#operators.follow(entry, past, signed.get(entry.seq), lists);
+  }
+
+  /** Why the newest list of operators does not let this API go on. */
+  #listProblem(): string | null {
+    const problem = this.#operators.pinProblem(this.rules.pin);
+    if (problem?.lost) this.#halt(problem.why);
+    return problem?.why ?? this.rules.problem(this.#operators.current as OperatorList);
   }
 
   async #entries(after: number): Promise<WitnessEntry[]> {
@@ -462,11 +533,18 @@ export class Witness implements Decider {
       ({ problem, ...at } = await compareHistories(this.store, read, true));
     }
     if (problem) return this.#halt(problem);
+    const { operators, problem: wrong, ...seen } = await checkOperators((text, values) => this.#query(text, values), read, PAGE);
+    if (wrong) return this.#halt(`what operators did cannot be believed: ${wrong}`);
+    if (seen.seq !== at.seq || (seen.head ?? GENESIS) !== at.head) return this.#wait("its history grew while this instance was starting");
+    this.#operators = operators;
+    const why = this.#listProblem() ?? (operators.current?.deployment === about.deployment ? null : "its list of operators is for another deployment");
+    if (why) return this.#wait(why);
     const epoch = randomUUID();
     const [row] = (await this.#query("SELECT * FROM canon_witness.open($1, $2, $3)", [this.#holder, epoch, WITNESS_VERSION])) as [Row];
     const entry = { seq: Number(row.seq), kind: "open", key: epoch, data: String(row.held), actor: "api" };
     // Someone else may have been first between the comparison and the start.
     if (entry.seq !== at.seq + 1 || row.head !== nextHead(at.head, entry)) return this.#wait("its history grew while this instance was starting");
+    await operators.follow({ ...entry, head: row.head as string }, new Past([], new Map()), undefined, new Map());
     if (!this.#inStep(Number(row.now_ms))) return;
     await this.store.copyWitness([{ ...entry, head: row.head as string }]);
     if (this.requireStandby && !(await this.#query("SELECT current_setting('synchronous_standby_names') <> '' AS yes"))[0]?.yes) return this.#wait("it has no synchronous standby");

@@ -10,6 +10,16 @@ import * as operators from "./operators.js";
 import { startProxy } from "./proxy.js";
 
 export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** The process stops just before it registers this one payment. What the API does by itself meanwhile goes on. */
+export function stopBeforeRegistering(api: Api, key: string): void {
+  const { decider } = api.service.payments;
+  const register = decider.register.bind(decider);
+  decider.register = async (payment, isNew) => {
+    if (payment.key !== key) return register(payment, isNew);
+    decider.register = register;
+    throw new Error("the process stopped");
+  };
+}
 export async function until<T>(read: () => Promise<T> | T, good: (value: T) => boolean, ms = 15_000): Promise<T> {
   for (const end = Date.now() + ms; ; await sleep(100)) {
     const value = await read();
@@ -51,7 +61,7 @@ export async function createWorld({ standby = false } = {}) {
   const list = await operators.start((text, values, login) => witness.sql(text, values, login), { vaults: [chain.vault.toLowerCase() as `0x${string}`], refundWallet: refundWallet.toLowerCase() as `0x${string}` });
   const env: Record<string, string> = {
     RPC_URL: chain.rpcUrl, X402_ENFORCE: "true", X402_PAY_TO: chain.vault, X402_FACILITATOR_PRIVATE_KEY: key(4), TIER_RATE_LIMITS: "9000,9000,9000,9000",
-    DATABASE_URL: primary.url(), WITNESS_DATABASE_URL: `postgres://api@127.0.0.1:${proxy.port}/postgres`, OPERATOR_LIST: operators.pinText(list),
+    DATABASE_URL: primary.url(), WITNESS_DATABASE_URL: `postgres://api@127.0.0.1:${proxy.port}/postgres`, OPERATOR_LIST: operators.pinText(list), HISTORY_PRIVATE_KEY: operators.HISTORY_KEY,
   };
   const apis = new Set<Api>();
   const seen = new Map<string, { payment: Payment; bodies: Set<string>; statuses: string[] }>();

@@ -8,6 +8,7 @@ import {
 import type { PaymentRequired, SettleResponse } from "@x402/core/types";
 import type { FastifyBaseLogger } from "fastify";
 import { type Hex, type LocalAccount, keccak256, stringToHex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { z } from "zod";
 import { type Access, AccessControl, TIER_NAMES } from "./access.js";
 import { type Pin, chainTrust, parsePin, settingsProblem } from "./authority.js";
@@ -20,7 +21,7 @@ import { type PaymentView, view, withPayment } from "./payment-state.js";
 import { type HeldPayment, type PaidRequest, PaymentGate, PaymentRequiredError, heldError, isPayer, registration } from "./payments.js";
 import { type Fate, refundFate, refundNonce } from "./refunds.js";
 import { PriorityScheduler } from "./scheduler.js";
-import { type Decider, PrimaryDecider, type Standing, Witness } from "./witness.js";
+import { type Decider, PrimaryDecider, type Standing, Witness, localSigner, remoteSigner } from "./witness.js";
 
 export interface Endpoint {
   method: "GET" | "POST";
@@ -127,7 +128,8 @@ export class CanonService {
     this.chain = createChain(config.chain);
     this.access = new AccessControl(config, this.chain);
     this.checkpoints = new Checkpoints(config, this.chain, store, log);
-    const decider: Decider = env.WITNESS_DATABASE_URL ? new Witness(env.WITNESS_DATABASE_URL, store, log, env.NODE_ENV === "production", { pin: parsePin(env.OPERATOR_LIST as string) as Pin, problem: (list) => settingsProblem(config, list), trust: (list) => chainTrust(config, list) }) : new PrimaryDecider(store);
+    const decider: Decider = env.WITNESS_DATABASE_URL ? new Witness(env.WITNESS_DATABASE_URL, store, log, env.NODE_ENV === "production", { pin: parsePin(env.OPERATOR_LIST as string) as Pin, problem: (list) => settingsProblem(config, list), trust: (list) => chainTrust(config, list),
+      signer: env.HISTORY_PRIVATE_KEY ? localSigner(privateKeyToAccount(env.HISTORY_PRIVATE_KEY)) : remoteSigner(env.HISTORY_SIGNER_URL as string, env.HISTORY_SIGNER_TOKEN) }) : new PrimaryDecider(store);
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) log.warn("WITNESS_DATABASE_URL is not set: restoring the database could undo decisions about payments");
     this.payments = new PaymentGate(config, this.chain, store, decider, log);
     this.#scheduler = new PriorityScheduler({ concurrency: env.MAX_CONCURRENT_READS, queue: env.READ_QUEUE_SIZE, timeoutMs: env.READ_QUEUE_TIMEOUT_MS });

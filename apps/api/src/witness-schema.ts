@@ -18,6 +18,7 @@ const VERSIONS: Record<number, { file: string; schema: string }> = {
   3: { file: "0003_late_registration.sql", schema: "141ae4de5d8310b70da81773a821dbfe338fbf4fc4760c6979d56285737d39b0" },
   4: { file: "0004_freeze.sql", schema: "26e6d53ae215b8ed5be9555842d24a03d195387c315400c82da227149af87d1c" },
   5: { file: "0005_operator_signatures.sql", schema: "78fbb34748819f644054f22b531c4ad97d02bb4a05e5c0535b50925b1994b037" },
+  6: { file: "0006_signed_history.sql", schema: "1c2bfc6db395ee5ca15bae8c709027f4a7947cb78a1c7bc74ccff499efac21b0" },
 };
 const read = (path: string) => readFileSync(new URL(`../witness/${path}`, import.meta.url), "utf8");
 const upgradeTo = (version: number) => read(`upgrades/${VERSIONS[version]!.file}`);
@@ -138,15 +139,22 @@ async function inspect(client: ClientBase, { until = Number.MAX_SAFE_INTEGER } =
   let epoch: string | null = null;
   const at = { seq: 0, head: GENESIS };
   let broken = false;
-  for await (const row of rowsOf(client, "SELECT seq::text, head, kind, key, data, actor, at::text FROM canon_witness.history h ORDER BY h.seq")) {
+  for await (const row of rowsOf(client, `SELECT h.seq::text, h.head, h.kind, h.key, h.data, h.actor, h.at::text${version >= 6 ? ", s.at::text AS signed_at, s.signature FROM canon_witness.history h LEFT JOIN canon_witness.signatures s ON s.seq = h.seq" : " FROM canon_witness.history h"} ORDER BY h.seq`)) {
     const { kind, key, data, actor } = row as Record<string, string>;
     const [seq, where] = [Number(row.seq), `history entry ${row.seq}`];
-    if (seq <= until) add("entry", ...Object.values(row));
+    const { signed_at: signedAt = null, signature = null, ...unsigned } = row;
+    if (seq <= until) {
+      add("entry", ...Object.values(unsigned));
+      if (signature) add("signature", row.seq, signedAt, signature);
+    }
     if (!broken && (seq !== at.seq + 1 || row.head !== nextHead(at.head, { seq, kind: kind!, key: key!, data: data! }))) problem(`${where}: the history does not add up from here on`), (broken = true);
     [at.seq, at.head] = [seq, row.head as string];
     const p = expected.get(key!);
     const [first = "", second = ""] = data!.split(" ");
     const isApi = actor === "api";
+    // Whether a signature is genuine, `witness export` and `witness verify` check.
+    const mustSign = isApi && Boolean(lists.get(String(current))?.terms.historyKey);
+    if (mustSign !== (signature !== null)) problem(`${where}: ${signature ? "it has a signature, and should have none" : "the API did not sign it"}`);
     if (["register", "late", "decide", "correct"].includes(kind!)) isApi ? putBack && problem(`${where}: records were put back without an import`) : putBack++;
     if (["open", "fence"].includes(kind!) && !isApi) problem(`${where}: ${kind === "open" ? "an epoch was opened by" : `${kind} by`} ${actor}, and only the API can do that`);
     if (kind === "open") {

@@ -161,6 +161,9 @@ describe("a list of operators", () => {
     const start = (change: Partial<OperatorList>) => listProblem({ ...first, ...change }, null, "start", NOW);
     for (const recovery of [{ ...first.recovery, officer: small(1) }, { ...first.recovery, officer: small(12) }, { ...first.recovery, deployer: small(53) }]) expect(await start({ recovery })).toMatch(/two roles/);
     expect(await start({ terms: { ...first.terms, checker: small(1) } })).toMatch(/two roles/);
+    // The key for the API's history belongs to nobody who approves anything, and not to the checker either.
+    for (const n of [1, 11, 53]) expect(await start({ terms: { ...first.terms, historyKey: small(n) } }), String(n)).toMatch(/two roles/);
+    expect(await start({ terms: { ...first.terms, historyKey: small(60) } })).toBeNull();
   });
 
   it("says that providers are independent only with a record, two companies and 90 days at most", async () => {
@@ -173,6 +176,15 @@ describe("a list of operators", () => {
     expect(await start({ providers: [{ company: "one", hosts: ["a.test"] }, { company: "two", hosts: ["a.test"] }] })).toMatch(/twice/);
     expect([rpcLevel(first, first.rpc.until - 1), rpcLevel(first, first.rpc.until)]).toEqual([2, 0]); // It lapses.
     expect([companyOf(first, "https://one.test/key"), companyOf(first, "http://two.test:8545"), companyOf(first, "http://two.test:1"), companyOf(first, "https://a.one.test")]).toEqual(["one", "two", null, null]);
+  });
+
+  it("lets the key for the API's history begin and change, but never end", async () => {
+    const signs = { ...first, terms: { ...first.terms, historyKey: small(60) } };
+    const after = (previous: OperatorList, terms: OperatorList["terms"]) => listProblem({ ...first, version: 2, previous: contentHash(listText(previous)), terms }, previous, "list", NOW);
+    expect(await after(first, signs.terms)).toBeNull();
+    expect(await after(signs, { ...first.terms, historyKey: small(61) })).toBeNull();
+    expect(await after(signs, first.terms)).toMatch(/has to go on signing its history/);
+    expect(() => parseList(listText({ ...signs, terms: { ...first.terms, historyKey: "0x12" as Address } }))).toThrow();
   });
 
   it("follows from the one before it, and makes nobody disappear", async () => {

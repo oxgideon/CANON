@@ -6,12 +6,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { type Store, openStore } from "../../src/db/store.js";
 import { refundNonce } from "../../src/refunds.js";
 import { WITNESS_VERSION, examine, fingerprint, migrate } from "../../src/witness-schema.js";
-import { Witness } from "../../src/witness.js";
+import { Witness, localSigner } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
 import { startProxy } from "./proxy.js";
 import { putBack } from "./world.js";
-import { agree, approve as signed, newest, pinOf, start } from "./operators.js";
+import { agree, approve as signed, historyKey, newest, pinOf, start } from "./operators.js";
 import { type Sql, confirm as confirmOld, everything, installV1, populate, rawApi, request, sqlOn } from "./v1.js";
 
 const log = { info() {}, warn() {}, error() {}, fatal() {} } as never;
@@ -77,7 +77,7 @@ describe.skipIf(!HAS_CLUSTERS)("upgrading the witness", () => {
   const witness = async (name: string, store?: Store) => {
     const own = store ?? (await openStore(":memory:"));
     const list = await newest(sqlOn(server, name)).catch(() => null);
-    const client = new Witness(server.url("api", server.port, name), own, log, false, { pin: list ? pinOf(list) : { version: 1, hash: `0x${"0".repeat(64)}` }, problem: () => null, trust: () => ({ charges: true, claims: true }) });
+    const client = new Witness(server.url("api", server.port, name), own, log, false, { pin: list ? pinOf(list) : { version: 1, hash: `0x${"0".repeat(64)}` }, problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey) });
     open.push(client);
     client.start();
     return client;

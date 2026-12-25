@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { Api } from "../harness.js";
 import { lies } from "../attacks/claims.js";
 import { type Payment, submitDirectly, vaultBalance } from "../attacks/client.js";
-import { type World, createWorld, until } from "./world.js";
+import { type World, createWorld, stopBeforeRegistering, until } from "./world.js";
 
 // M-2a, for what only the witness can cause: it cannot be reached, or CANON restarted in the middle of a payment.
 let world: World;
@@ -65,7 +65,7 @@ it("promises nothing about a payment that was never registered, and says so when
   let api = await world.start();
   const p = await world.pay(api);
   // The process stops between its own record and the witness.
-  vi.spyOn(api.service.payments.decider, "register").mockRejectedValueOnce(new Error("the process stopped"));
+  stopBeforeRegistering(api, p.key);
   await honest(api, p);
   await world.stop(api);
   api = await world.start();

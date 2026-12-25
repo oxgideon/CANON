@@ -51,13 +51,16 @@ class Book {
     if (text.includes("pending_approvals")) return this.pending;
     return this.entries.map((e) => ({ ...e }));
   };
-  check = () => checkOperators(this.query, async (after) => this.entries.slice(after, after + 3), 3);
+  check = () => checkOperators(this.query, async (after) => this.entries.slice(after, after + 3), 3, GENESIS, { before: async () => null, after: () => {}, end: async () => null, importProblem: async () => null });
   problem = async () => (await this.check()).problem;
 }
 
 describe("what the API makes of an approval", () => {
   let first: OperatorList;
-  beforeAll(async () => void (first = await firstList("canon")));
+  beforeAll(async () => {
+    first = await firstList("canon");
+    delete first.terms.historyKey; // What the API signs has tests of its own.
+  });
   const book = async () => {
     const b = new Book();
     await b.list(first, "start", ["alice", "bob", "carol"]);

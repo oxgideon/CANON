@@ -2,7 +2,9 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import pg from "pg";
+import { entryTypedData, nextHead } from "../../src/witness.js";
 import type { Server } from "./cluster.js";
+import { historyKey } from "./operators.js";
 
 export const now = () => Math.floor(Date.now() / 1000);
 export const sqlOn = (server: Server, database: string) => async <T = Record<string, any>>(text: string, values: unknown[] = [], login = "postgres"): Promise<T[]> => {
@@ -30,14 +32,33 @@ const marks = (n: number) => Array.from({ length: n }, (_, i) => "$" + (i + 1)).
 /** Speaks to the functions as an API does that knows the whole history. */
 export function rawApi(sql: Sql, holder: string = randomUUID()) {
   let epoch = "";
+  let signs = false;
+  /** Signs an entry as the API does since version 6. */
+  const proof = async (kind: string, key: string, data: string) => {
+    const [at] = await sql("SELECT deployment, seq, head FROM canon_witness.state");
+    const next = { seq: Number(at!.seq) + 1, kind, key, data };
+    const when = now();
+    const typed = entryTypedData({ deployment: at!.deployment, chainId: 4663, seq: next.seq, previous: at!.head, head: nextHead(at!.head, next), at: when, key: historyKey.address.toLowerCase() as `0x${string}` });
+    return [when, await historyKey.signTypedData(typed)];
+  };
   const change = async (name: string, ...args: unknown[]) => {
     const [at] = await sql("SELECT seq, head FROM canon_witness.state");
     const values = [holder, epoch, at!.seq, at!.head, new Date(Date.now() + 60_000).toISOString(), ...args];
+    if (signs) {
+      const [key = "", ...rest] = args as string[];
+      const data = name === "fence" ? "" : name === "register" ? `${rest[0]} ${epoch} ${rest[1]}` : name === "register_late" ? [rest[0], epoch, ...rest.slice(1)].join(" ") : `${rest[0]} ${rest[1] ?? ""}`;
+      values.push(...(await proof(name === "register_late" ? "late" : name, key, data)));
+    }
     return (await sql(`SELECT * FROM canon_witness.${name}(${marks(values.length)})`, values, "api"))[0]!;
   };
   return {
     open: async (...more: unknown[]) => {
       const values = [holder, (epoch = randomUUID()), ...more];
+      signs = Number(more[0] ?? 1) >= 6;
+      if (signs) {
+        const [at] = await sql("SELECT seq, head, (SELECT count(*) FROM canon_witness.payments WHERE decision IS NULL AND held IS NULL) AS held FROM canon_witness.state");
+        values.push(at!.seq, at!.head, at!.held, ...(await proof("open", epoch, String(at!.held))));
+      }
       return (await sql(`SELECT * FROM canon_witness.open(${marks(values.length)})`, values, "api"))[0]!;
     },
     change,

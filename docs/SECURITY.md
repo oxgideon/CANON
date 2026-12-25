@@ -57,6 +57,7 @@ These are named as in that review, so its H1 is not the H1 of phase 1.
 | Finding | Status |
 | --- | --- |
 | Two logins were all that two operators needed, so whoever stole or held both could approve anything. The witness's owner could write approvals too | Each approval needs the signatures of two enrolled keys, which the API and every command check for themselves. That the keys belong to two people is **still open** (M-3). See [Operators](DEPLOYMENT.md#operators) |
+| Whoever owned the witness could write entries that the API was said to have made, with hashes that added up. Two operators could import decisions that never were | The API signs each entry with a key of its own, and nothing after the first list with that key counts without it. Entries from before stay unsigned. A history that is cut off at its end, or an API that was taken over, is not found this way. See [The signed history](DEPLOYMENT.md#the-signed-history) |
 | A decision that an API made up was never found, and a payment falsely called void could not be refunded | `operator audit` compares every decision with the chain. It finds a false one afterwards, and prevents none |
 | Vaults and the refund wallet came from each operator's own settings | Fixed. They are on the list that two operators signed |
 | The API could end a hold by calling the payment void, which the witness cannot check | Fixed. A held payment needs two operators first |
@@ -142,7 +143,7 @@ The figures below the cap were measured with the real USDG contract on a private
 **The witness (M11)**
 - No software can tell if the witness and the primary database both go back to before the same decision. The rules then depend on operators running `freeze` and `import`, and on two operators not confirming wrongly. A wrong confirmation can allow a second outcome.
 - Nothing can check that the two databases are at different provider accounts. The API only refuses the same host.
-- The witness's owner login can change anything. So can its provider. The hash chain shows it only to an API that still holds its own copy.
+- The witness's owner login can change anything. So can its provider. Signatures show a changed, added or reordered entry to everyone, but not that the newest ones were removed. Only a copy shows that.
 - Paid calls stop if the witness, its standby or the network to it fails. After every restart, payments that were charged and undecided wait for two people.
 - Only one instance takes paid calls, and each needs two round trips to the witness, one call at a time. That limits throughput, and has not been load-tested.
 - A response that was decided, and whose text was lost with the primary database, cannot be delivered again. The payer gets `RESPONSE_EXPIRED`, and no refund.
@@ -151,7 +152,7 @@ The tests in `apps/api/test/witness` run the real API and real Postgres servers 
 
 **Upgrades of the witness**
 - They have been tested only with Postgres 16 on one machine, and with test records. No managed service and no real witness has been upgraded, so nothing here shows that an upgrade is safe in production.
-- The checks find loss, damage and careless edits. The history's hashes have no key, so the owner of the witness could write one that adds up. Only the copy in the primary database would show it.
+- The checks find loss, damage and careless edits. Entries from before the API signed have no signature, so the owner of the witness could write others that add up. Only an older copy would show it.
 - `witness digest` reports what does not add up, and nothing repairs it.
 
 #### Late registration
@@ -171,6 +172,7 @@ The software knows keys, not people. **Two signatures are not proof of two peopl
 | `confirm`, two keys | Free payments whose decision was lost, so that one gets a second outcome |
 | `release`, two keys | The same for one payment, and for one that was registered late |
 | `refunds close`, two keys | Give up a response that the payer could still have collected. A refund is then due, which needs two keys again and is switched off in production |
+| `import`, two keys | Put back only what the API signed. With the API's history key as well, anything |
 | `freeze`, **one** login | Stop all paid calls until two operators resume |
 | `operator suspend`, **one** key's owner | Keep another operator from approving, until two others make a new list |
 | A list of operators, two keys | Anything on it: another vault, price or refund wallet, or more operators, who then wait 24 hours. Everyone sees it in the history |

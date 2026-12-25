@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { CanonError, type OperatorList } from "@canon/core";
+import { readFileSync } from "node:fs";
+import { CanonError, type OperatorList, signerOf } from "@canon/core";
 import type { FastifyBaseLogger } from "fastify";
 import type { Client } from "pg";
-import { OperatorSession, Operators, Past, type Pin, checkOperators, isSigned, readLists, readSigned } from "./authority.js";
+import type { Address, Hex, LocalAccount } from "viem";
+import { type Also, OperatorSession, Operators, Past, type Pin, type SignedEntry, checkOperators, isSigned, readLists, readSigned } from "./authority.js";
 import type { Store, WitnessEntry } from "./db/store.js";
 import type { Evidence } from "./late.js";
 
@@ -89,7 +91,7 @@ export const PAYMENT_TIMEOUT_SECONDS = 120;
 export const MAX_SKEW_MS = 30_000;
 const PAGE = 5_000;
 /** The version of the witness's database that this software was made for: see witness-schema.ts. */
-export const WITNESS_VERSION = 5;
+export const WITNESS_VERSION = 6;
 const termsOf = ({ payer, asset, payTo, amountUnits }: Registration) => [payer, asset, payTo, amountUnits].join(",").toLowerCase();
 export const GENESIS = "0".repeat(64);
 
@@ -125,21 +127,265 @@ const RECORDS = ["register", "late", "decide", "correct"];
 /** One that was registered late again, in another epoch, is the same record. */
 const meaning = ({ kind, data }: Pick<WitnessEntry, "kind" | "data">) => (kind === "late" ? data.split(" ").filter((_, i) => i !== 1).join(" ") : data);
 
+const isApi = (actor: string) => actor === "api" || actor.startsWith("api ");
+
 /**
- * What an import puts back: every payment, decision and correction in a copy of the history. The same records always
- * give the same text, so that two people can compare its hash.
+ * Signs what the API is about to add to the history. In production the key is with a service of its own, so that whoever
+ * copies this server's files or databases does not have it. A signature shows that the API proposed an entry. It is no
+ * proof that anyone paid, or that the entry was recorded.
  */
-export function canonicalRecords(records: Pick<WitnessEntry, "kind" | "key" | "data">[]): { text: string; digest: string } {
-  const lines = new Set(records.filter(({ kind }) => RECORDS.includes(kind)).map(({ kind, key, data }) => `${RECORDS.indexOf(kind)}${kind}\t${key}\t${data}`));
-  const text = [...lines].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).map((line) => line.slice(1)).join("\n");
-  return { text, digest: createHash("sha256").update(text).digest("hex") };
+export interface HistorySigner {
+  /** Null if only the service knows. */
+  address: Address | null;
+  sign(typed: EntryTypedData): Promise<string>;
+}
+const ENTRY_TYPES = {
+  Entry: [
+    { name: "deployment", type: "string" }, { name: "seq", type: "uint256" }, { name: "previous", type: "bytes32" }, { name: "head", type: "bytes32" },
+    { name: "actor", type: "string" }, { name: "at", type: "uint256" }, { name: "key", type: "address" },
+  ],
+} as const;
+const EXPORT_TYPES = {
+  Copy: [{ name: "deployment", type: "string" }, { name: "seq", type: "uint256" }, { name: "head", type: "bytes32" }, { name: "digest", type: "bytes32" }, { name: "person", type: "string" }, { name: "at", type: "uint256" }],
+} as const;
+const domain = (chainId: number) => ({ name: "CANON history", version: "1", chainId }) as const;
+interface Proposed {
+  deployment: string;
+  chainId: number;
+  seq: number;
+  previous: string;
+  head: string;
+  /** When, in seconds, by the API's own clock. */
+  at: number;
+  key: Address;
+}
+export function entryTypedData({ chainId, seq, previous, head, at, ...rest }: Proposed) {
+  return { domain: domain(chainId), types: ENTRY_TYPES, primaryType: "Entry", message: { ...rest, actor: "api", seq: BigInt(seq), previous: `0x${previous}`, head: `0x${head}`, at: BigInt(at) } } as const;
+}
+export type EntryTypedData = ReturnType<typeof entryTypedData>;
+const isProposed = async (entry: Proposed, signature: string) => (await signerOf(entryTypedData(entry), signature)) === entry.key;
+
+/** Only for development. Production refuses it. */
+export const localSigner = (account: LocalAccount): HistorySigner => ({ address: account.address.toLowerCase() as Address, sign: (typed) => account.signTypedData(typed) });
+/** A service that holds the key. It gets the typed data as JSON, and answers with `{ "signature": "0x…" }`. */
+export const remoteSigner = (url: string, token: string | undefined): HistorySigner => ({
+  address: null,
+  async sign(typed) {
+    const body = JSON.stringify({ typedData: typed }, (_, value) => (typeof value === "bigint" ? value.toString() : value));
+    const answer = await fetch(url, { method: "POST", body, redirect: "error", signal: AbortSignal.timeout(3_000), headers: { "content-type": "application/json", ...(token && { authorization: `Bearer ${token}` }) } });
+    if (!answer.ok) throw new Error(`the signing service answered ${answer.status}`);
+    return String(((await answer.json()) as { signature?: unknown }).signature);
+  },
+});
+
+/** The API's signature of an entry comes with its actor, everywhere: `api <seconds> <signature>`. */
+const proofOf = (actor: string): { at: number; signature: string } | null => {
+  const [, at, signature] = /^api (\d{1,12}) (0x[0-9a-f]{130})$/.exec(actor) ?? [];
+  return at && signature ? { at: Number(at), signature } : null;
+};
+
+/**
+ * What an import puts back: a copy of the history up to the last entry that the API signed, because that signature covers
+ * all of it. So two people with copies of different age, and nothing missing, get the same text and can compare its hash.
+ */
+export async function signedCopy(read: ReadEntries): Promise<{ text: string; digest: string; records: number }> {
+  const lines: string[] = [];
+  let [head, signed, size] = [GENESIS, "0", 0];
+  for (let seq = 0; ; ) {
+    const entries = await read(seq);
+    for (const entry of entries) {
+      if (entry.seq !== seq + 1 || entry.head !== nextHead(head, entry)) throw new Error(`Refused: this copy does not add up after entry ${seq}. Use one that is complete`);
+      [seq, head] = [entry.seq, entry.head];
+      // Only records can be read back by the witness. A reason that somebody typed could have a line break in it.
+      lines.push([entry.kind, entry.key, RECORDS.includes(entry.kind) ? entry.data : JSON.stringify(entry.data)].join("\t"));
+      const proof = proofOf(entry.actor);
+      if (proof) [signed, size] = [`${proof.at} ${proof.signature}`, seq];
+    }
+    if (entries.length < PAGE) break;
+  }
+  if (size) lines.length = size;
+  const text = [`copy\t${size}\t${signed}`, ...lines].join("\n");
+  return { text, digest: createHash("sha256").update(text).digest("hex"), records: lines.filter((line) => RECORDS.includes(line.split("\t")[0] as string)).length };
+}
+
+/** Why what was put back cannot be believed, or null. `keys` are those that operators approved, and the last entry of each. */
+async function copyProblem(text: string, about: { deployment: string; chainId: number }, keys: Map<Address, number>, put: WitnessEntry[]): Promise<string | null> {
+  const [first = "", ...lines] = text.split("\n");
+  const [word, size, signed = ""] = first.split("\t");
+  if (word !== "copy" || Number(size) !== lines.length || !lines.length) return "records were put back that the API never signed";
+  let [head, previous] = [GENESIS, GENESIS];
+  const records = new Set<string>();
+  for (const [i, line] of lines.entries()) {
+    const [kind = "", key = "", data = ""] = line.split("\t");
+    const isRecord = RECORDS.includes(kind);
+    if (isRecord) records.add(line);
+    previous = head;
+    head = nextHead(head, { seq: i + 1, kind, key, data: isRecord ? data : JSON.parse(data) });
+  }
+  if (put.some(({ kind, key, data }) => !records.has([kind, key, data].join("\t")))) return "something else was put back than what was signed";
+  const proof = proofOf(`api ${signed}`);
+  if (proof) for (const [key, until] of keys) if (lines.length <= until && (await isProposed({ ...about, seq: lines.length, previous, head, key, at: proof.at }, proof.signature))) return null;
+  return "records were put back, and no key that operators approved signed them";
 }
 
 /**
- * After a loss, whether two operators approved an import that put back every record that our copy has. `at` is the last
+ * Checks who made each entry. From the first list with a key for the API's history on, whatever the API adds has to be
+ * signed with it, and records can be put back only from a copy that was. Everything before is unsigned: whoever approved
+ * that list adopted it as it was.
+ *
+ * A signature covers all that came before it. So it is enough to check the newest one and what follows, unless `every`.
+ */
+export class Proofs implements Also {
+  /** The last entry before the API had to sign, or null if it does not have to yet. */
+  baseline: number | null = null;
+  signed = 0;
+  readonly #keys = new Map<Address, number>();
+  #key: Address | undefined;
+  #put: WitnessEntry[] = [];
+  #checks: (() => Promise<string | null>)[] = [];
+  /** `strict`: this history replaces one that was signed, so nothing unsigned can be put back into it. */
+  constructor(readonly imported: (seq: number) => Promise<string | null>, readonly options: { every?: boolean; strict?: boolean } = {}) {}
+
+  async before(entry: WitnessEntry, previous: string, { current }: Operators): Promise<string | null> {
+    const { seq, kind, actor, head } = entry;
+    const proof = proofOf(actor);
+    const key = this.#key;
+    const about = { deployment: current?.deployment ?? "", chainId: current?.chainId ?? 0 };
+    if (proof && !key) return "it is signed, and operators had not approved a key";
+    if (RECORDS.includes(kind) && !proof) {
+      // Only an import right after it can explain it.
+      if (key || !isApi(actor)) this.#put.push(entry);
+      return null;
+    }
+    if (kind === "import" || kind === "quarantine") {
+      const [put, keys] = [this.#put, new Map(this.#keys)];
+      this.#put = [];
+      if (key || this.options.strict)
+        this.#checks.push(async () => {
+          const text = await this.imported(seq);
+          if (text === null || createHash("sha256").update(text).digest("hex") !== entry.key) return `entry ${seq}: nobody can show what was put back`;
+          const problem = await copyProblem(text, about, keys, put);
+          return problem && `entry ${seq}: ${problem}`;
+        });
+      return null;
+    }
+    if (this.#put.length) return this.#unexplained();
+    if (proof) {
+      this.signed++;
+      if (!this.options.every) this.#checks = [];
+      this.#checks.push(async () => ((await isProposed({ ...about, seq, previous, head, key: key as Address, at: proof.at }, proof.signature)) ? null : `entry ${seq}: the signature of the API is not valid`));
+      return null;
+    }
+    if (key && ["open", "fence"].includes(kind)) return "the API did not sign it";
+    return isApi(actor) && !["open", "fence"].includes(kind) ? "only operators can do that" : null;
+  }
+
+  after({ seq }: WitnessEntry, { current }: Operators): void {
+    const key = current?.terms.historyKey;
+    if (key === this.#key) return;
+    if (this.#key) this.#keys.set(this.#key, seq);
+    if (key) this.#keys.set(key, Number.MAX_SAFE_INTEGER);
+    this.baseline ??= seq;
+    this.#key = key;
+  }
+
+  importProblem = async (text: string, { deployment, chainId }: OperatorList) => (this.#key ? copyProblem(text, { deployment, chainId }, this.#keys, []) : null);
+
+  #unexplained = () => `entry ${this.#put[0]?.seq}: the API did not sign it, and no import put it back`;
+  async end(): Promise<string | null> {
+    if (this.#put.length) return this.#unexplained();
+    for (const check of this.#checks) {
+      const problem = await check();
+      if (problem) return problem;
+    }
+    this.#checks = [];
+    return null;
+  }
+}
+const importedBy = (query: Query) => async (seq: number) => ((await query("SELECT canon_witness.imported($1) AS text", [seq])) as [{ text: string | null }])[0].text;
+
+type Query = (text: string, values?: unknown[]) => Promise<unknown[]>;
+/** A copy of everything that is needed to check the history without a database, signed by the operator who made it. */
+export interface CopyFile {
+  copy: {
+    format: "CANON history/1";
+    deployment: string;
+    chainId: number;
+    seq: number;
+    head: string;
+    person: string;
+    at: number;
+    entries: WitnessEntry[];
+    approvals: SignedEntry[];
+    lists: [number, string][];
+    imports: [number, string][];
+  };
+  digest: Hex;
+  typedData: unknown;
+  signature: string | null;
+}
+const digestOf = (copy: CopyFile["copy"]): Hex => `0x${createHash("sha256").update(JSON.stringify(copy)).digest("hex")}`;
+const copyTypedData = ({ deployment, chainId, seq, head, person, at }: CopyFile["copy"], digest: Hex) =>
+  ({ domain: domain(chainId), types: EXPORT_TYPES, primaryType: "Copy", message: { deployment, seq: BigInt(seq), head: `0x${head}` as Hex, digest, person, at: BigInt(at) } }) as const;
+
+/** Reads a copy, and refuses one that was damaged. That it is genuine is for `verifyCopy` to say. */
+export function readCopy(path: string): CopyFile {
+  const file = JSON.parse(readFileSync(path, "utf8")) as CopyFile;
+  if (file.copy?.format !== "CANON history/1" || digestOf(file.copy) !== file.digest) throw new Error("Refused: this is not a copy that `witness export` made, or it was changed since");
+  return file;
+}
+export const readerOf = (entries: WitnessEntry[]): ReadEntries => async (after) => entries.slice(after, after + PAGE);
+
+/** Needs no database. Checks each approval, each signature of the API, and that an operator on the newest list made the copy. */
+export async function verifyCopy({ copy, digest, signature }: CopyFile, pin: Pin): Promise<{ entries: number; head: string; person: string; at: string; signedByApi: number; unsigned: string }> {
+  const query: Query = async (text) => (text.includes("evidence") ? copy.approvals : copy.lists.map(([version, document]) => ({ version, document })));
+  const imports = new Map(copy.imports);
+  const proofs = new Proofs(async (seq) => imports.get(seq) ?? null, { every: true });
+  let head = GENESIS;
+  for (const [i, entry] of copy.entries.entries()) {
+    if (entry.seq !== i + 1 || entry.head !== nextHead(head, entry)) throw new Error(`Refused: the history does not add up at entry ${i + 1}`);
+    head = entry.head;
+  }
+  if (copy.seq !== copy.entries.length || copy.head !== head) throw new Error("Refused: the copy is not complete");
+  const { operators, problem } = await checkOperators(query, readerOf(copy.entries), PAGE, GENESIS, proofs);
+  if (problem) throw new Error(`Refused: the history cannot be believed. ${problem}`);
+  const wrong = operators.pinProblem(pin);
+  if (wrong) throw new Error(`Refused: ${wrong.why}`);
+  const list = operators.current as OperatorList;
+  if (list.deployment !== copy.deployment || list.chainId !== copy.chainId) throw new Error("Refused: the list of operators is for another deployment");
+  const who = list.operators.find(({ person }) => person === copy.person);
+  if (!who || (await signerOf(copyTypedData(copy, digest), signature)) !== who.key) throw new Error("Refused: no operator on the newest list signed this copy");
+  const { baseline } = proofs;
+  return {
+    entries: copy.seq, head, person: who.person, at: new Date(copy.at * 1000).toISOString(), signedByApi: proofs.signed,
+    unsigned: baseline === null ? "all of it: operators have approved no key yet" : `entries 1 to ${baseline}, adopted at baseline`,
+  };
+}
+
+/** What a copy has and the witness has not, and the other way round. Neither is put right here. */
+export async function compareCopy(copy: WitnessEntry[], read: ReadEntries): Promise<{ agreesUntil: number; missing: string[]; changed: string[]; newer: number; extra: string[] }> {
+  const [ours, theirs] = [new Map<string, string>(), new Map<string, string>()];
+  for (const entry of copy) if (RECORDS.includes(entry.kind)) ours.set(`${entry.kind} ${entry.key}`, meaning(entry));
+  let [agreesUntil, seq] = [0, 0];
+  for (;;) {
+    const entries = await read(seq);
+    for (const entry of entries) {
+      if (agreesUntil === seq && copy[seq]?.head === entry.head) agreesUntil++;
+      seq = entry.seq;
+      if (RECORDS.includes(entry.kind)) theirs.set(`${entry.kind} ${entry.key}`, meaning(entry));
+    }
+    if (entries.length < PAGE) break;
+  }
+  const missing = [...ours.keys()].filter((record) => !theirs.has(record));
+  const changed = [...ours].filter(([record, value]) => theirs.has(record) && theirs.get(record) !== value).map(([record]) => record);
+  return { agreesUntil, missing, changed, newer: seq - agreesUntil, extra: agreesUntil === copy.length ? [] : [...theirs.keys()].filter((record) => !ours.has(record)) };
+}
+
+/**
+ * After a loss, whether two operators approved an import that put back every one of `records`. `at` is the last
  * entry on which the witness and our copy agree, so an import from before the loss does not count.
  */
-export async function importedSince(store: Store, read: ReadEntries, at: { seq: number }): Promise<boolean> {
+export async function importedSince(records: Pick<WitnessEntry, "kind" | "key" | "data">[], read: ReadEntries, at: { seq: number }): Promise<boolean> {
   const theirs = new Map<string, string>();
   let [seq, head, imported] = [0, GENESIS, false];
   for (;;) {
@@ -152,7 +398,7 @@ export async function importedSince(store: Store, read: ReadEntries, at: { seq: 
     }
     if (entries.length < PAGE) break;
   }
-  return imported && (await store.witnessedPayments()).every((record) => theirs.get(`${record.kind} ${record.key}`) === meaning(record));
+  return imported && records.every((record) => theirs.get(`${record.kind} ${record.key}`) === meaning(record));
 }
 
 /** What this witness is. One from before versions existed cannot say, and counts as version 1. */
@@ -163,11 +409,11 @@ export async function aboutWitness(query: (text: string) => Promise<{ rows: unkn
   return about;
 }
 
-/** For the commands of an operator. Refuses to go on if anything that operators did cannot be believed. */
-export const openSession = (query: (text: string, values?: unknown[]) => Promise<unknown[]>, pin: Pin): Promise<OperatorSession> => {
+/** Reads a history once, and refuses one whose hashes do not add up. */
+const chained = (query: Query): ReadEntries => {
   const entries = readEntries(async (text, values) => ({ rows: await query(text, values) }));
   let [seq, head] = [0, GENESIS];
-  const read = async (after: number) => {
+  return async (after) => {
     const found = await entries(after);
     for (const entry of found) {
       if (entry.seq !== seq + 1 || entry.head !== nextHead(head, entry)) throw new Error("Refused: the history of the witness does not add up");
@@ -175,8 +421,51 @@ export const openSession = (query: (text: string, values?: unknown[]) => Promise
     }
     return found;
   };
-  return OperatorSession.open(query, { read, page: PAGE, pin, version: WITNESS_VERSION, genesis: GENESIS });
 };
+
+/**
+ * For the commands of an operator. Refuses to go on if anything in the history cannot be believed. If this operator has a
+ * copy of their own, named by OPERATOR_COPY, it also has to be in the witness.
+ */
+export async function openSession(query: Query, pin: Pin, path = process.env.OPERATOR_COPY): Promise<OperatorSession> {
+  let lost: string | null = null;
+  if (path) {
+    const { copy } = readCopy(path);
+    const { agreesUntil } = await compareCopy(copy.entries, chained(query));
+    const records = copy.entries.filter(({ kind }) => RECORDS.includes(kind));
+    if (agreesUntil < copy.seq && !(await importedSince(records, chained(query), { seq: agreesUntil }))) lost = `your own copy has entries that the witness has lost or changed, from entry ${agreesUntil + 1} on`;
+  }
+  return OperatorSession.open(query, { read: chained(query), page: PAGE, pin, version: WITNESS_VERSION, genesis: GENESIS, also: new Proofs(importedBy(query)), lost });
+}
+
+/** Checks everything, and gives a copy of it that this operator can sign. */
+export async function makeCopy(query: Query, pin: Pin): Promise<CopyFile> {
+  // One look at all of it, so that nothing is recorded in between.
+  await query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+  try {
+    const session = await openSession(query, pin);
+    if (session.lost) throw new Error(`Refused: ${session.lost}. Keep that copy`);
+    const me = session.list.operators.find(({ login }) => login === session.login);
+    if (!me) throw new Error(`Refused: ${session.login} is not on the list of operators`);
+    const entries: WitnessEntry[] = [];
+    const read = chained(query);
+    for (let page = PAGE; page === PAGE; ) {
+      const found = await read(entries.length);
+      entries.push(...found);
+      page = found.length;
+    }
+    const imports: [number, string][] = [];
+    for (const { seq, kind } of entries) if (kind === "import") imports.push([seq, (await importedBy(query)(seq)) ?? ""]);
+    const copy: CopyFile["copy"] = {
+      format: "CANON history/1", deployment: session.list.deployment, chainId: session.list.chainId, ...session.at, person: me.person, at: Math.floor(Date.now() / 1000),
+      entries, approvals: await readSigned(query, 0), lists: [...(await readLists(query))], imports,
+    };
+    const typed = copyTypedData(copy, digestOf(copy));
+    return { copy, digest: digestOf(copy), typedData: JSON.parse(JSON.stringify(typed, (_, value) => (typeof value === "bigint" ? value.toString() : value))), signature: null };
+  } finally {
+    await query("ROLLBACK");
+  }
+}
 
 /** `CW…` is a definite no from the witness. Anything else that goes wrong leaves open whether the change was made. */
 const codeOf = (error: unknown) => {
@@ -184,6 +473,7 @@ const codeOf = (error: unknown) => {
   return code?.startsWith("CW") ? code : null;
 };
 class Unknown extends Error {}
+class Unsigned extends Error {}
 
 type State =
   | { is: "waiting"; why: string }
@@ -209,6 +499,8 @@ export interface Rules {
   /** Why this API's settings are not what operators approved, or null. */
   problem(list: OperatorList): string | null;
   trust(list: OperatorList): { charges: boolean; claims: boolean };
+  /** Signs whatever this API adds to the history. */
+  signer: HistorySigner;
 }
 
 /**
@@ -232,6 +524,8 @@ export class Witness implements Decider {
   #clocks: { wall: number; steady: number; witness: number } | null = null;
   /** Who may approve what, as this process found out for itself from the history. */
   #operators = new Operators();
+  /** Who made each entry, likewise. */
+  #proofs = this.#newProofs();
 
   constructor(
     readonly url: string,
@@ -241,6 +535,21 @@ export class Witness implements Decider {
     readonly requireStandby: boolean,
     readonly rules: Rules,
   ) {}
+
+  #newProofs(strict = false): Proofs {
+    return new Proofs(importedBy((text, values) => this.#query(text, values)), { strict });
+  }
+
+  /** Signs an entry before it is sent. Whatever goes wrong with that, nothing was recorded. */
+  async #sign(previous: string, entry: Omit<WitnessEntry, "actor">): Promise<{ at: number; signature: string; actor: string }> {
+    const { deployment, chainId, terms } = this.#operators.current as OperatorList;
+    const proposed = { deployment, chainId, seq: entry.seq, previous, head: entry.head, at: Math.floor(Date.now() / 1000), key: terms.historyKey as Address };
+    const signature = await this.rules.signer.sign(entryTypedData(proposed)).catch((error: Error) => {
+      throw new Unsigned(`the key for the history cannot be used: ${error.message}`);
+    });
+    if (!(await isProposed(proposed, signature))) throw new Unsigned("the history was not signed with the key that operators approved");
+    return { at: proposed.at, signature, actor: `api ${proposed.at} ${signature}` };
+  }
 
   start(): void {
     if (this.#timer || this.#closed) return;
@@ -301,7 +610,7 @@ export class Witness implements Decider {
     const terms = termsOf(payment);
     return this.#standing(payment.key, await this.#change(
       ({ epoch }) => ({ kind: "register", key: payment.key, data: `${payment.validBefore} ${epoch} ${terms}` }),
-      "SELECT * FROM canon_witness.register($1, $2, $3, $4, $5, $6, $7, $8, $9)", [payment.key, payment.validBefore, terms, isNew],
+      "register", [payment.key, payment.validBefore, terms, isNew],
     ));
   }
 
@@ -310,18 +619,18 @@ export class Witness implements Decider {
     const [terms, proof] = [termsOf(payment), [transactionHash, logIndex, blockNumber, blockHash]];
     return this.#standing(payment.key, await this.#change(
       ({ epoch }) => ({ kind: "late", key: payment.key, data: [payment.validBefore, epoch, terms, ...proof].join(" ") }),
-      "SELECT * FROM canon_witness.register_late($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", [payment.key, payment.validBefore, terms, ...proof],
+      "register_late", [payment.key, payment.validBefore, terms, ...proof],
     ));
   }
 
   async decide(payment: Registration, decision: Decision, contentHash: string | null): Promise<Standing | null> {
     if (decision === "void") this.#assertClaims();
-    const row = await this.#change(() => ({ kind: "decide", key: payment.key, data: `${decision} ${contentHash ?? ""}` }), "SELECT * FROM canon_witness.decide($1, $2, $3, $4, $5, $6, $7, $8)", [payment.key, decision, contentHash]);
+    const row = await this.#change(() => ({ kind: "decide", key: payment.key, data: `${decision} ${contentHash ?? ""}` }), "decide", [payment.key, decision, contentHash]);
     return this.#standing(payment.key, row);
   }
 
   async correct(key: string, transactionHash: string, hash: string): Promise<{ transactionHash: string; hash: string }> {
-    const row = await this.#change(() => ({ kind: "correct", key, data: `${transactionHash} ${hash}` }), "SELECT * FROM canon_witness.correct($1, $2, $3, $4, $5, $6, $7, $8)", [key, transactionHash, hash]);
+    const row = await this.#change(() => ({ kind: "correct", key, data: `${transactionHash} ${hash}` }), "correct", [key, transactionHash, hash]);
     if (!row) throw new Error("the payment was never registered");
     return { transactionHash: row.corrected_transaction as string, hash: row.correction_hash as string };
   }
@@ -402,6 +711,7 @@ export class Witness implements Decider {
     if (code === "CW004") this.#halt("its history changed");
     if (code === "CW007") this.#block("it has no synchronous standby");
     if (code === "CW016") this.#wait("there is no list of operators yet: see Operators in docs/DEPLOYMENT.md");
+    if (code === "CW018") this.#wait("its history grew while this instance was starting, or its operators approved no key for the API");
     if (code === "CW014") this.#wait("an operator stopped all payments: see Stopping payments in docs/DEPLOYMENT.md");
     if (code === "CW011") this.#wait("it was upgraded or downgraded, and this software was made for another version");
   }
@@ -433,6 +743,7 @@ export class Witness implements Decider {
       if ((this.#state as State).is === "waiting") await this.#begin();
     } catch (error) {
       if (error instanceof Unknown) return this.#block(`it cannot be reached: ${error.message}`);
+      if (error instanceof Unsigned) return this.#block(error.message);
       this.#refused(error);
       if (!codeOf(error)) throw error;
     }
@@ -468,13 +779,16 @@ export class Witness implements Decider {
       const check = await this.#checks(at.seq, entries);
       for (const entry of entries) {
         if (entry.seq !== at.seq + 1 || entry.head !== nextHead(at.head, entry)) return this.#halt("its history does not add up");
-        const problem = await check(entry);
-        if (problem) return this.#halt(`what operators did cannot be believed. Entry ${entry.seq}: ${problem}`);
+        const problem = (await this.#proofs.before(entry, at.head, this.#operators)) ?? (await check(entry));
+        if (problem) return this.#halt(`its history cannot be believed. Entry ${entry.seq}: ${problem}`);
+        this.#proofs.after(entry, this.#operators);
         [at.seq, at.head] = [entry.seq, entry.head];
         this.#uncopied.push(entry);
       }
-      await this.#copy();
-      if (entries.length < PAGE) return;
+      const wrong = entries.length < PAGE && (await this.#proofs.end());
+      if (wrong) return this.#halt(`its history cannot be believed: ${wrong}`);
+      if (entries.length === PAGE) continue;
+      return this.#copy();
     }
   }
 
@@ -499,7 +813,12 @@ export class Witness implements Decider {
   #listProblem(): string | null {
     const problem = this.#operators.pinProblem(this.rules.pin);
     if (problem?.lost) this.#halt(problem.why);
-    return problem?.why ?? this.rules.problem(this.#operators.current as OperatorList);
+    if (problem) return problem.why;
+    const list = this.#operators.current as OperatorList;
+    const [approved, ours] = [list.terms.historyKey, this.rules.signer.address];
+    if (!approved) return "the operators have approved no key for the API's history: see Operators in docs/DEPLOYMENT.md";
+    if (ours && ours !== approved) return "this API's key for the history is not the one that the operators approved";
+    return this.rules.problem(list);
   }
 
   async #entries(after: number): Promise<WitnessEntry[]> {
@@ -519,8 +838,21 @@ export class Witness implements Decider {
     // One with another identity gives refunds other nonces, so that one could be paid twice.
     if ((await this.store.witnessDeployment(about.deployment as string)) !== about.deployment) return this.#halt("it is another witness than the one that this database was used with");
     const read = (after: number) => this.#entries(after);
-    let { problem, ...at } = await compareHistories(this.store, read, true);
-    if (problem && (await importedSince(this.store, read, at))) {
+    const { problem, ...common } = await compareHistories(this.store, read, false);
+    const imported = problem !== null && (await importedSince(await this.store.witnessedPayments(), read, common));
+    if (problem && !imported) return this.#halt(problem);
+    // What our copy has was signed, so what was put back must have been too, whatever the operators' lists say.
+    let strict = false;
+    for (let after = 0, more = imported; more && !strict; ) {
+      const ours = await this.store.witnessEntries(after, PAGE);
+      strict = ours.some(({ actor }) => proofOf(actor));
+      [after, more] = [ours.at(-1)?.seq ?? 0, ours.length === PAGE];
+    }
+    const proofs = this.#newProofs(strict);
+    const { operators, problem: wrong, ...at } = await checkOperators((text, values) => this.#query(text, values), read, PAGE, GENESIS, proofs);
+    if (wrong) return this.#halt(`its history cannot be believed: ${wrong}`);
+    // Only what was checked gets into our copy, because later ones are compared with it.
+    if (imported) {
       this.log.warn({ problem }, "operators put lost records back into the witness. All that our copy has is there, so it starts again from the witness's history");
       await this.store.startWitnessCopy(async (save) => {
         for (let after = 0; ; ) {
@@ -530,23 +862,24 @@ export class Witness implements Decider {
           after = (entries.at(-1) as WitnessEntry).seq;
         }
       });
-      ({ problem, ...at } = await compareHistories(this.store, read, true));
     }
-    if (problem) return this.#halt(problem);
-    const { operators, problem: wrong, ...seen } = await checkOperators((text, values) => this.#query(text, values), read, PAGE);
-    if (wrong) return this.#halt(`what operators did cannot be believed: ${wrong}`);
-    if (seen.seq !== at.seq || (seen.head ?? GENESIS) !== at.head) return this.#wait("its history grew while this instance was starting");
-    this.#operators = operators;
+    const copied = await compareHistories(this.store, read, true);
+    if (copied.problem) return this.#halt(copied.problem);
+    if (copied.seq !== at.seq || copied.head !== at.head) return this.#wait("its history grew while this instance was starting");
+    [this.#operators, this.#proofs] = [operators, proofs];
     const why = this.#listProblem() ?? (operators.current?.deployment === about.deployment ? null : "its list of operators is for another deployment");
     if (why) return this.#wait(why);
     const epoch = randomUUID();
-    const [row] = (await this.#query("SELECT * FROM canon_witness.open($1, $2, $3)", [this.#holder, epoch, WITNESS_VERSION])) as [Row];
-    const entry = { seq: Number(row.seq), kind: "open", key: epoch, data: String(row.held), actor: "api" };
-    // Someone else may have been first between the comparison and the start.
-    if (entry.seq !== at.seq + 1 || row.head !== nextHead(at.head, entry)) return this.#wait("its history grew while this instance was starting");
-    await operators.follow({ ...entry, head: row.head as string }, new Past([], new Map()), undefined, new Map());
+    const [{ held }] = (await this.#query("SELECT canon_witness.opening() AS held")) as [Row];
+    const next = { seq: at.seq + 1, kind: "open", key: epoch, data: String(held) };
+    const opened = { ...next, head: nextHead(at.head, next) };
+    const { at: when, signature, actor } = await this.#sign(at.head, opened);
+    const [row] = (await this.#query("SELECT * FROM canon_witness.open($1, $2, $3, $4, $5, $6, $7, $8)", [this.#holder, epoch, WITNESS_VERSION, at.seq, at.head, held, when, signature])) as [Row];
+    const entry: WitnessEntry = { ...opened, actor };
+    if (Number(row.seq) !== entry.seq || row.head !== entry.head) return this.#halt("it recorded something else than it was asked to");
+    await operators.follow(entry, new Past([], new Map()), undefined, new Map());
     if (!this.#inStep(Number(row.now_ms))) return;
-    await this.store.copyWitness([{ ...entry, head: row.head as string }]);
+    await this.store.copyWitness([entry]);
     if (this.requireStandby && !(await this.#query("SELECT current_setting('synchronous_standby_names') <> '' AS yes"))[0]?.yes) return this.#wait("it has no synchronous standby");
     this.#state = { is: "active", blocked: null, epoch, minValidBefore: Number(row.min_valid_before), deployment: row.deployment as string, seq: entry.seq, head: row.head as string };
     this.log[Number(row.held) ? "warn" : "info"]({ epoch, held: Number(row.held) }, "paid calls are possible. Payments that were taken but not decided wait for operators");
@@ -556,16 +889,22 @@ export class Witness implements Decider {
    * Makes one change, and copies it before anyone hears of it. Null if the payment was never registered. Asking again
    * after a lost reply is safe, because the first change about a payment is what every later call returns.
    */
-  #change(describe: (state: Active) => Pick<WitnessEntry, "kind" | "key" | "data">, sql: string, values: unknown[]): Promise<Row | null> {
+  #change(describe: (state: Active) => Pick<WitnessEntry, "kind" | "key" | "data">, name: string, values: unknown[]): Promise<Row | null> {
     return this.#exclusive(async () => {
       for (let tries = 1; ; tries++) {
         if (this.#open || this.#uncopied.length) await this.#tick();
         const state = this.#active();
-        const about = { ...describe(state), seq: state.seq + 1, actor: "api" };
-        const entry: WitnessEntry = { ...about, head: nextHead(state.head, about) };
+        const about = { ...describe(state), seq: state.seq + 1 };
+        const signed = { ...about, head: nextHead(state.head, about) };
+        const { at, signature, actor } = await this.#sign(state.head, signed).catch((cause: Error) => {
+          this.log.error({ err: cause }, "an entry of the history could not be signed, so nothing was recorded");
+          throw new CanonError("UPSTREAM_UNAVAILABLE", "This payment could not be recorded. Retry with the same payment", { cause });
+        });
+        const entry: WitnessEntry = { ...signed, actor };
         let row: Row;
         try {
-          [row] = (await this.#query(sql, [this.#holder, state.epoch, state.seq, state.head, new Date(this.#witnessTime() + CALL_MS).toISOString(), ...values])) as [Row];
+          const all = [this.#holder, state.epoch, state.seq, state.head, new Date(this.#witnessTime() + CALL_MS).toISOString(), ...values, at, signature];
+          [row] = (await this.#query(`SELECT * FROM canon_witness.${name}(${all.map((_, i) => `$${i + 1}`)})`, all)) as [Row];
         } catch (error) {
           const code = codeOf(error);
           if (code === "CW008") return null;
@@ -640,10 +979,12 @@ export class Witness implements Decider {
       // Operators may have added something since.
       await this.#follow(before);
       const about = { seq: before.seq + 1, kind: "fence", key: "", data: "" };
-      const fence = { ...about, actor: "api", head: nextHead(before.head, about) };
+      const signed = { ...about, head: nextHead(before.head, about) };
+      const { at, signature, actor } = await this.#sign(before.head, signed);
+      const fence = { ...signed, actor };
       fences.push(fence);
       try {
-        await this.#query("SELECT * FROM canon_witness.fence($1, $2, $3, $4, now() + interval '5 seconds')", [this.#holder, state.epoch, before.seq, before.head]);
+        await this.#query("SELECT * FROM canon_witness.fence($1, $2, $3, $4, now() + interval '5 seconds', $5, $6)", [this.#holder, state.epoch, before.seq, before.head, at, signature]);
       } catch (error) {
         // The change itself, or something by an operator, got in first.
         if (codeOf(error) === "CW004") continue;

@@ -7,11 +7,11 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { parsePin } from "../../src/authority.js";
 import { type Store, openStore } from "../../src/db/store.js";
 import { WITNESS_VERSION, examine, migrate } from "../../src/witness-schema.js";
-import { GENESIS, Witness, openSession } from "../../src/witness.js";
+import { GENESIS, Witness, localSigner, openSession } from "../../src/witness.js";
 import { key } from "../harness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server } from "./cluster.js";
-import { agree, approve, change, enrol, establish, firstList, keys, message, newest, operatorEnv, pinOf, pinText, request, seconds, sign, start } from "./operators.js";
+import { agree, approve, change, enrol, establish, firstList, historyKey, keys, message, newest, operatorEnv, pinOf, pinText, request, seconds, sign, start } from "./operators.js";
 import { installV1, now, rawApi, sqlOn } from "./v1.js";
 import { until } from "./world.js";
 
@@ -63,7 +63,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
   /** An API's own client of the witness. */
   const api = async (store?: Store, pin = pinOf(list), more = {}) => {
     const own = store ?? (await openStore(":memory:"));
-    const witness = new Witness(server.url("api", server.port, name), own, log, false, { pin, problem: () => null, trust: () => ({ charges: true, claims: true }), ...more });
+    const witness = new Witness(server.url("api", server.port, name), own, log, false, { pin, problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey), ...more });
     open.push(witness);
     witness.start();
     return { witness, store: own };
@@ -153,7 +153,7 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
     const [{ id }] = await sql("SELECT canon_witness.request($1, $2, $3) AS id", [WITNESS_VERSION, JSON.stringify(m), await sign(m, "alice")], "alice");
     await sql("SELECT canon_witness.approve($1, $2, $3)", [id, m.content, forged], "bob");
     await expect(b.witness.decide(p, "response", "y")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
-    await status(b, /halted: what operators did cannot be believed.*signature of bob/);
+    await status(b, /halted: its history cannot be believed.*signature of bob/);
     await b.witness.close();
     await sql("UPDATE canon_witness.state SET lease_until = '-infinity'");
     const epochs = await sql("SELECT count(*) AS n FROM canon_witness.history WHERE kind = 'open'");
@@ -429,10 +429,10 @@ describe.skipIf(!HAS_CLUSTERS)("what operators sign", () => {
       throw error;
     });
     expect(await works()).toBe(false);
-    await sql("TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists");
+    await sql("TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures");
     await sql("UPDATE canon_witness.state SET seq = 0, head = $1, epoch = NULL, holder = NULL, lease_until = '-infinity'", [GENESIS]);
     list = await start(sql);
-    const [{ source }] = await sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace", [fn]);
+    const [{ source }] = await sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace ORDER BY pronargs DESC", [fn]);
     expect(source.split(from)).toHaveLength(2);
     await sql(source.replace(from, to));
     expect(await works()).toBe(true);

@@ -15,7 +15,7 @@ import pg from "pg";
 import { WITNESS_VERSION, examine, migrate } from "../../src/witness-schema.js";
 import { agree, start } from "./operators.js";
 import { approve, confirm, everything, installV1, now, populate, rawApi, request, sqlOn } from "./v1.js";
-import { type World, createWorld, sleep, until } from "./world.js";
+import { type World, createWorld, sleep, stopBeforeRegistering, until } from "./world.js";
 
 const DAY = 86_400_000;
 
@@ -64,7 +64,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
   /** CANON stops between its own record of a payment and the witness's. */
   const unregistered = async (api: Api) => {
     const p = await world.pay(api);
-    vi.spyOn(api.service.payments.decider, "register").mockRejectedValueOnce(new Error("the process stopped"));
+    stopBeforeRegistering(api, p.key);
     expect((await world.ask(api, p)).status).toBe(500);
     return p;
   };
@@ -76,11 +76,13 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     const { transactionHash } = await submitDirectly(world.chain, p);
     return { p, transactionHash, api: await world.start() };
   };
-  const ask = async (api: Api, p: Payment) => {
-    const answer = await world.ask(api, p);
-    expect(await lies(world.chain, answer.status, answer.body, p)).toEqual([]);
-    return answer;
-  };
+  /** Asks again while the API's own check has the payment, as clients are told to. Every answer has to be true. */
+  const ask = (api: Api, p: Payment) =>
+    until(async () => {
+      const answer = await world.ask(api, p);
+      expect(await lies(world.chain, answer.status, answer.body, p)).toEqual([]);
+      return answer;
+    }, ({ body }) => body.error?.code !== "PAYMENT_IN_PROGRESS", 40_000);
   /** Two people looked into one payment. */
   const release = (p: Payment) => world.confirm("release", p.key);
 
@@ -445,8 +447,7 @@ describe.skipIf(!HAS_CLUSTERS)("M-2b: late payment registration", () => {
     await world.stop(api);
     await world.primary.restoreDump("late2.dump");
     const next = await world.start();
-    // The dump may hold a payment that a background check was just looking at. A client retries then.
-    expect(await until(async () => (await ask(next, p)).body.error.code, (answer) => answer !== "PAYMENT_IN_PROGRESS", 40_000)).toBe("PAYMENT_HELD");
+    expect((await ask(next, p)).body.error.code).toBe("PAYMENT_HELD");
     await next.service.maintain();
     expect(await lateEntries(p)).toHaveLength(1);
     expect(await record(p)).toMatchObject({ held: "unregistered" });

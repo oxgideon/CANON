@@ -2,12 +2,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { type Store, openStore } from "../../src/db/store.js";
-import { GENESIS, type Registration, Witness, WITNESS_VERSION, canonicalRecords, nextHead } from "../../src/witness.js";
+import { GENESIS, type Registration, Witness, WITNESS_VERSION, localSigner, nextHead, signedCopy } from "../../src/witness.js";
 import { spawnCli } from "./cli.js";
 import { HAS_CLUSTERS, Server, installWitness } from "./cluster.js";
 import { startProxy } from "./proxy.js";
 import type { OperatorList } from "@canon/core";
-import { agree as together, approve as signed, operatorEnv, pinOf, request, start } from "./operators.js";
+import { agree as together, approve as signed, historyKey, operatorEnv, pinOf, request, start } from "./operators.js";
+import { rawApi } from "./v1.js";
 import { putBack } from "./world.js";
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -23,7 +24,7 @@ let list: OperatorList;
 const open: { close(): Promise<void> }[] = [];
 async function client(url: string, store?: Store, requireStandby = false) {
   const own = store ?? (await openStore(":memory:"));
-  const witness = new Witness(url, own, log, requireStandby, { pin: pinOf(list), problem: () => null, trust: () => ({ charges: true, claims: true }) });
+  const witness = new Witness(url, own, log, requireStandby, { pin: pinOf(list), problem: () => null, trust: () => ({ charges: true, claims: true }), signer: localSigner(historyKey) });
   open.push(witness);
   witness.start();
   return { witness, store: own };
@@ -34,7 +35,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
   let server: Server;
   /** Brings the witness back to how it was installed, with no time to wait for old leases. */
   const reset = async () => {
-    await server.sql(`TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists;
+    await server.sql(`TRUNCATE canon_witness.payments, canon_witness.history, canon_witness.approvals, canon_witness.proposals, canon_witness.lists, canon_witness.signatures;
     UPDATE canon_witness.state SET seq = 0, head = '${GENESIS}', epoch = NULL, holder = NULL, lease_until = '-infinity', server = NULL, min_valid_before = 0, require_standby = false, frozen = false`);
     list = await start((text, values, login) => server.sql(text, values, login));
   };
@@ -114,10 +115,10 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     const { epoch } = await a.witness.identity();
     // Another instance took over meanwhile, and this one has not noticed.
     await server.sql("UPDATE canon_witness.state SET lease_until = now() - interval '1 second'");
-    await server.sql("SELECT * FROM canon_witness.open('other', 'other epoch', $1)", [WITNESS_VERSION], "api");
+    await rawApi(server.sql.bind(server) as never, "other").open(WITNESS_VERSION);
     await expect(a.witness.decide(p, "response", "late")).rejects.toMatchObject({ code: "UPSTREAM_UNAVAILABLE" });
     expect(await server.sql("SELECT decision, held FROM canon_witness.payments")).toEqual([{ decision: null, held: "cold start" }]);
-    expect(epoch).not.toBe("other epoch");
+    expect((await server.sql("SELECT epoch, holder FROM canon_witness.state"))[0]).toMatchObject({ holder: "other", epoch: expect.not.stringMatching(epoch) });
   });
 
   it("two people have to confirm, and only for the history and server that they looked at", async () => {
@@ -204,7 +205,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     expect(await a.witness.decide(p, "void", null)).toMatchObject({ decision: "void" });
     expect(lost).toBe(1);
     // The lost request now turns up.
-    await expect(server.sql("SELECT * FROM canon_witness.decide($1, $2, $3, $4, now() + interval '5 seconds', $5, 'response', 'late')", [holder, epoch, seq, head, p.key], "api")).rejects.toThrow(/history changed/);
+    await expect(server.sql("SELECT * FROM canon_witness.decide($1, $2, $3, $4, now() + interval '5 seconds', $5, 'response', 'late', 1, $6)", [holder, epoch, seq, head, p.key, `0x${"1".repeat(130)}`], "api")).rejects.toThrow(/history changed/);
     proxy.close();
   }, 30_000);
 
@@ -297,7 +298,7 @@ describe.skipIf(!HAS_CLUSTERS)("the witness", () => {
     await a.witness.decide(decided, "response", "x");
     await a.witness.close();
     await server.restoreDump("before.dump");
-    const known = canonicalRecords(await a.store.witnessedPayments());
+    const known = await signedCopy((after) => a.store.witnessEntries(after, 5_000));
     const sql = (text: string, values?: unknown[], login?: string) => server.sql(text, values, login);
     const ask = (records: string) => request(sql, "import", createHash("sha256").update(records).digest("hex"), { payload: records });
     const put = async () => signed(sql, await ask(known.text));

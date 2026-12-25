@@ -160,24 +160,34 @@ export class Operators {
   }
 }
 
+/** What else is checked about each entry, with the list that was in force before it. */
+export interface Also {
+  before(entry: WitnessEntry, previous: string, operators: Operators): Promise<string | null>;
+  after(entry: WitnessEntry, operators: Operators): void;
+  end(): Promise<string | null>;
+  /** Why these records must not be put back into the history as it is now, or null. */
+  importProblem(text: string, list: OperatorList): Promise<string | null>;
+}
+
 /**
  * Reads the whole history, and checks every approval in it. `read` gives entries that were checked to follow from each
  * other. Throws if the reading fails, and returns why something cannot be believed.
  */
-export async function checkOperators(query: Query, read: (after: number) => Promise<WitnessEntry[]>, page: number): Promise<{ operators: Operators; problem: string | null; seq: number; head: string | null }> {
+export async function checkOperators(query: Query, read: (after: number) => Promise<WitnessEntry[]>, page: number, genesis: string, also: Also): Promise<{ operators: Operators; problem: string | null; seq: number; head: string }> {
   // What is recorded later than the entries that are read here does not matter yet.
   const [signed, lists] = [new Map((await readSigned(query, 0)).map((s) => [s.seq, s])), await readLists(query)];
   const past = new Past(signed.values(), lists);
   const operators = new Operators();
-  const at: { seq: number; head: string | null } = { seq: 0, head: null };
+  const at = { seq: 0, head: genesis };
   for (;;) {
     const entries = await read(at.seq);
     for (const entry of entries) {
-      const problem = await operators.follow(entry, past, signed.get(entry.seq), lists);
+      const problem = (await also.before(entry, at.head, operators)) ?? (await operators.follow(entry, past, signed.get(entry.seq), lists));
       if (problem) return { operators, problem: `entry ${entry.seq}: ${problem}`, ...at };
+      also.after(entry, operators);
       [at.seq, at.head] = [entry.seq, entry.head];
     }
-    if (entries.length < page) return { operators, problem: null, ...at };
+    if (entries.length < page) return { operators, problem: await also.end(), ...at };
   }
 }
 
@@ -199,17 +209,18 @@ export interface Pending {
  * newest list follows from the one in this operator's own settings.
  */
 export class OperatorSession {
-  private constructor(readonly query: Query, readonly operators: Operators, readonly list: OperatorList, readonly at: { seq: number; head: string }, readonly login: string, readonly version: number) {}
+  private constructor(readonly query: Query, readonly operators: Operators, readonly list: OperatorList, readonly at: { seq: number; head: string }, readonly login: string, readonly version: number,
+    /** What this operator's own copy has, and the witness has not. Until it was put back, nothing else can be approved. */ readonly lost: string | null, readonly also: Also) {}
 
-  static async open(query: Query, { read, page, pin, version, genesis }: { read: (after: number) => Promise<WitnessEntry[]>; page: number; pin: Pin; version: number; genesis: string }): Promise<OperatorSession> {
-    const { operators, problem, seq, head } = await checkOperators(query, read, page);
-    if (problem) throw new Error(`Refused: what operators did cannot be believed. ${problem}`);
+  static async open(query: Query, { read, page, pin, version, genesis, also, lost }: { read: (after: number) => Promise<WitnessEntry[]>; page: number; pin: Pin; version: number; genesis: string; also: Also; lost: string | null }): Promise<OperatorSession> {
+    const { operators, problem, seq, head } = await checkOperators(query, read, page, genesis, also);
+    if (problem) throw new Error(`Refused: the history cannot be believed. ${problem}`);
     const wrong = operators.pinProblem(pin);
     if (wrong) throw new Error(`Refused: ${wrong.why}`);
     const [about] = (await query("SELECT deployment, session_user AS login FROM canon_witness.about()")) as [{ deployment: string; login: string }];
     const list = operators.current as OperatorList;
     if (list.deployment !== about.deployment) throw new Error("Refused: the list of operators is for another deployment");
-    return new OperatorSession(query, operators, list, { seq, head: head ?? genesis }, about.login, version);
+    return new OperatorSession(query, operators, list, { seq, head }, about.login, version, lost, also);
   }
 
   /** This operator, as the list has them. */
@@ -219,8 +230,13 @@ export class OperatorSession {
     return me;
   }
 
+  #assertNothingLost(action: string): void {
+    if (this.lost && action !== "import") throw new Error(`Refused: ${this.lost}. Stop everything with \`witness freeze\`, and put it back with \`witness import\``);
+  }
+
   /** What two operators would sign, about the history as it is now. */
   message(action: string, target: string, content: Hex = ZERO_HASH): Approval {
+    this.#assertNothingLost(action);
     const now = Math.floor(Date.now() / 1000);
     return {
       deployment: this.list.deployment, chainId: this.list.chainId, action, target, content, seq: this.at.seq, head: `0x${this.at.head}`,
@@ -236,6 +252,7 @@ export class OperatorSession {
 
   /** Whether the first signature and all that it is about are in order. `content` is what this operator arrived at. */
   async second(asked: Pending, content: Hex): Promise<Unsigned> {
+    this.#assertNothingLost(asked.action);
     const { message, signatures } = asked;
     const [[first, signature] = [], ...more] = Object.entries(signatures);
     const who = this.list.operators.find(({ person }) => person === first);

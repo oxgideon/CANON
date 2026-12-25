@@ -76,6 +76,8 @@ const list = z.strictObject({
     assets: z.array(address).min(1).max(10),
     refundWallet: address.nullable(),
     checker: address.nullable(),
+    /** The key with which the API signs what it adds to the history. From this list on nothing by the API counts without it. */
+    historyKey: address.optional(),
     /** The full price of each endpoint in units, and what the holders of each tier are let off, in hundredths of a percent. */
     prices: z.record(z.string().regex(/^\/v1\/[a-z/]+$/), units),
     discountsBps: z.array(whole.max(10_000)).length(4),
@@ -214,7 +216,7 @@ export async function listProblem(next: OperatorList, previous: OperatorList | n
   if ((how === "start") !== (previous === null)) return "only the first list has none before it";
   for (const field of ["person", "login", "key"] as const) if (!distinct(operators.map((o) => o[field]))) return `two operators have the same ${field}`;
   const others = Object.values(recovery);
-  if (!distinct([...others, ...operators.map(({ key }) => key), ...(terms.checker ? [terms.checker] : [])])) return "one key has two roles";
+  if (!distinct([...others, ...operators.map(({ key }) => key), ...(terms.checker ? [terms.checker] : []), ...(terms.historyKey ? [terms.historyKey] : [])])) return "one key has two roles";
   if (operators.some(({ key }) => revoked.some((r) => r.key === key))) return "a key that was revoked cannot come back";
   if (!distinct(revoked.map(({ key }) => key))) return "one key is revoked twice";
   for (const o of operators) {
@@ -231,6 +233,7 @@ export async function listProblem(next: OperatorList, previous: OperatorList | n
   }
   if (next.version !== previous.version + 1 || next.previous !== contentHash(listText(previous))) return "it does not follow the newest list";
   if (next.deployment !== previous.deployment || next.chainId !== previous.chainId) return "it is for another deployment or chain";
+  if (previous.terms.historyKey && !terms.historyKey) return "the API has to go on signing its history";
   if (!same(revoked.slice(0, previous.revoked.length), previous.revoked)) return "a revocation cannot be changed";
   const now = revoked.slice(previous.revoked.length);
   for (const r of now) if (r.version !== next.version || !previous.operators.some((o) => o.key === r.key && o.person === r.person)) return `${r.person} cannot be revoked by this list`;

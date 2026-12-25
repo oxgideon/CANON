@@ -104,7 +104,7 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
    ```
 
    Then, for each person: `CREATE ROLE <name> LOGIN PASSWORD '…' IN ROLE canon_operator`.
-4. Set `WITNESS_DATABASE_URL` for the API. Operators set `WITNESS_OPERATOR_URL` and `DATABASE_URL` to their own logins, and `RPC_URL` to a provider that they chose themselves.
+4. Set `WITNESS_DATABASE_URL` for the API, and `HISTORY_SIGNER_URL` to the service that [signs its history](#the-signed-history). Operators set `WITNESS_OPERATOR_URL` and `DATABASE_URL` to their own logins, and `RPC_URL` to a provider that they chose themselves.
 5. Put the first list of [operators](#operators) in force, and set `OPERATOR_LIST` for the API and for each operator. Until then the witness lets no API begin.
 6. Alert on the log message `paid calls are stopped`, on `payments` in `/health`, and on `witness held`.
 
@@ -117,7 +117,9 @@ It needs a Postgres server with a synchronous standby (`synchronous_standby_name
 | Something is wrong, and you do not know what yet | One person runs `witness freeze`. It only stops things |
 | `decided twice, differently` | The two databases contradict each other about a payment. Stop, keep both, and investigate |
 | The log says `it has version …` | The witness and the API are of different releases. Nothing is decided. See [Upgrading the witness](#upgrading-the-witness) |
-| The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then `import` and `resume`, as [below](#stopping-payments-and-putting-records-back). This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
+| The log says that the key for the history cannot be used, or is not the approved one | Nothing is recorded meanwhile. See [The signed history](#the-signed-history) |
+| `its history cannot be believed` | Someone changed the witness, or put something back that the API never signed. **Do not confirm.** Keep both databases, and compare your export with `witness compare` |
+| The witness is gone for good, with its standby and backups | `witness install --replace-lost` in an empty database, then a first list that names the key which signed the lost history, then `import` and `resume`, as [below](#stopping-payments-and-putting-records-back). This keeps the witness's identity, without which a refund could be paid twice. Decisions that the primary database had not copied are lost |
 | `witness held` shows a payment as `unregistered` | It was taken while CANON had no record of it at the witness. See [Late registration](#late-registration) |
 | One payment stays held for another reason | Compare its receipt, the chain and the logs. If it was never answered or refunded, `witness release <key>`, and another person approves |
 
@@ -144,6 +146,7 @@ From then on, `witness confirm` and the other commands save an `approval-….jso
 | To | Do |
 | --- | --- |
 | Add an operator, extend one's time, or change vaults, prices, the refund wallet or the record about providers | Edit a copy of the list: `version` one higher, and `previous` the hash of the newest. One runs `operator propose <file>`, another `witness approve <number> --list <version>:<hash>`, with the hash from the officer. Someone new can approve nothing for 24 hours |
+| Change the key that signs the API's history | A new list with another `terms.historyKey`. See [The signed history](#the-signed-history) |
 | Stop an operator at once, because a key or login may be lost | **One** other runs `operator suspend <person>`. It holds until there is a new list |
 | Revoke one | A new list without them, and with `revoked`: the person, their key, the last entry of the history at which they are trusted, and the list's version. Two **others** have to approve it. What they approved after that entry no longer counts, and everything undecided is held. Then set `OPERATOR_LIST` everywhere |
 | Replace operators when no two are left | `witness freeze`, then the three `recovery` keys sign a list, as for the first one, with `recover` instead of `start`. It can change nothing but the operators, who then wait 72 hours |
@@ -160,12 +163,32 @@ From then on, `witness confirm` and the other commands save an `approval-….jso
 
 The software takes the operators' word for this. **No two real providers have been shown to be independent yet**, so today the level is 0.
 
+### The signed history
+
+The API signs each entry that it adds to the witness: the deployment, the chain, the entry's number, the hash of everything before it, its own hash, and the time. The witness only keeps the signature. The API at each start, and every operator's command, check all of them from the first entry on.
+
+**A signature shows that the API proposed an entry. It is no proof that anyone paid**, and an API that was taken over can sign something false. `operator audit` compares with the chain.
+
+The key belongs in a service of its own. `HISTORY_SIGNER_URL` gets `{"typedData": …}` by POST, with `HISTORY_SIGNER_TOKEN` as a bearer token, and answers `{"signature": "0x…"}` within 3 seconds. Let it sign nothing but `CANON history` messages of your deployment. If it fails, nothing is recorded, and paid calls go on when it answers again. **Only a stand-in on the same machine has been tested**, and no managed key service.
+
+- **To start**, put the key's address in the list as `terms.historyKey`. A later list can change it, and not remove it. Entries from before the first list with a key stay as they are, and count as "unsigned, adopted at baseline": nobody can show afterwards who wrote them.
+- **To change the key**, two operators approve a list with the new address. The API then stops until its service signs with the new key. What the old key signed before that entry stays valid, and it can sign nothing after it. If a list is approved and the service is not changed yet, nothing is lost: paid calls wait.
+
+**Keep a copy of your own.** At least once a day, each operator runs `witness export <file>`, signs the `typedData` in it on their device, and adds the result with `witness export <file> --signature <signature>`. Keep it where nobody else can change it, and set `OPERATOR_COPY` to the newest one.
+
+| Command | What it shows |
+| --- | --- |
+| `witness verify <file>` | Whether a copy is genuine: the hashes, every approval, every signature of the API, and yours. It needs `OPERATOR_LIST` and no database |
+| `witness compare <file>` | What the copy has that the witness lost or changed, and what is new since |
+
+Everything that is left can be genuine and still not be all: if the end of the history is cut off, only a copy shows it. While the witness has less than your `OPERATOR_COPY`, the commands let you approve nothing but an import. This helps as long as someone has a newer copy. It does not replace a record that nobody at CANON can change (M11).
+
 ### Stopping payments and putting records back
 
 `witness freeze` ends the API's right to decide, holds everything undecided, and lets no API begin again. One person can do it, because it only stops things. Calls that nobody pays for go on. Everything after it takes two people:
 
 1. **Keep both databases as they are**, and find out what happened. Nothing below repairs a cause.
-2. **If the witness lost records**, one person runs `witness import`. It proposes every payment, decision and correction that the primary database has a copy of. The other runs `witness approve <number>`. That command makes the same list from the second person's own `DATABASE_URL`, and refuses unless the two are the same. So the second person should use **another copy**, for example a restored backup, or a file that `witness records` printed earlier, with `--from <file>`. With the same database, two people have looked at one source.
+2. **If the witness lost records**, one person runs `witness import`. It proposes every payment, decision and correction that the primary database has a copy of. The other runs `witness approve <number>`. That command makes the same list from the second person's own `DATABASE_URL`, and refuses unless the two are the same. So the second person should use **another copy**, for example a restored backup, or a file that `witness records` printed earlier, with `--from <file>`. An export works as well. With the same database, two people have looked at one source. What is put back has to be signed by the API's key. Two operators cannot add a record that the API never signed.
 3. **One person runs `witness resume`, and the other approves.** Then an API that was waiting starts by itself. One whose log says `halted` has to be restarted.
 
 An import is all or nothing. One record that contradicts what is there refuses all of them, and nothing is ever overwritten. Afterwards every undecided payment is held as `quarantine` and needs a `release` of its own, and new payments are refused for up to 16 minutes. An approval counts only for the exact history that was looked at, so if anything changed in between, ask again.
@@ -209,6 +232,7 @@ The witness has a version, and an API works only with the version that it was ma
 | 3 | `witness/upgrades/0003_late_registration.sql` | [Late registration](#late-registration). An ordinary registration must now match the terms on record too |
 | 4 | `witness/upgrades/0004_freeze.sql` | [`freeze`, `import` and `resume`](#stopping-payments-and-putting-records-back) in place of `quarantine`. Giving up a response takes two operators. The API can call no held payment void, and decides no refund before the witness's own clock has counted 30 days |
 | 5 | `witness/upgrades/0005_operator_signatures.sql` | [Operators](#operators) sign what they approve, with keys on a list. Nothing works before the first list is in force. Once it is, there is no way back to version 4, which knows no signatures |
+| 6 | `witness/upgrades/0006_signed_history.sql` | [The API's signatures](#the-signed-history). The API waits until operators approve its key in a new list. Once it has started, there is no way back to version 5 |
 
 **Never reinstall a witness to upgrade it.** That loses every decision, and its identity.
 
@@ -221,7 +245,7 @@ The witness has a version, and an API works only with the version that it was ma
 3. **Rehearse on the copies.** Run `witness digest`. It checks every record against the history, and prints the `digest` of all of them. Then run `witness upgrade --rehearsal --digest <digest>`, and `witness downgrade --rehearsal`. `witness digest --until <seq>`, with the `seq` that the first digest showed, gives the same digest again. `--rehearsal` works without a standby, and is refused on the server that operators confirmed last.
 4. **On the real one, run `witness upgrade --check`.** It does everything and undoes it.
 5. **Run `witness upgrade --digest <digest>`**, with the digest from step 3. It is refused if the records are not exactly the ones that you rehearsed with.
-6. **Confirm.** If the witness had no list of operators, put the [first one](#operators) in force. Then one operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
+6. **Confirm.** If the witness had no list of operators, put the [first one](#operators) in force. If the list has no `terms.historyKey`, approve one that does. Then one operator runs `witness confirm` and another `witness approve <number>`. Nothing works before, and what was asked for earlier no longer counts.
 7. **Start the new API.** What is undecided is held, as after every restart, and needs a second `confirm`.
 
 The upgrade is one transaction, with all tables locked. It checks the whole history and every record before and after, and undoes itself unless each earlier value is still the same. If the connection is lost, look at `version` in `witness status`: it is either the old version or the new one, never something between. Then run it again.
@@ -356,7 +380,7 @@ The migrations `0009_witness_identity` and `0010_held_since` each add one column
 
 ## Upgrading to phase 2.3
 
-The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 5: follow [Upgrading the witness](#upgrading-the-witness). Operators need [keys and a list](#operators), and `OPERATOR_LIST` takes the place of `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS`. Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
+The migration `0011_paid_otherwise` adds one column at startup. The witness needs version 6, and the API a [service that signs its history](#the-signed-history): follow [Upgrading the witness](#upgrading-the-witness). Operators need [keys and a list](#operators), and `OPERATOR_LIST` takes the place of `X402_PREVIOUS_PAY_TO` and `REFUND_WALLET_ADDRESS`. Give operators logins of their own to the primary database. Clients must pass `payTo` to `createCanonPayment`, and the website needs `NEXT_PUBLIC_CANON_VAULT`. Responses are now kept for 30 days instead of 5 minutes, so the database grows by the responses of 30 days, and holds them unencrypted.
 
 ## Moving from SQLite to Postgres
 

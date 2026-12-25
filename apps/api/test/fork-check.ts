@@ -185,7 +185,7 @@ try {
   const answers = { terms: [due.payer, due.asset, due.payTo, due.amountUnits].join(",").toLowerCase(), valid_before: String(due.validBefore), decision: "refund", deployment: (await api.service.payments.decider.identity()).id };
   const config = loadConfig({ NODE_ENV: "test", RPC_URL: chain.rpcUrl, X402_PAY_TO: due.payTo });
   const small = (address: string) => address.toLowerCase() as Hex;
-  const current = { deployment: answers.deployment, chainId: config.chain.chainId, terms: { vaults: [small(due.payTo)], assets: [small(due.asset)], refundWallet: small(multisig) } } as OperatorList;
+  const current = { deployment: answers.deployment, chainId: config.chain.chainId, terms: { vaults: [small(due.payTo)], assets: [small(due.asset)], refundWallet: small(multisig) }, rpc: { providers: [], level: 0, until: 0, record: null } } as unknown as OperatorList;
   const agreed = { current, refund: () => ["a", "b"], refunds: [], wallets: [{ address: small(multisig), since: 0 }] };
   const refunds = new Refunds(config, createChain(config.chain), api.store, async () => [answers] as never, agreed);
   const { typed } = await refunds.prepare(due.id);

@@ -76,6 +76,11 @@ const schema = z.object({
   // The list of operators that this installation trusts, as `operator hash` prints it. Later lists have to follow from it.
   OPERATOR_LIST: optional(z.string().regex(/^[1-9]\d{0,8}:0x[0-9a-f]{64}$/, "must be a version and a hash, like 1:0x…")),
 
+  // Signs what the API adds to the history of the witness. Operators approve its address in their list.
+  HISTORY_PRIVATE_KEY: optional(privateKey),
+  HISTORY_SIGNER_URL: optional(httpUrl),
+  HISTORY_SIGNER_TOKEN: optional(z.string()),
+
   X402_ENFORCE: withDefault(flag, "false"),
   X402_PAY_TO: optional(address),
   X402_FACILITATOR_URL: optional(httpUrl),
@@ -145,6 +150,8 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
       problems.push("X402_FACILITATOR_URL or X402_FACILITATOR_PRIVATE_KEY: set exactly one when X402_ENFORCE=true");
   }
   if (env.X402_ENFORCE && env.WITNESS_DATABASE_URL && !env.OPERATOR_LIST) problems.push("OPERATOR_LIST: required with WITNESS_DATABASE_URL, because the witness cannot check who its operators are");
+  if (env.X402_ENFORCE && env.WITNESS_DATABASE_URL && !env.HISTORY_PRIVATE_KEY === !env.HISTORY_SIGNER_URL) problems.push("HISTORY_SIGNER_URL or HISTORY_PRIVATE_KEY: set exactly one with WITNESS_DATABASE_URL");
+  if (env.HISTORY_PRIVATE_KEY && [env.ORACLE_PRIVATE_KEY, env.CHECKPOINT_PRIVATE_KEY, env.X402_FACILITATOR_PRIVATE_KEY].some((key) => key?.toLowerCase() === env.HISTORY_PRIVATE_KEY?.toLowerCase())) problems.push("HISTORY_PRIVATE_KEY: must be a key of its own");
   // The gas wallet's nonces are planned ahead, so nothing else may send transactions from it.
   if (env.X402_FACILITATOR_PRIVATE_KEY && [env.ORACLE_PRIVATE_KEY, env.CHECKPOINT_PRIVATE_KEY].some((key) => key?.toLowerCase() === env.X402_FACILITATOR_PRIVATE_KEY?.toLowerCase()))
     problems.push("X402_FACILITATOR_PRIVATE_KEY: must be a wallet of its own, not the signer or the checkpoint wallet");
@@ -159,6 +166,8 @@ export function loadConfig(source: Record<string, string | undefined>): Config {
     if (env.X402_ENFORCE && !env.WITNESS_DATABASE_URL) problems.push("WITNESS_DATABASE_URL: required in production when X402_ENFORCE=true");
     if (env.WITNESS_DATABASE_URL && !env.DATABASE_URL.startsWith("postgres")) problems.push("DATABASE_URL: must be Postgres in production when payments are on");
     if (env.WITNESS_DATABASE_URL && sameServer(env.WITNESS_DATABASE_URL, env.DATABASE_URL)) problems.push("WITNESS_DATABASE_URL: must not be on the same server as DATABASE_URL, or one failure affects both");
+    if (env.HISTORY_PRIVATE_KEY) problems.push("HISTORY_PRIVATE_KEY: refused in production. The key has to stay in a service of its own: use HISTORY_SIGNER_URL");
+    if (env.HISTORY_SIGNER_URL && !env.HISTORY_SIGNER_URL.startsWith("https://")) problems.push("HISTORY_SIGNER_URL: an https URL is required in production");
     if (!env.PUBLIC_API_URL?.startsWith("https://")) problems.push("PUBLIC_API_URL: an https URL is required in production");
   }
   if (problems.length) throw new Error(`Invalid configuration:\n${problems.map((p) => `  ${p}`).join("\n")}`);

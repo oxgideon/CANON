@@ -4,13 +4,18 @@ import type { Address, Hex, LocalAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { Pin } from "../../src/authority.js";
 import { USDG, accounts, key } from "../harness.js";
-import { WITNESS_VERSION } from "../../src/witness.js";
+import type { WitnessEntry } from "../../src/db/store.js";
+import { GENESIS, WITNESS_VERSION, entryTypedData, nextHead } from "../../src/witness.js";
 
 type Sql = (text: string, values?: unknown[], login?: string) => Promise<any[]>;
 const small = (address: string) => address.toLowerCase() as Address;
 export const seconds = () => Math.floor(Date.now() / 1000);
 export const keys: Record<string, LocalAccount> = Object.fromEntries(["alice", "bob", "carol", "dave", "officer", "witnessOwner", "deployer", "mallory"].map((name, i) => [name, privateKeyToAccount(key(100 + i))]));
 const privateKeys: Record<string, Hex> = Object.fromEntries(Object.keys(keys).map((name, i) => [name, key(100 + i)]));
+
+/** The API's own key for the history. */
+export const HISTORY_KEY = key(120);
+export const historyKey = privateKeyToAccount(HISTORY_KEY);
 
 /** An operator who showed that the key is theirs. The person has the name of the login. */
 export async function enrol(deployment: string, name: string, change: Partial<Operator> = {}, account = keys[name] as LocalAccount): Promise<Operator> {
@@ -23,7 +28,7 @@ export async function firstList(deployment: string, terms: Partial<OperatorList[
     operators: await Promise.all(["alice", "bob", "carol"].map((name) => enrol(deployment, name))),
     recovery: { officer: small(keys.officer!.address), witnessOwner: small(keys.witnessOwner!.address), deployer: small(keys.deployer!.address) },
     terms: {
-      vaults: [small(accounts.deployer.address)], assets: [small(USDG)], refundWallet: null, checker: null, discountsBps: [0, 500, 1500, 3000],
+      vaults: [small(accounts.deployer.address)], assets: [small(USDG)], refundWallet: null, checker: null, historyKey: small(historyKey.address), discountsBps: [0, 500, 1500, 3000],
       prices: { "/v1/normalize": "10000", "/v1/quote": "5000", "/v1/dex/liquidity": "5000", "/v1/wallet/state": "2000", "/v1/tx/decode": "2000" }, ...terms,
     },
     rpc: { providers: [{ company: "one", hosts: ["one.test"] }, { company: "two", hosts: ["two.test"] }], level: 0, until: seconds() + 80 * DAY, record: null },
@@ -81,3 +86,15 @@ export async function change(sql: Sql, edit: (list: OperatorList) => Promise<Par
 
 /** The settings of one operator's commands. */
 export const operatorEnv = (who: string, list: OperatorList | string): Record<string, string> => ({ NODE_ENV: "test", OPERATOR_PRIVATE_KEY: privateKeys[who] as Hex, OPERATOR_LIST: typeof list === "string" ? list : pinText(list) });
+
+/** A history made up here, in which the API signed whatever it is said to have made, with `account`. */
+export async function history(deployment: string, entries: { kind: string; key: string; data: string; actor?: string }[], account: LocalAccount = historyKey, unsigned = 0): Promise<WitnessEntry[]> {
+  const made: WitnessEntry[] = [];
+  for (const { actor = "api", ...entry } of entries) {
+    const [seq, previous, at] = [made.length + 1, made.at(-1)?.head ?? GENESIS, seconds()];
+    const head = nextHead(previous, { seq, ...entry });
+    const typed = entryTypedData({ deployment, chainId: 4663, seq, previous, head, at, key: small(account.address) });
+    made.push({ seq, head, ...entry, actor: actor === "api" && seq > unsigned ? `api ${at} ${await account.signTypedData(typed)}` : actor });
+  }
+  return made;
+}

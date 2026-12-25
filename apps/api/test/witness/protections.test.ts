@@ -16,7 +16,7 @@ describe.skipIf(!HAS_CLUSTERS)("M11: without one of its protections, a restore s
 
   /** Changes one of the witness's functions for a while. */
   const weaken = async (name: string, from: string, to: string) => {
-    const [{ source }] = (await world.sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace", [name])) as [{ source: string }];
+    const [{ source }] = (await world.sql("SELECT pg_get_functiondef(oid) AS source FROM pg_proc WHERE proname = $1 AND pronamespace = 'canon_witness'::regnamespace ORDER BY pronargs DESC", [name])) as [{ source: string }];
     expect(source).toContain(from);
     await world.sql(source.replace(from, to));
   };

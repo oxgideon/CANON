@@ -48,9 +48,9 @@ export async function putBack(witness: (login: string) => string, primary: strin
   return done;
 }
 
-export async function createWorld({ standby = false, keepers: withKeepers = false } = {}) {
+export async function createWorld({ standby = false, keepers: withKeepers = false, keepStates }: { standby?: boolean; keepers?: boolean; keepStates?: number } = {}) {
   const [chain, primary, witness] = await Promise.all([
-    startChain(),
+    startChain(undefined, keepStates),
     Server.create(),
     Server.create(standby ? ["synchronous_standby_names=*"] : []).catch((e) => Promise.reject(e)),
   ]);

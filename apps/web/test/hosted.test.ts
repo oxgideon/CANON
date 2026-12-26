@@ -46,7 +46,9 @@ describe("what may be built for a hosted preview", () => {
     const vercel = JSON.parse(text("../vercel.json"));
     expect(vercel.git.deploymentEnabled).toEqual({ "**": false, [PREVIEW_BRANCH]: true });
     expect(vercel.buildCommand).toContain("CANON_HOSTED_PREVIEW=1 ");
-    expect(text("../../api/test/staging-stack.ts").replaceAll("_", "")).toContain(`STAGINGCHAINID = ${PREVIEW_CHAIN_ID};`);
+    expect(text("../../api/test/staging-website.ts").replaceAll("_", "")).toContain(`STAGINGCHAINID = ${PREVIEW_CHAIN_ID};`);
+    expect(text("../../api/test/staging-stack.ts")).toMatch(/import \{.*\bSTAGING_CHAIN_ID\b.*\} from "\.\/staging-website\.js"/);
+    expect(text("../../api/test/staging-stack.ts")).toContain("process.env.LOCAL_CHAIN_ID = String(STAGING_CHAIN_ID);");
   });
 });
 

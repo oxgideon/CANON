@@ -38,12 +38,13 @@ async function freePort(): Promise<number> {
 
 /**
  * Starts a local chain with Robinhood Chain's id, where a block is final once two more follow it, and deploys CANON's contracts to it. It has a mock USDG at the
- * real address, or with forkUrl, a private copy of the real chain with the real USDG.
+ * real address, or with forkUrl, a private copy of the real chain with the real USDG. With keepStates, only so many old states stay on the disk. Blocks,
+ * receipts and events all stay.
  */
-export async function startChain(forkUrl?: string) {
+export async function startChain(forkUrl?: string, keepStates?: number) {
   const port = await freePort();
   const bin = fileURLToPath(new URL("../node_modules/@foundry-rs/anvil/bin.mjs", import.meta.url));
-  const anvil = spawn(process.execPath, [bin, "--chain-id", String(LOCAL_CHAIN_ID), "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(SEED ? ["--accounts", "0"] : []), ...(forkUrl ? ["--fork-url", forkUrl] : [])], { stdio: "ignore", detached: true });
+  const anvil = spawn(process.execPath, [bin, "--chain-id", String(LOCAL_CHAIN_ID), "--slots-in-an-epoch", "1", "--port", String(port), "--silent", ...(SEED ? ["--accounts", "0"] : []), ...(forkUrl ? ["--fork-url", forkUrl] : []), ...(keepStates ? ["--max-persisted-states", String(keepStates)] : [])], { stdio: "ignore", detached: true });
   const rpcUrl = `http://127.0.0.1:${port}`;
   const chain = { id: LOCAL_CHAIN_ID, name: "local", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [rpcUrl] } } };
   // Without this, a transaction that is not in a block at the first look costs 4 seconds, which many tests do not have.

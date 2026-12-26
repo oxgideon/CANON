@@ -10,9 +10,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Hex, toHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { KEEP_STATES, NEXT, STAGING_CHAIN_ID, WEB, fillIn, websiteEnv } from "./staging-website.js";
 
-/** Not in use by any public chain that viem knows. A signature for it is worth nothing on Robinhood Chain. */
-const STAGING_CHAIN_ID = 846_630_999;
 const FORBIDDEN = [4663, 46630]; // Robinhood Chain and its public testnet
 const HEARTBEAT_MS = 30_000;
 
@@ -23,6 +22,7 @@ const fail = (why: string): never => {
 const url = (process.env.STAGING_URL || "http://localhost:8080").replace(/\/$/, "");
 if (!URL.canParse(url) || new URL(url).origin !== url) fail("STAGING_URL must be an address without a path, like https://staging.example.com");
 const { protocol, hostname } = new URL(url);
+const withAgents = process.env.STAGING_DEMO_AGENTS === "true";
 const isLocal = ["localhost", "127.0.0.1"].includes(hostname);
 const password = process.env.STAGING_PASSWORD || null;
 const host = process.env.STAGING_HOST || "127.0.0.1";
@@ -42,7 +42,7 @@ const { createWorld } = await import("./witness/world.js");
 const { startGateway } = await import("./staging-gateway.js");
 if (!HAS_CLUSTERS) fail("This needs the programs of a Postgres server. Install Postgres 16, or set PG_BIN to the folder with initdb");
 
-const world = await createWorld({ keepers: true });
+const world = await createWorld({ keepers: true, keepStates: KEEP_STATES });
 const { chain } = world;
 const children = new Set<ChildProcess>();
 let gateway: Awaited<ReturnType<typeof startGateway>> | null = null;
@@ -92,29 +92,26 @@ try {
 
   // The website's settings. All of them can be read by every visitor, the key of the test wallet included.
   const site = {
-    NEXT_PUBLIC_CHAIN_ID: String(running), NEXT_PUBLIC_CANON_SIGNER: agents.CANON_SIGNER, NEXT_PUBLIC_OPERATOR_LIST: agents.CANON_OPERATOR_LIST,
+    NEXT_PUBLIC_CANON_SIGNER: agents.CANON_SIGNER, NEXT_PUBLIC_OPERATOR_LIST: agents.CANON_OPERATOR_LIST,
     NEXT_PUBLIC_CANON_VAULT: chain.vault, NEXT_PUBLIC_TEST_WALLET_KEY: walletKey, NEXT_PUBLIC_TEST_TOKEN: market.stock,
   };
   // For the same website on another host, which passes /api and /rpc on to here. Without the password, which is a secret.
   const siteFile = join(tmpdir(), "canon-staging-website.env");
-  writeFileSync(siteFile, Object.entries({ NEXT_PUBLIC_API_URL: "/api", NEXT_PUBLIC_RPC_URL: "/rpc", ...site, BACKEND_URL: url }).map(([name, value]) => `${name}=${value}\n`).join(""), { mode: 0o600 });
+  writeFileSync(siteFile, Object.entries({ NEXT_PUBLIC_API_URL: "/api", NEXT_PUBLIC_RPC_URL: "/rpc", NEXT_PUBLIC_CHAIN_ID: String(running), ...site, BACKEND_URL: url }).map(([name, value]) => `${name}=${value}\n`).join(""), { mode: 0o600 });
 
-  const web = fileURLToPath(new URL("../../web/", import.meta.url));
-  const next = (...args: string[]) => {
-    const child = spawn(process.execPath, [join(web, "node_modules/next/dist/bin/next"), ...args], {
-      cwd: web, stdio: ["ignore", "inherit", "inherit"],
-      env: {
-        PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: "production", NEXT_TELEMETRY_DISABLED: "1",
-        NEXT_PUBLIC_API_URL: `${url}/api`, NEXT_PUBLIC_RPC_URL: `${url}/rpc`, ...site,
-      } as unknown as NodeJS.ProcessEnv,
-    });
+  const run = (cwd: string, args: string[], env: NodeJS.ProcessEnv) => {
+    const child = spawn(process.execPath, args, { cwd, stdio: ["ignore", "inherit", "inherit"], env });
     children.add(child);
     return child;
   };
+  const next = (...args: string[]) => run(WEB, [NEXT, ...args], websiteEnv(url, site));
   // The addresses and keys are new, and the website has them fixed when it is built.
-  const built = await new Promise<number | null>((resolve) => next("build").once("exit", resolve));
-  if (stopping) await new Promise(() => {});
-  if (built !== 0) throw new Error("The website could not be built");
+  if (process.env.STAGING_WEBSITE) fillIn(process.env.STAGING_WEBSITE, join(WEB, ".next"), url, site);
+  else {
+    const built = await new Promise<number | null>((resolve) => next("build").once("exit", resolve));
+    if (stopping) await new Promise(() => {});
+    if (built !== 0) throw new Error("The website could not be built");
+  }
   next("start", "-H", "127.0.0.1", "-p", String(webPort)).once("exit", (code) => !stopping && (console.error(`The website stopped with code ${code}`), void stop(1)));
   for (let i = 0; !(await fetch(`http://127.0.0.1:${webPort}/`).then((r) => r.ok, () => false)); i++) {
     if (i > 100) throw new Error("The website did not start");
@@ -130,14 +127,23 @@ KYRO staging: TEST DATA on chain ${running}, which is not Robinhood Chain (4663)
   RPC       ${url}/rpc   (reading, and signed transactions only)
   Listens   ${host}:${port}
 
-Run both demo agents, on this machine:
+${withAgents ? "Both demo agents run now, once. To run them again, start again." : `Run both demo agents, on this machine:
 
-  env $(cat ${agentFile}) pnpm demo
+  env $(cat ${agentFile}) pnpm demo`}
 
 Settings for the website on another host, new at every start. BACKEND_PASSWORD is not among them: it is STAGING_PASSWORD.
 
   ${siteFile}
 `);
+
+  // Without pnpm and tsx around them, which take more memory than the agents do. One of them failing is no reason to stop the rest.
+  if (withAgents) for (const name of ["market-sentinel", "treasury-auditor"]) {
+    const agent = run(fileURLToPath(new URL("../../../packages/demo-agents/", import.meta.url)), ["--import", "tsx", `src/${name}.ts`], { PATH: process.env.PATH, HOME: process.env.HOME, ...agents });
+    const code = await new Promise<number | null>((resolve) => agent.once("exit", resolve));
+    children.delete(agent);
+    if (stopping) break;
+    if (code !== 0) console.error(`The demo agent ${name} stopped with code ${code}`);
+  }
 } catch (error) {
   console.error((error as Error).message);
   await stop(1);

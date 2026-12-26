@@ -26,6 +26,17 @@ Without settings it runs on `http://localhost:8080`, for this machine only and w
 | `STAGING_PASSWORD` | Required as soon as others can reach it. The browser asks for it. Any user name will do |
 | `STAGING_HOST`, `STAGING_PORT` | Where the one public port listens [127.0.0.1] [8080] |
 | `STAGING_API_PORT`, `STAGING_WEB_PORT` | Ports on this machine only [4100] [3100] |
+| `STAGING_WEBSITE` | A folder with the website built already, as `Dockerfile` makes it. Without it the website is built at every start |
+| `STAGING_DEMO_AGENTS` | `true` runs both demo agents once, as soon as everything is ready |
+
+## In a container
+
+`Dockerfile` has everything in one image, for a host with 0.5 GB of memory and one CPU. The website is built into the image with stand-ins, and every start puts its own address and keys in their place. Both demo agents run at the start. Do not run `pnpm demo` in a container that small: pnpm and tsx take more memory than the agents, and the whole stack would be stopped.
+
+```bash
+docker build -t kyro-staging .
+docker run --memory 512m --cpus 1 -p 127.0.0.1:8080:8080 -e STAGING_HOST=0.0.0.0 -e STAGING_URL=https://staging.example.com -e STAGING_PASSWORD kyro-staging
+```
 
 ## What others can reach
 
@@ -49,7 +60,7 @@ The website can also run as a Vercel preview, with this stack as its backend. Th
 
 ## Good to know
 
-- The addresses and keys are new after every restart, and the website is built again with them. So an open page has to be reloaded.
-- An empty block every 30 seconds keeps the data fresh. That writes about 0.7 GB a day to `~/.foundry/anvil/tmp`, which stays there after a stop. Delete it when nothing runs, or start in a new container each time.
+- The addresses and keys are new after every restart, and the website gets the new ones. So an open page has to be reloaded.
+- An empty block every 30 seconds keeps the data fresh. Only the last 200 states of the chain stay on the disk, in `~/.foundry/anvil/tmp`, a few hundred MB that are still there after a stop. Blocks, receipts and events are all kept, so an old payment can still be verified. Delete it when nothing runs, or start in a new container each time.
 - The demo agents run on the machine of the stack. They do not send the shared password, so they cannot come in from outside.
 - "From URL" in the sandbox makes the server fetch a public address.

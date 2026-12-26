@@ -1,6 +1,6 @@
 # Readiness
 
-Last checked on 2026-12-24. **No contract has been deployed to mainnet, and no mainnet transaction has been sent.**
+The tests last ran on 2026-12-26, on one machine. The checks against mainnet last passed in CI on 2026-12-25, for commit `2e675a4`. **No contract has been deployed to mainnet, and no mainnet transaction has been sent.**
 
 ## Verdict
 
@@ -34,14 +34,18 @@ Attacks from the security reviews were repeated there. A contract wallet whose s
 | Suite | Tests |
 | --- | --- |
 | Contracts (Foundry) | 38 |
-| Core | 127 |
-| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 268 |
-| The same on SQLite, without 7 that need a Postgres server | 261 |
-| Witness and refunds, with Postgres 16 servers that the tests start, stop and restore | 271 |
-| Payment checker: its settings and its server | 24 |
+| Core | 130 |
+| API, on a local chain with a mock USDG and test pools, on Postgres 16 | 286 |
+| The same on SQLite, without 7 that need a Postgres server | 279 |
+| Witness, refunds, keepers and the public register, with Postgres 16 servers that the tests start, stop and restore | 335 |
+| Payment checker: its settings and its server | 25 |
+| Keepers: their settings and their server | 22 |
+| Website | 38 |
 | Model of the witness's rules, which checks the design and not the code | 8 |
 
-The API suite also holds the [open security findings](SECURITY.md), as tests that pass only while the attack still works. They are not counted here.
+The API suite also holds the [open security findings](SECURITY.md), as 9 tests on each database that pass only while the attack still works. They are not counted here. One more test is skipped on Postgres, because it needs a trigger of SQLite, and one on SQLite, because it needs a Postgres server.
+
+24 of the API tests are about the public test environment, and not about the product.
 
 `pnpm typecheck` and `pnpm build` also pass. On a local chain with payments on, both demo agents, the payment example shown on the site, and the sandbox in a browser all completed. In the browser, a paid reply was dropped and the page reloaded: the response was recovered with one signature and one charge.
 
@@ -67,6 +71,7 @@ What the payment tests cover:
 - A payer who gets the text with the API, the checker and both of KYRO's databases off
 - The changeover, with real responses of the old kind: old records stay the same byte for byte, an old key sells nothing, and old clients sign no new terms. Checked in the API, on the web page and by an agent in a program of its own
 - One payment at two deployments
+- A refund whose payment already had a response in the public register: nobody is given anything to sign for it, even after two operators agreed about that entry
 - The same digests and signatures in TypeScript and Solidity, and a change to every signed field
 
 ## Not verified
@@ -81,7 +86,8 @@ What the payment tests cover:
 - **The payment checker on a server of its own.** In the tests it ran on the same machine as the API, with two addresses of one local chain.
 - **Protection against a rollback of everything (M11).** The keepers and the public register ran on one machine, with a local chain. KYRO could turn that back. No register is on mainnet, no outside organisation runs a keeper, and no recovery has been rehearsed.
 - **What the public register costs, and how long it takes, under load.** One response took about 123,000 gas on a local chain, and about 2,700 each in a group of 200.
-- **A payout for a response that cannot be read.** The keepers put it on record, and the witness cannot approve it yet.
+- **A payout for a response that cannot be read.** The keepers put it on record, and the witness cannot approve it yet. That needs a change to the witness, which was outside what was approved for the keepers.
+- **CI since the keepers were added.** Every result above for them comes from one machine. The last commit with a complete CI run is `2e675a4`, before the keepers, and the checks against mainnet have not been repeated since then either.
 - **A managed key service**, for the API, the checker or a keeper. Only a stand-in on the same machine has signed.
 - **Operators' devices.** Only keys in software have signed. No hardware wallet, and no managed key service.
 - **That the operators are different people (M-3)**, and that two RPC providers are independent. Software cannot show either.
@@ -141,8 +147,45 @@ What the payment tests cover:
 - **One instance takes paid calls**, and after it restarts, payments that were charged and undecided wait for two operators.
 - **Operators lapse after 90 days** at most, and so does the record about the RPC providers. In production KYRO takes no payments after that until two operators have renewed it.
 - **The payment clock.** Authorizations valid for more than 15 minutes are refused, so a payer's clock must be roughly right.
+- **A thief of the publisher's key can block one refund for good.** If they publish a false response to a payment before its refund is public, that refund is never signed for, even after the operators have let the keepers go on. This is on purpose, so that no payment ends with both. There is no other way yet to pay that payer back.
 - **Paid responses are stored unencrypted** while they are kept. See [Retention and backups](DEPLOYMENT.md#retention-and-backups).
 - **Rate limits and the priority queue** are per API instance. Run one active instance for strict tier priority. See [Running several API instances](DEPLOYMENT.md#running-several-api-instances).
+
+## Production risks that are not resolved
+
+Tests on one machine cannot settle any of these, and each one blocks a launch.
+
+| Risk | What is missing |
+| --- | --- |
+| Everything goes back in time at once (M11) | A public register on a chain that KYRO cannot turn back, keepers at other organisations, and a rehearsed recovery |
+| Two operators may be one person (M-3) | An enrolment officer who checks people in person, and keys on devices of their own |
+| The RPC providers may be one | Proof that they are independent. Software cannot give it |
+| Refunds | A real multisig that passed the check in [Refunds](DEPLOYMENT.md#refunds). Until then refunds stay disabled in production |
+| The keepers may be one | Two administrators who are not KYRO's |
+
+## Scope of the keepers' step
+
+The keepers, the public register and the new client (step 8c) are written and tested on one machine. **They are not accepted yet**, because there is no CI run for them. The work differs from the approved list of files:
+
+| Difference | Files |
+| --- | --- |
+| Changed as well | `apps/checker/src/`, `packages/core/src/authority.ts`, `packages/core/package.json`, `apps/api/src/authority.ts`, `apps/api/src/witness.ts`, `apps/api/src/cli/refunds.ts` |
+| Added as well | `apps/api/src/release.ts`, `apps/api/src/journal.ts` |
+| Listed, and not changed | `packages/core/src/payload.ts`, `packages/core/src/sign.ts`, `packages/core/src/chain/payment.ts`, `apps/api/src/checkpoints.ts`, `apps/api/src/contracts.ts` |
+| Commits | A backup of the unfinished work (`ca4685e`) is in the history, so the step is more than one commit |
+
+Each of its 127 protections was taken away in a copy of the code, to see whether a test notices. Six are not noticed, because another check catches the same thing:
+
+| Taken away | What still catches it |
+| --- | --- |
+| A client's check that the transaction of the payment succeeded | A failed transaction has no events, so no payment is found in it |
+| The root in an entry of the register | The same root is compared in the data of the call |
+| The number of an entry while the register is read | The count at the end |
+| An archive that contradicts what is on record | No list can add or change the archive once there are keepers, and nothing is recorded before it is there |
+| An entry of the other keeper that cannot be believed | The same check just before anything is written |
+| A reopening that operators signed for another journal | The journal's own rules, which the checker applies before its answer counts |
+
+These runs were made one part at a time while the code was being finished, and not all again on the final code.
 
 ## Changed after independent review
 

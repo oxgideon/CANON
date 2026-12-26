@@ -132,6 +132,35 @@ describe.skipIf(!HAS_CLUSTERS)("stolen keys and lying providers", () => {
     expect(why(await lab.keepers.clients[0].respond(old.bundle, old.sealed))).not.toBe("recorded");
   }, 90_000);
 
+  it("a refund is not signed for if the public register had a response to the payment before it, even if people agreed about that entry", async () => {
+    const [paid, next] = (await lab.pay(2)) as [Paid, Paid];
+    const payment = paymentId(paid.key);
+    const { payer, asset, vault, amountUnits, transactionHash, logIndex } = await lab.record(paid);
+    const original = { key: paid.key, payer: getAddress(payer), asset: getAddress(asset), vault: getAddress(vault), amountUnits, transactionHash, logIndex };
+    const chainAt = (rpcUrl: string) => createChain({ ...loadConfig({}).chain, rpcUrl });
+    const record: OnRecord = { keepers: lab.keepers.clients, pin: pinOf(lab.list), chains: [chainAt(lab.chain.rpcUrl), chainAt(lab.chain.rpcUrl.replace("127.0.0.1", "localhost"))] };
+    const restart = async (publisherKey: Hex | null) => {
+      await lab.keepers.stop(0);
+      lab.keepers.change[0] = { publisherKey };
+      await lab.keepers.start(0);
+      await lab.keepers.ready();
+    };
+    // The refund is on record at both keepers, and somebody with the publisher's key is faster than the publisher.
+    await restart(null);
+    expect(why(await lab.refund(paid))).toBe("recorded");
+    await publish("response", payment, contentHash("an invention"));
+    // They look at the register before each new outcome.
+    expect(why(await lab.refund(next))).toMatch(/stopped/);
+    await until(() => Promise.all(lab.keepers.clients.map((c) => c.state())), (states) => states.every(({ frozen }) => frozen !== null));
+    expect(why(await lab.reopen())).toBe("recorded");
+    await restart(PUBLISHER_KEY);
+    await until(() => lab.keepers.clients[1].refundReceipt(payment), (a) => a.ok && a.register !== null);
+    await lab.chain.test.mine({ blocks: 3 });
+    // Nobody is stopped, nothing is lost, and the refund is public. Only the order shows what is wrong.
+    expect((await lab.keepers.clients[0].state()).frozen).toBeNull();
+    await expect(assertRefundPublic(record, original, lab.refundWallet, lab.list)).rejects.toThrow(/has a response to this payment, from before the refund/);
+  }, 60_000);
+
   it("an entry that nobody can explain stops the keepers, until people agreed to pass over it", async () => {
     const paid = await lab.payOne();
     const { timestamp } = await lab.chain.test.getBlock();
@@ -531,6 +560,8 @@ describe.skipIf(!HAS_CLUSTERS)("the keepers' records go back", () => {
     const lost = await lab.respond(after);
     for (const i of which) await lab.keepers.restore(i, `${file}${"ab"[i]}`);
     await Promise.all(which.map((i) => lab.keepers.start(i)));
+    // A keeper listens before it has read its own records, and answers nothing about them until then.
+    await until(() => Promise.all(which.map((i) => lab.keepers.clients[i].state().catch(() => null))), (states) => states.every(Boolean));
     return { before, old, after, lost };
   };
 

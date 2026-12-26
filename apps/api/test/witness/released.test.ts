@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { type KeeperClient, type Proposal, type ReleasedEnvelope, canonicalJson, contentHash, journalTypedData, listText, paymentId, randomNonce, readJournal, recoverResponse, sealText, signEnvelope, usdgCode, verifyPaidResponse } from "@canon/core";
 import { type Hex, concat, createWalletClient, http } from "viem";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadConfig } from "../../src/config.js";
 import { deliveredSchema } from "../../src/docs.js";
+import { Refunds } from "../../src/refunds.js";
 import type { ReleaseRequest } from "../../src/release.js";
 import { type Payment, authorizeAs, send } from "../attacks/client.js";
 import { type Api, USDG, accounts, key } from "../harness.js";
@@ -128,6 +130,15 @@ describe.skipIf(!HAS_CLUSTERS)("a paid response that both keepers have on record
     await refused(/no decision for a refund/, "alice", "operator", ["record", p.key]);
     // Somebody with every right there changes the witness. The commands read its signed history first, so it stops here.
     await refused(/./, "alice", "refunds", ["request", (await row(p)).id]);
+    // Suppose that it got past that. The operator's own look at the keepers refuses, and so do the keepers, whoever signs.
+    const config = loadConfig({ ...world.env, NODE_ENV: "test", ORACLE_PRIVATE_KEY: key(2) });
+    const { chain } = api.service;
+    const statement = (decision: string) => new Refunds(config, chain, api.store, async (text, values) => (await world.witness.sql(text, values, "alice")).map((known: any) => ("decision" in known ? { ...known, decision } : known)) as never,
+      { current: world.list, refund: () => null, refunds: [], vaults: [], wallets: [] }, code, { keepers: world.keepers.clients, pin: pinOf(world.list), chains: [chain, chain] }).statement(p.key);
+    await expect(statement("response")).rejects.toThrow(/no decision for a refund/);
+    await expect(statement("refund")).rejects.toThrow(/keepers have a response on record/);
+    const { createIntruder } = await import("./intruder.js");
+    expect(await (await createIntruder(world)).refund(p)).toMatchObject({ ok: false, why: expect.stringMatching(/a response is on record/) });
   }, 60_000);
 
   it("nobody new is charged unless both keepers answer, and what was paid is answered once they are back", async () => {
@@ -452,7 +463,8 @@ describe.skipIf(!HAS_CLUSTERS)("records go back, in every combination", () => {
       vi.restoreAllMocks();
       expect((await first.state()).frozen, String(why)).toMatch(why);
       expect(await intruder.reopen(world.env.CHECKER_URL as string)).toMatchObject({ ok: true });
-      await until(() => world.keepers.clients[1].state(), (s) => s.frozen === null);
+      // The second one hears of both a moment later. Before that it is not stopped either, and what it says about itself is old.
+      await until(() => Promise.all(world.keepers.clients.map((c) => c.state())), ([a, b]) => a!.frozen === null && a!.head === b!.head);
       await checker.compare();
       await world.ready(api);
     };
@@ -468,7 +480,12 @@ describe.skipIf(!HAS_CLUSTERS)("records go back, in every combination", () => {
       await stopped(1, why, (keeper) => {
         vi.spyOn(keeper, "state").mockResolvedValue({ ...state, number: 2, seq: more.seq, head: more.head, frozen: kind === "freeze" ? "a test" : null });
         const real = keeper.entries;
-        vi.spyOn(keeper, "entries").mockImplementation(async (after) => (after === journal.seq ? [more] : real(after)));
+        let asked = 0;
+        vi.spyOn(keeper, "entries").mockImplementation(async (after) => {
+          // A checker that did not refuse it would ask for it for ever. Then this test fails instead of waiting.
+          if (after === journal.seq && ++asked > 5) throw new Error("the checker asks for the same entry again and again");
+          return after === journal.seq ? [more] : real(after);
+        });
       });
     }
 

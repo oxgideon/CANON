@@ -66,7 +66,8 @@ async function pgStore() {
   return new Store(db as unknown as Database, pgSchema as never, () => client.close());
 }
 
-describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] as const)("store on %s", (_, open) => {
+// The first test that opens the built-in Postgres loads all of it, which can take longer than 5 seconds next to other suites.
+describe.each([["sqlite", () => openStore(":memory:")], ["postgres", pgStore]] as const)("store on %s", { timeout: 30_000 }, (_, open) => {
   const payment = (n = "1") => ({
     payer: "0xp", authorizationNonce: n, authorizationKey: `k${n}`, signatureHash: "s", requestHash: "r", retrievalHash: "h", endpoint: "/v1/quote", network: "eip155:4663",
     asset: "0xa", payTo: "0xt", amountUnits: "5000", validBefore: 2_000_000_000, claimedAtBlock: "1",

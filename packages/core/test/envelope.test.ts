@@ -9,7 +9,9 @@ import {
 import { buildPayload } from "../src/payload.js";
 import { signAttestation, signEnvelope } from "../src/sign.js";
 import { ReplayGuard, attestationTypedData, checkAttestation, hashPayload, verifyCanonicalEnvelope, verifyCorrection } from "../src/verify.js";
-import { LEGACY_VERSION, checkLegacyAttestation } from "../src/legacy.js";
+import { contentHash } from "../src/authority.js";
+import { canonicalJson } from "../src/json.js";
+import { LEGACY_VERSION, checkLegacyAttestation, verifyArchived } from "../src/legacy.js";
 
 const account = privateKeyToAccount(`0x${"11".repeat(32)}`);
 const other = privateKeyToAccount(`0x${"22".repeat(32)}`);
@@ -66,7 +68,8 @@ describe("envelope verification", () => {
     expect(free.attestation).toMatchObject({ paymentTransactionHash: null, paymentAuthorizationNonce: null });
   });
 
-  it("rejects a change to any field, nested ones included, even if the attacker recomputes the hash", async () => {
+  // Checks thousands of signatures, which can take longer than 5 seconds next to other suites.
+  it("rejects a change to any field, nested ones included, even if the attacker recomputes the hash", { timeout: 30_000 }, async () => {
     // Visits every leaf, so a field added later is covered without editing this test.
     const leaves: (string | number)[][] = [];
     const visit = (value: unknown, path: (string | number)[]) => {
@@ -286,6 +289,16 @@ describe("envelope formats", () => {
       expect((await check({ ...envelope, schemaVersion: "canon/3" })).valid).toBe(false);
     }
     expect((await checkLegacyAttestation(await sign(quote()), account.address, { now })).checks.schema).toBe(false);
+
+    // An old response counts as a record only if the archive has both its signer and its signature. Each is refused by itself.
+    const lookUp = (envelope: typeof paid.envelope, signers: string[], responses: string[]) => {
+      const text = canonicalJson({ format: "CANON archive/1", deployment: "d", chainId: 4663, responses, signers: signers.map((s) => s.toLowerCase()), decisions: [] });
+      return verifyArchived(envelope, { text, hash: contentHash(text) });
+    };
+    const listed = [contentHash(paid.envelope.attestation.signature)];
+    expect(await lookUp(paid.envelope, [account.address], listed)).toMatchObject({ status: "genuine record" });
+    expect(await lookUp(paid.envelope, [other.address], listed)).toMatchObject({ status: "not on record", reason: expect.stringMatching(/Nobody whose responses are in the archive signed it/) });
+    expect(await lookUp(free.envelope, [account.address], listed)).toMatchObject({ status: "not on record", reason: expect.stringMatching(/It is not in the archive/) });
   });
   it("matches the example published in docs/ENVELOPE.md", async () => {
     const doc = readFileSync(new URL("../../../docs/ENVELOPE.md", import.meta.url), "utf8");

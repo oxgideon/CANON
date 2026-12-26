@@ -5,7 +5,7 @@
 | | |
 | --- | --- |
 | Chain | A private one with ID `846630999`. Robinhood Chain is `4663`. A payment signed here is worth nothing there |
-| Money | Test USDG and prices that were made up. The website pays from a shared test wallet, whose key every visitor can read |
+| Money | Test USDG and prices that were made up. The website pays from a shared test wallet, whose key stays on the server |
 | Keys | All made at random at every start, and used nowhere else. **Never put real assets on any of them** |
 | Data | Gone when it stops |
 
@@ -23,7 +23,8 @@ Without settings it runs on `http://localhost:8080`, for this machine only and w
 | Setting | |
 | --- | --- |
 | `STAGING_URL` | The address in the browser, without a path. `https://`, unless it is localhost |
-| `STAGING_PASSWORD` | Required as soon as others can reach it. The browser asks for it. Any user name will do |
+| `STAGING_PASSWORD` | Required as soon as others can reach it, also for the public demo. The browser asks for it. Any user name will do |
+| `STAGING_ACCESS` | `password`, or `public` to let visitors in without the password, see below [password] |
 | `STAGING_HOST`, `STAGING_PORT` | Where the one public port listens [127.0.0.1] [8080] |
 | `STAGING_API_PORT`, `STAGING_WEB_PORT` | Ports on this machine only [4100] [3100] |
 | `STAGING_WEBSITE` | A folder with the website built already, as `Dockerfile` makes it. Without it the website is built at every start |
@@ -48,6 +49,25 @@ One port. Put something that ends TLS in front of it, which sends everything on 
 
 The databases, the witness, the checker, the keepers and the chain itself listen on this machine only. Leave their ports closed.
 
+While the stack starts, the port shows a page that says so and that opens the website by itself. `/healthz` answers 503 until everything is ready.
+
+## The public demo
+
+With `STAGING_ACCESS=public` nobody is asked for a password. What is not in the first column still needs it, in a Basic `Authorization` header. Without it the answer is a 403 that says so.
+
+| Open to everybody | Needs the password | Closed to everybody |
+| --- | --- | --- |
+| The website | The MCP server, `/api/mcp` | The commands with which anvil is administered |
+| Stats, receipts, operators, oracle info, and the documents of the API | "From URL" and lookups at the SEC, which make the server fetch something | `eth_sendTransaction` |
+| Checking a response, and the few chain reads that it needs | `eth_sendRawTransaction`, and all other chain reads | |
+| Sandbox calls, paid for by the test wallet | Everything else | |
+
+**The test wallet.** Its key stays in the process that listens on the port. The website gets the key of a *ticket*: an address that holds nothing. The page signs with it as if it paid, and the gateway makes the same payment from the wallet. It does so only for at most 0.05 test USDG, to the vault of this stack, on chain `846630999`. Every visitor can read the key of the ticket. All that it is good for is asking for such a payment, within the limits.
+
+**Limits**, for one visitor and for all together: 600 and 3000 page files a minute, 300 and 1200 reads, 60 and 240 calls, 600 and 2400 chain reads, 12 and 40 payments (300 and 1500 a day), and 10 and 300 wrong passwords. Whoever has the password is held only to those for payments and wrong passwords. The counts start again when the stack does.
+
+**Who is one visitor.** `X-Forwarded-For` is ignored, because anybody can write into it. `X-Real-IP` counts if the connection comes from a private address, as the one of a hosting service's proxy does. So use this only behind a proxy that sets `X-Real-IP` itself and replaces what a visitor sent. If yours does not, a visitor can pass for many, and only the limits for all together hold. People in one office can count as one visitor. Somebody who uses up the limits for all makes the others wait: this does not stop an attack by many machines.
+
 ## The website on Vercel
 
 The website can also run as a Vercel preview, with this stack as its backend. The browser then talks to the preview only. Its server passes `/api` and `/rpc` on to the stack, and adds the password (`apps/web/lib/backend.ts`).
@@ -63,4 +83,4 @@ The website can also run as a Vercel preview, with this stack as its backend. Th
 - The addresses and keys are new after every restart, and the website gets the new ones. So an open page has to be reloaded.
 - An empty block every 30 seconds keeps the data fresh. Only the last 200 states of the chain stay on the disk, in `~/.foundry/anvil/tmp`, a few hundred MB that are still there after a stop. Blocks, receipts and events are all kept, so an old payment can still be verified. Delete it when nothing runs, or start in a new container each time.
 - The demo agents run on the machine of the stack. They do not send the shared password, so they cannot come in from outside.
-- "From URL" in the sandbox makes the server fetch a public address.
+- "From URL" in the sandbox makes the server fetch a public address. In the public demo it needs the password.

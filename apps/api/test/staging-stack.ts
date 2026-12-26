@@ -1,5 +1,5 @@
 /**
- * The local stack for people who are somewhere else: one address with a password, on a chain that is not Robinhood Chain,
+ * The local stack for people who are somewhere else: one address, with a password or as a public demo, on a chain that is not Robinhood Chain,
  * with keys that are made at every start. All data is test data, and is gone when it stops. See docs/STAGING.md.
  */
 import { type ChildProcess, spawn } from "node:child_process";
@@ -8,8 +8,9 @@ import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type Hex, toHex } from "viem";
+import { type Hex, parseUnits, toHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { startGateway } from "./staging-gateway.js";
 import { KEEP_STATES, NEXT, STAGING_CHAIN_ID, WEB, fillIn, websiteEnv } from "./staging-website.js";
 
 const FORBIDDEN = [4663, 46630]; // Robinhood Chain and its public testnet
@@ -25,33 +26,35 @@ const { protocol, hostname } = new URL(url);
 const withAgents = process.env.STAGING_DEMO_AGENTS === "true";
 const isLocal = ["localhost", "127.0.0.1"].includes(hostname);
 const password = process.env.STAGING_PASSWORD || null;
+const access = process.env.STAGING_ACCESS || "password";
+if (access !== "password" && access !== "public") throw fail("STAGING_ACCESS must be password or public");
 const host = process.env.STAGING_HOST || "127.0.0.1";
 const [port, apiPort, webPort] = [process.env.STAGING_PORT || 8080, process.env.STAGING_API_PORT || 4100, process.env.STAGING_WEB_PORT || 3100].map(Number) as [number, number, number];
 if ([port, apiPort, webPort].some((p) => !Number.isInteger(p) || p < 1 || p > 65_535)) fail("STAGING_PORT, STAGING_API_PORT and STAGING_WEB_PORT must be ports");
 if (!isLocal && protocol !== "https:") fail("STAGING_URL must start with https:// unless it is localhost, because the password would be readable on the way");
-if ((!isLocal || host !== "127.0.0.1") && (password?.length ?? 0) < 12) fail("Set STAGING_PASSWORD, with at least 12 characters, before others can reach this");
+if ((!isLocal || host !== "127.0.0.1" || access === "public") && (password?.length ?? 0) < 12) fail("Set STAGING_PASSWORD, with at least 12 characters, before others can reach this");
 
 // Before anything else is loaded: the chain ID, and keys that nobody can guess.
 process.env.LOCAL_CHAIN_ID = String(STAGING_CHAIN_ID);
 process.env.LOCAL_KEY_SEED = randomBytes(32).toString("hex");
+// First of all, so that whoever wakes it up sees that it is starting, and not an error.
+const gateway = await startGateway({ host, port, password, access });
 const { USDG, deployMarket, key } = await import("./harness.js");
 const { HAS_CLUSTERS } = await import("./witness/cluster.js");
 const { FREE_KEY } = await import("./witness/keepers.js");
 const { pinText } = await import("./witness/operators.js");
 const { createWorld } = await import("./witness/world.js");
-const { startGateway } = await import("./staging-gateway.js");
 if (!HAS_CLUSTERS) fail("This needs the programs of a Postgres server. Install Postgres 16, or set PG_BIN to the folder with initdb");
 
 const world = await createWorld({ keepers: true, keepStates: KEEP_STATES });
 const { chain } = world;
 const children = new Set<ChildProcess>();
-let gateway: Awaited<ReturnType<typeof startGateway>> | null = null;
 let stopping = false;
 const stop = async (code = 0) => {
   if (stopping) return;
   stopping = true;
   for (const child of children) child.kill("SIGTERM");
-  await gateway?.close();
+  await gateway.close();
   await world.close();
   process.exit(code);
 };
@@ -64,11 +67,11 @@ try {
   if (running !== STAGING_CHAIN_ID || FORBIDDEN.includes(running)) throw new Error(`The chain says that its ID is ${running}, and it must be ${STAGING_CHAIN_ID}`);
 
   const market = await deployMarket(chain);
-  // For the website. Every visitor can read this key, and it has never been used anywhere else.
-  const walletKey = generatePrivateKey();
-  const wallet = privateKeyToAccount(walletKey).address;
-  await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [wallet, 1_000_000_000n]);
-  await chain.test.setBalance({ address: wallet, value: 10n ** 18n });
+  // It pays for what is bought on the website. Its key stays in this process, and only the gateway signs with it.
+  const wallet = privateKeyToAccount(generatePrivateKey());
+  await chain.send("MockUSDG", "MockUSDG", USDG, "mint", [wallet.address, 1_000_000_000n]);
+  // For the website. Every visitor can read this key. Its address has nothing, and all it can do is ask the gateway for a payment.
+  const ticketKey = generatePrivateKey();
 
   const { feed } = (JSON.parse(market.env.EQUITY_LISTINGS) as { AAPL: { feed: Hex } }).AAPL;
   // A chain on which nobody does anything makes no blocks, and its data would look old. `updatedAt` is the third value of MockFeed.
@@ -81,8 +84,12 @@ try {
 
   await world.start(/^active$/, {
     ...market.env, PORT: String(apiPort), LOG_LEVEL: "warn", PUBLIC_API_URL: `${url}/api`, CORS_ORIGINS: url, REGISTRY_ADDRESS: chain.registry, STAKING_ADDRESS: chain.staking, CHECKPOINT_INTERVAL_SECONDS: "15",
+    // The gateway says who a visitor is, so that the API's limits for one caller are not for all of them together.
+    ...(access === "public" && { TRUST_PROXY_HOPS: "1" }),
   });
 
+  const { register } = world.list.terms;
+  if (!register) throw new Error("The list of operators names no public register");
   const agents = {
     CANON_CHAIN_ID: String(running), CANON_API_URL: `http://127.0.0.1:${apiPort}`, CANON_RPC_URL: chain.rpcUrl, CANON_SIGNER: privateKeyToAccount(FREE_KEY).address,
     CANON_OPERATOR_LIST: pinText(world.list), CANON_VAULT: chain.vault, AGENT_PRIVATE_KEY: key(3), TREASURY_ADDRESS: chain.vault,
@@ -90,10 +97,10 @@ try {
   const agentFile = join(tmpdir(), "canon-staging-agents.env");
   writeFileSync(agentFile, Object.entries(agents).map(([name, value]) => `${name}=${value}\n`).join(""), { mode: 0o600 });
 
-  // The website's settings. All of them can be read by every visitor, the key of the test wallet included.
+  // The website's settings. All of them can be read by every visitor, the ticket included.
   const site = {
     NEXT_PUBLIC_CANON_SIGNER: agents.CANON_SIGNER, NEXT_PUBLIC_OPERATOR_LIST: agents.CANON_OPERATOR_LIST,
-    NEXT_PUBLIC_CANON_VAULT: chain.vault, NEXT_PUBLIC_TEST_WALLET_KEY: walletKey, NEXT_PUBLIC_TEST_TOKEN: market.stock,
+    NEXT_PUBLIC_CANON_VAULT: chain.vault, NEXT_PUBLIC_TEST_WALLET_KEY: ticketKey, NEXT_PUBLIC_TEST_TOKEN: market.stock,
   };
   // For the same website on another host, which passes /api and /rpc on to here. Without the password, which is a secret.
   const siteFile = join(tmpdir(), "canon-staging-website.env");
@@ -117,12 +124,15 @@ try {
     if (i > 100) throw new Error("The website did not start");
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  gateway = await startGateway({ host, port, web: `http://127.0.0.1:${webPort}`, api: `http://127.0.0.1:${apiPort}`, rpc: chain.rpcUrl, password });
+  gateway.open({
+    web: `http://127.0.0.1:${webPort}`, api: `http://127.0.0.1:${apiPort}`, rpc: chain.rpcUrl, contracts: { register: register.contract, token: USDG },
+    wallet: { ticket: privateKeyToAccount(ticketKey).address, payer: wallet, chainId: running, asset: USDG, vault: chain.vault, most: parseUnits("0.05", 6) },
+  });
 
   console.log(`
 KYRO staging: TEST DATA on chain ${running}, which is not Robinhood Chain (4663).
 
-  Open      ${url}${password ? "   (any user name, and STAGING_PASSWORD)" : ""}
+  Open      ${url}${access === "public" ? "   (PUBLIC: no password for the website and what its pages need)" : password ? "   (any user name, and STAGING_PASSWORD)" : ""}
   API       ${url}/api
   RPC       ${url}/rpc   (reading, and signed transactions only)
   Listens   ${host}:${port}

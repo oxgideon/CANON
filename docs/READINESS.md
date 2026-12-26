@@ -1,6 +1,6 @@
 # Readiness
 
-The tests last ran on 2026-12-26, on one machine. The checks against mainnet last passed in CI on 2026-12-25, for commit `2e675a4`. **No contract has been deployed to mainnet, and no mainnet transaction has been sent.**
+All tests, and the read-only checks against mainnet, last passed in CI on 2026-12-26, for commit `9d1d094` (run 51955803961). **No contract has been deployed to mainnet, and no mainnet transaction has been sent.**
 
 ## Verdict
 
@@ -87,7 +87,7 @@ What the payment tests cover:
 - **Protection against a rollback of everything (M11).** The keepers and the public register ran on one machine, with a local chain. KYRO could turn that back. No register is on mainnet, no outside organisation runs a keeper, and no recovery has been rehearsed.
 - **What the public register costs, and how long it takes, under load.** One response took about 123,000 gas on a local chain, and about 2,700 each in a group of 200.
 - **A payout for a response that cannot be read.** The keepers put it on record, and the witness cannot approve it yet. That needs a change to the witness, which was outside what was approved for the keepers.
-- **CI since the keepers were added.** Every result above for them comes from one machine. The last commit with a complete CI run is `2e675a4`, before the keepers, and the checks against mainnet have not been repeated since then either.
+- **The keepers and the public register against mainnet.** The checks against mainnet passed again on 2026-12-26 with their code in place, but do not use them. They have only run on local chains, on one machine at a time.
 - **A managed key service**, for the API, the checker or a keeper. Only a stand-in on the same machine has signed.
 - **Operators' devices.** Only keys in software have signed. No hardware wallet, and no managed key service.
 - **That the operators are different people (M-3)**, and that two RPC providers are independent. Software cannot show either.
@@ -165,7 +165,7 @@ Tests on one machine cannot settle any of these, and each one blocks a launch.
 
 ## Scope of the keepers' step
 
-The keepers, the public register and the new client (step 8c) are written and tested on one machine. **They are not accepted yet**, because there is no CI run for them. The work differs from the approved list of files:
+The keepers, the public register and the new client (step 8c) are complete. They were accepted on 2026-12-26, after CI run 51955803961 passed for commit `9d1d094`. **That is not an approval for production**: the risks above stay open. The work differs from the approved list of files:
 
 | Difference | Files |
 | --- | --- |
